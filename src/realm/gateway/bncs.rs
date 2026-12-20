@@ -96,10 +96,11 @@ impl Session {
         let Some(origin) = &self.origin else {
             return true;
         };
-        *self
+        let by_addr = *self
             .verdicts
             .register
-            .get_or_insert_with(|| origin.limits.register_addr(origin.peer))
+            .get_or_insert_with(|| origin.limits.register_addr(origin.peer));
+        by_addr && origin.limits.register(origin.conn)
     }
 
     fn challenge(&mut self, info: bc::AuthInfo) -> io::Result<bs::AuthInfo> {

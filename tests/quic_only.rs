@@ -3,19 +3,26 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
+#[cfg(feature = "quic")]
+use std::{
     fs,
     io::{BufRead, BufReader},
-    path::Path,
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::mpsc,
     thread,
     time::Duration,
 };
 
+#[cfg(feature = "quic")]
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(feature = "quic")]
 struct Gateway(Child);
 
+#[cfg(feature = "quic")]
 impl Drop for Gateway {
     fn drop(&mut self) {
         let _ = self.0.kill();

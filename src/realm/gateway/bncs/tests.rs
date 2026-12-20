@@ -529,13 +529,19 @@ mod quic {
         let ip = "2001:db8:5:6::1";
         let mut first = Peer::quic(service.address(), &limits, ip);
         first.connect();
-        for name in ["alpha1", "alpha2", "alpha3", "alpha4", "alpha5"] {
+        for name in ["alpha1", "alpha2", "alpha3"] {
             assert_eq!(
                 first.register(name, VERIFIER),
                 bs::account_create::OK,
                 "{name}"
             );
         }
+        // Further registrations on the same connection hit the per-connection cap without
+        // charging the address bucket again.
+        assert_eq!(
+            first.register("alpha4", VERIFIER),
+            bs::account_create::STILL_BEING_CREATED
+        );
         for name in ["bravo1", "charlie1"] {
             // Another host in the same /64 shares the address bucket.
             let mut peer = Peer::quic(service.address(), &limits, "2001:db8:5:6::2");

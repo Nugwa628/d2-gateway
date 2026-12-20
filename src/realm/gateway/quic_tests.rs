@@ -210,7 +210,7 @@ fn mcp_reopens_are_limited_per_connection_without_closing_it() {
     let lobby = Lobby::start();
     let mut bncs = login(&lobby, "churn1");
     let mut opened = 0;
-    for _ in 0..8 {
+    for _ in 0..9 {
         let granted = ticket(&mut bncs);
         match McpSession::connect_via(&bncs, &granted) {
             Ok(mcp) => {
@@ -220,7 +220,8 @@ fn mcp_reopens_are_limited_per_connection_without_closing_it() {
             Err(_) => break,
         }
     }
-    assert_eq!(opened, 6);
+    // 1 initial MCP stream (stream 4) + 6 reopens (streams 8..28); 7th reopen is refused.
+    assert_eq!(opened, 7);
     bncs.ping().unwrap();
     assert!(!bncs.quic_conn().unwrap().is_closed());
 }

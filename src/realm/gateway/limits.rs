@@ -30,6 +30,7 @@ pub(super) struct Limits {
     login_conn: Bucket<ConnKey>,
     login_account: Bucket<AccountKey>,
     register_addr: Bucket<AddrKey>,
+    register_conn: Bucket<ConnKey>,
     create_game: Bucket<AccountKey>,
     join_game: Bucket<AccountKey>,
     chat: Bucket<AccountKey>,
@@ -59,6 +60,7 @@ impl Default for Limits {
             login_conn: Bucket::new(RATE_LOGIN_PER_CONN),
             login_account: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
             register_addr: Bucket::new(RATE_REGISTER_PER_ADDR),
+            register_conn: Bucket::new(RATE_REGISTER_PER_ADDR),
             create_game: Bucket::new(RATE_CREATE_GAME_PER_ACCOUNT),
             join_game: Bucket::new(RATE_JOIN_GAME_PER_ACCOUNT),
             chat: Bucket::new(RATE_CHAT_PER_ACCOUNT),
@@ -81,6 +83,10 @@ impl Limits {
 
     pub(super) fn register_addr(&self, peer: IpAddr) -> bool {
         self.register_addr.admit(AddrKey::of(peer))
+    }
+
+    pub(super) fn register(&self, conn: ConnId) -> bool {
+        self.register_conn.admit(ConnKey(conn))
     }
 
     pub(super) fn create_game(&self, account: &str) -> bool {

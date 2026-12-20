@@ -146,11 +146,13 @@ fn serve_connection(gateway: &Arc<Gateway>, conn: &QuicConn) {
             return;
         }
         // The transport admits one MCP stream at a time and resets any other with MCP_BUSY.
+        let mut mcp_opened = false;
         while let Ok(stream) = conn.accept_bi() {
-            if !gateway.limits.mcp_reopen(conn_id) {
+            if mcp_opened && !gateway.limits.mcp_reopen(conn_id) {
                 let _ = stream.shutdown(Shutdown::Both);
                 continue;
             }
+            mcp_opened = true;
             let origin = origin.clone();
             let spawned = thread::Builder::new()
                 .name("lobby-mcp".into())
