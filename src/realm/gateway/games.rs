@@ -383,7 +383,7 @@ impl Games {
     fn accepts(&self, record: &GsRecord) -> bool {
         let ip = Ipv4Addr::from(record.ip);
         record.game_port != 0
-            && record.game_port == self.port
+            && (self.policy.require_quic() || record.game_port == self.port)
             && !ip.is_unspecified()
             && !ip.is_multicast()
             && !ip.is_broadcast()
@@ -2086,6 +2086,37 @@ mod tests {
             let joined = games.join_ex(&hero, &join, true, false);
             assert_eq!(joined.reply.result, result::OK);
             assert!(joined.endpoint.is_none());
+            worker.join().unwrap();
+        }
+
+        #[test]
+        fn quic_only_accepts_ephemeral_node_port_while_tcp_requires_game_port() {
+            let service = crate::native::test_service();
+            let mut host = Host::start(service.address(), None);
+            host.record.game_port = 47442;
+            host.publish(&encoded(&["127.0.0.1:47442", "[::1]:47442"], false));
+            // TCP mode still requires the heartbeat port to match --game-port.
+            let mut tcp_games = quic_games(service.address(), TransportPolicy::Tcp);
+            assert_eq!(tcp_games.create(&selected(), &create()).result, DOWN);
+            // QuicOnly uses the candidate ports carried in gs-endpoint / 0xE4.
+            let mut games = quic_games(service.address(), TransportPolicy::QuicOnly);
+            let worker = host.serve(904, vec![true, false]);
+            let hero = selected();
+            assert_eq!(games.create(&hero, &create()).result, result::OK);
+            let join = mc::JoinGame {
+                request_id: 41,
+                game_name: "Round".into(),
+                password: String::new(),
+            };
+            let joined = games.join_ex(&hero, &join, true, true);
+            assert_eq!(joined.reply.result, result::OK);
+            assert_eq!(
+                joined.endpoint.unwrap().candidates,
+                [
+                    "127.0.0.1:47442".parse::<SocketAddr>().unwrap(),
+                    "[::1]:47442".parse().unwrap(),
+                ]
+            );
             worker.join().unwrap();
         }
     }
