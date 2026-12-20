@@ -14,6 +14,7 @@ const LOAD_GRANTS: &[u8] = include_bytes!("../scripts/load_grants.lua");
 // Host registrations outlive their expiring heartbeat records.
 const MAX_REGISTRATIONS: u64 = 4096;
 const HEARTBEAT: &[u8] = include_bytes!("../scripts/heartbeat.lua");
+const ENDPOINT: &[u8] = include_bytes!("../scripts/endpoint.lua");
 
 // The game may have closed, or the GSID changed hands, since discovery. Never queue
 // behind abandoned work or accept a reply already present before this request.
@@ -57,6 +58,13 @@ impl Store {
         let key = hex_key("realmd:gs:", gsid);
         self.command(&[b"EVAL", HEARTBEAT, b"1", key.as_bytes()], |reader| {
             read_value(reader, *HEARTBEAT_LENGTH.end())
+        })
+    }
+
+    pub(in crate::realm) fn gateway_endpoint(&mut self, gsid: u32) -> io::Result<Option<Vec<u8>>> {
+        let key = d2_realm::control::gs_endpoint_key(gsid);
+        self.command(&[b"EVAL", ENDPOINT, b"1", key.as_bytes()], |reader| {
+            read_value(reader, d2_realm::control::GS_ENDPOINT_MAX_BYTES)
         })
     }
 

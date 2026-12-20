@@ -1,15 +1,20 @@
-//! A single realm gateway owns the two lobby listeners and the game event queue.
+//! A single realm gateway owns the lobby listeners and the game event queue.
 //! Game traffic connects directly to a registered server after a successful grant.
 
 mod bncs;
 pub(crate) mod characters;
 mod games;
+mod limits;
 mod mcp;
+#[cfg(feature = "quic")]
+mod quic;
+#[cfg(all(test, feature = "quic"))]
+mod quic_tests;
 mod roster;
 
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener},
     num::NonZeroU16,
     sync::{Arc, Mutex, MutexGuard},
     thread::{self, JoinHandle},
@@ -24,20 +29,35 @@ use d2_bnet::{
     mcp_client::McpClient,
     wire::WireError,
 };
+use d2_transport::{PeerStream, TransportPolicy, udp::validate_endpoint_ip};
 
 const MAX_CONNECTIONS: usize = 256;
 const INCOMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
+// A final reply on a QUIC stream must reach the peer before the stream is dropped.
+const FINAL_DRAIN: Duration = Duration::from_secs(2);
+
+#[cfg(feature = "quic")]
+pub use quic::QuicConfig;
+#[cfg(feature = "quic")]
+type QuicServer = quic::Server;
+#[cfg(not(feature = "quic"))]
+type QuicServer = std::convert::Infallible;
 
 pub struct Config {
     pub(crate) characters: Option<Arc<characters::Provider>>,
     pub rotw_enabled: bool,
-    pub bind: SocketAddrV4,
-    pub mcp_bind: SocketAddrV4,
+    pub policy: TransportPolicy,
+    pub bind: SocketAddr,
+    /// The TCP realm listener; unused under `QuicOnly`.
+    pub mcp_bind: SocketAddr,
     pub store_addr: SocketAddr,
     pub claims: crate::native::Claims,
     pub game_port: NonZeroU16,
     pub realm: String,
-    pub advertise: Option<Ipv4Addr>,
+    /// The operator's allow-list of game host addresses (loopback is always allowed).
+    pub advertise: Vec<IpAddr>,
+    #[cfg(feature = "quic")]
+    pub quic: Option<QuicConfig>,
 }
 
 impl Config {
@@ -49,22 +69,58 @@ impl Config {
         }
     }
 
+    /// The IPv4 address the TCP realm ticket names.
+    fn advertise_v4(&self) -> Option<Ipv4Addr> {
+        self.advertise.iter().find_map(|ip| match ip {
+            IpAddr::V4(ip) => Some(*ip),
+            IpAddr::V6(_) => None,
+        })
+    }
+
+    fn tcp_binds(&self) -> io::Result<(SocketAddrV4, SocketAddrV4)> {
+        let (SocketAddr::V4(bind), SocketAddr::V4(mcp)) = (self.bind, self.mcp_bind) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP gateway listeners must be IPv4",
+            ));
+        };
+        Ok((bind, mcp))
+    }
+
     fn validate(&self) -> io::Result<()> {
-        let local = self.bind.ip().is_loopback() && self.mcp_bind.ip().is_loopback();
-        if self.advertise.is_none() && !local {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "non-loopback gateway listeners require --advertise IPV4",
-            ));
+        if self.policy.allows_tcp() {
+            let (bind, mcp) = self.tcp_binds()?;
+            if self.advertise_v4().is_none() && !(bind.ip().is_loopback() && mcp.ip().is_loopback())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "non-loopback gateway listeners require --advertise IPV4",
+                ));
+            }
         }
-        if self
-            .advertise
-            .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
-        {
+        if self.policy.allows_quic() {
+            #[cfg(not(feature = "quic"))]
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a unicast gateway address",
+                io::ErrorKind::Unsupported,
+                "this build has no QUIC support (rebuild with --features quic)",
             ));
+            #[cfg(feature = "quic")]
+            if self.quic.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the QUIC listener requires a TLS identity",
+                ));
+            }
+        }
+        validate_endpoint_ip(self.bind.ip())?;
+        for ip in &self.advertise {
+            validate_endpoint_ip(*ip)?;
+            if ip.is_unspecified() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a unicast gateway address",
+                ));
+            }
         }
         if !(1..=31).contains(&self.realm.len())
             || self.realm.trim().is_empty()
@@ -88,9 +144,12 @@ struct Gateway {
     rotw_enabled: bool,
     store_addr: SocketAddr,
     realm: String,
+    // The TCP realm ticket's address; a placeholder when the lobby is QUIC only.
     mcp: SocketAddrV4,
     tickets: bncs::Tickets,
     games: Mutex<games::Games>,
+    #[cfg_attr(not(feature = "quic"), allow(dead_code))]
+    limits: Arc<limits::Limits>,
     stop: StopHandle,
 }
 
@@ -111,12 +170,34 @@ fn lock_games(games: &Mutex<games::Games>) -> io::Result<MutexGuard<'_, games::G
 }
 
 impl Gateway {
-    fn session(&self, mut stream: TcpStream, protocol: Protocol) -> io::Result<()> {
+    /// Runs one lobby stream to its end; a QUIC stream is finished and drained so its final reply arrives.
+    fn session(
+        &self,
+        mut stream: PeerStream,
+        protocol: Protocol,
+        origin: Option<limits::Origin>,
+    ) -> io::Result<()> {
+        let result = self.serve_stream(&mut stream, protocol, origin);
+        if stream.is_quic() {
+            let _ = stream.finish_and_drain(FINAL_DRAIN);
+        }
+        result
+    }
+
+    fn serve_stream(
+        &self,
+        stream: &mut PeerStream,
+        protocol: Protocol,
+        origin: Option<limits::Origin>,
+    ) -> io::Result<()> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_millis(250)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut store = Store::for_namespace(self.store_addr, self.namespace);
-        let mut bncs = bncs::Session::new();
+        let mut bncs = match &origin {
+            Some(origin) => bncs::Session::quic(origin.clone()),
+            None => bncs::Session::new(),
+        };
         let (inspect, starter);
         let profile = if let Some(provider) = self.characters.as_deref() {
             inspect = move |bytes: &[u8]| provider.inspect(bytes);
@@ -131,7 +212,10 @@ impl Gateway {
         } else {
             roster::Profile::Legacy
         };
-        let mut mcp = mcp::Session::with_rotw_enabled(profile, self.rotw_enabled);
+        let mut mcp = match origin {
+            Some(origin) => mcp::Session::quic(profile, self.rotw_enabled, origin),
+            None => mcp::Session::with_rotw_enabled(profile, self.rotw_enabled),
+        };
         let mut pending = Vec::new();
         let mut block = [0; 4096];
         let mut selector = true;
@@ -245,7 +329,7 @@ fn accept(
                 workers.push(thread::Builder::new().name("lobby".into()).spawn(move || {
                     // A rejected frame closes only the offending connection. Never log
                     // account names, proofs, ticket contents or other peer input.
-                    let _ = shared.session(stream, protocol);
+                    let _ = shared.session(stream.into(), protocol, None);
                 })?);
             }
         }
@@ -254,76 +338,156 @@ fn accept(
     Ok(())
 }
 
+#[cfg(feature = "quic")]
+fn run_quic(shared: &Arc<Gateway>, server: &QuicServer) -> io::Result<()> {
+    server.accept(shared)
+}
+
+#[cfg(not(feature = "quic"))]
+fn run_quic(_: &Arc<Gateway>, server: &QuicServer) -> io::Result<()> {
+    match *server {}
+}
+
 pub fn serve(config: Config, stop: StopHandle) -> io::Result<()> {
-    config.validate()?;
-    let bncs = TcpListener::bind(config.bind)?;
-    let mcp = TcpListener::bind(config.mcp_bind)?;
-    bncs.set_nonblocking(true)?;
-    mcp.set_nonblocking(true)?;
-    let mut address = config.mcp_bind;
-    address.set_port(mcp.local_addr()?.port());
-    let mut games = games::Games::for_namespace(
-        config.store_addr,
-        config.game_port.get(),
-        config.namespace(),
-    );
-    if let Some(ip) = config.advertise {
-        games.allow_advertised(ip);
-        address.set_ip(ip);
-    }
-    let shared = Arc::new(Gateway {
-        namespace: config.namespace(),
-        characters: config.characters,
-        rotw_enabled: config.rotw_enabled,
-        store_addr: config.store_addr,
-        realm: config.realm,
-        mcp: address,
-        tickets: bncs::Tickets::new(config.claims),
-        games: Mutex::new(games),
-        stop,
-    });
-    let mut workers = Vec::new();
-    let events = shared.clone();
-    let ticker = thread::Builder::new()
-        .name("realm-events".into())
-        .spawn(move || {
-            let mut offline = false;
-            while !events.stop.is_requested() {
-                let Ok(games) = events.games.lock() else {
-                    events.stop.request_stop();
-                    break;
-                };
-                let failed = events.tickets.reconcile(games).is_err();
-                if failed && !offline {
-                    eprintln!(
-                        "gateway cannot update its game registry or account claims, retrying"
-                    );
-                }
-                offline = failed;
-                thread::park_timeout(Duration::from_secs(1));
+    Serving::bind(config, stop)?.run()
+}
+
+/// A gateway with its listeners bound and not yet accepting.
+pub(crate) struct Serving {
+    shared: Arc<Gateway>,
+    tcp: Option<(TcpListener, TcpListener)>,
+    quic: Option<QuicServer>,
+}
+
+impl Serving {
+    pub(crate) fn bind(config: Config, stop: StopHandle) -> io::Result<Self> {
+        config.validate()?;
+        let tcp = if config.policy.allows_tcp() {
+            let (bind, mcp) = config.tcp_binds()?;
+            let bncs = TcpListener::bind(bind)?;
+            let mcp = TcpListener::bind(mcp)?;
+            bncs.set_nonblocking(true)?;
+            mcp.set_nonblocking(true)?;
+            Some((bncs, mcp))
+        } else {
+            None
+        };
+        #[cfg(feature = "quic")]
+        let quic = match (config.policy.allows_quic(), &config.quic) {
+            (true, Some(quic)) => Some(quic::Server::bind(config.bind, quic)?),
+            _ => None,
+        };
+        #[cfg(not(feature = "quic"))]
+        let quic: Option<QuicServer> = None;
+        let mut address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        if let Some((_, mcp)) = &tcp {
+            address = config.tcp_binds()?.1;
+            address.set_port(mcp.local_addr()?.port());
+            if let Some(ip) = config.advertise_v4() {
+                address.set_ip(ip);
             }
-        })?;
-    let result = (|| {
-        writeln!(
-            io::stdout(),
-            "gateway listening {} {}",
-            bncs.local_addr()?,
-            mcp.local_addr()?
-        )?;
-        io::stdout().flush()?;
-        accept(
-            &shared,
-            [(bncs, Protocol::Bncs), (mcp, Protocol::Mcp)],
-            &mut workers,
-        )
-    })();
-    shared.stop.request_stop();
-    ticker.thread().unpark();
-    for worker in workers {
-        let _ = worker.join();
+        }
+        let mut games = games::Games::for_namespace(
+            config.store_addr,
+            config.game_port.get(),
+            config.namespace(),
+        );
+        games.set_policy(config.policy);
+        for ip in &config.advertise {
+            games.allow_advertised(*ip);
+        }
+        let shared = Arc::new(Gateway {
+            namespace: config.namespace(),
+            characters: config.characters,
+            rotw_enabled: config.rotw_enabled,
+            store_addr: config.store_addr,
+            realm: config.realm,
+            mcp: address,
+            tickets: bncs::Tickets::new(config.claims),
+            games: Mutex::new(games),
+            limits: Arc::default(),
+            stop,
+        });
+        Ok(Self { shared, tcp, quic })
     }
-    ticker
-        .join()
-        .map_err(|_| io::Error::other("gateway event worker failed"))?;
-    result
+
+    #[cfg(all(test, feature = "quic"))]
+    fn quic(&self) -> &QuicServer {
+        self.quic.as_ref().expect("QUIC listener")
+    }
+
+    pub(crate) fn run(self) -> io::Result<()> {
+        let Self { shared, tcp, quic } = self;
+        let mut workers = Vec::new();
+        let events = shared.clone();
+        let ticker = thread::Builder::new()
+            .name("realm-events".into())
+            .spawn(move || {
+                let mut offline = false;
+                while !events.stop.is_requested() {
+                    let Ok(games) = events.games.lock() else {
+                        events.stop.request_stop();
+                        break;
+                    };
+                    let failed = events.tickets.reconcile(games).is_err();
+                    if failed && !offline {
+                        eprintln!(
+                            "gateway cannot update its game registry or account claims, retrying"
+                        );
+                    }
+                    offline = failed;
+                    thread::park_timeout(Duration::from_secs(1));
+                }
+            })?;
+        let result = (|| {
+            if let Some((bncs, mcp)) = &tcp {
+                writeln!(
+                    io::stdout(),
+                    "gateway listening {} {}",
+                    bncs.local_addr()?,
+                    mcp.local_addr()?
+                )?;
+            }
+            #[cfg(feature = "quic")]
+            if let Some(server) = &quic {
+                writeln!(
+                    io::stdout(),
+                    "gateway quic listening {}",
+                    server.describe()?
+                )?;
+            }
+            io::stdout().flush()?;
+            match (tcp, &quic) {
+                (Some((bncs, mcp)), None) => accept(
+                    &shared,
+                    [(bncs, Protocol::Bncs), (mcp, Protocol::Mcp)],
+                    &mut workers,
+                ),
+                (None, Some(server)) => run_quic(&shared, server),
+                (Some((bncs, mcp)), Some(server)) => thread::scope(|scope| {
+                    let quic = scope.spawn(|| run_quic(&shared, server));
+                    let tcp = accept(
+                        &shared,
+                        [(bncs, Protocol::Bncs), (mcp, Protocol::Mcp)],
+                        &mut workers,
+                    );
+                    shared.stop.request_stop();
+                    let quic = quic
+                        .join()
+                        .map_err(|_| io::Error::other("gateway QUIC acceptor failed"))?;
+                    tcp.and(quic)
+                }),
+                (None, None) => Err(io::Error::other("gateway has no listener")),
+            }
+        })();
+        shared.stop.request_stop();
+        ticker.thread().unpark();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        ticker
+            .join()
+            .map_err(|_| io::Error::other("gateway event worker failed"))?;
+        result
+    }
 }

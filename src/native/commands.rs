@@ -190,6 +190,25 @@ pub(super) fn heartbeat(
     }
 }
 
+pub(super) fn endpoint(
+    db: &mut Db,
+    expiry: &mut Expiry,
+    keys: &[Bytes],
+    args: &[Bytes],
+) -> Result<Reply> {
+    let ([endpoint], []) = (keys, args) else {
+        return Err(ARITY);
+    };
+    if !endpoint.starts_with(b"gs-endpoint:") {
+        return Err("invalid endpoint key");
+    }
+    if live(expiry, endpoint) {
+        get(db, endpoint)
+    } else {
+        Ok(Reply::Nil)
+    }
+}
+
 pub(super) fn enqueue(
     db: &mut Db,
     expiry: &mut Expiry,

@@ -183,7 +183,7 @@ fn concurrent_proofs_share_one_account_until_both_sockets_leave() {
     );
     let startup = owner.realm(server, REALM).startup(true).unwrap();
     drop(owner);
-    let lobby = other.tickets.consume(&startup).unwrap();
+    let lobby = other.tickets.consume(&startup, None).unwrap();
     assert_eq!(&*lobby, "local");
     assert_eq!(other.logon("Local", retry, &VERIFIER), bs::logon::CLOSED);
     drop(lobby);
@@ -312,9 +312,9 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         assert!(ticket.ip_address.addr().is_loopback());
         assert_eq!(ticket.port.0, 6100);
         let startup = reply.startup(include_name).unwrap();
-        let lobby = peer.tickets.consume(&startup).unwrap();
+        let lobby = peer.tickets.consume(&startup, None).unwrap();
         assert_eq!(&*lobby, "local");
-        assert_eq!(peer.tickets.consume(&startup), None);
+        assert_eq!(peer.tickets.consume(&startup, None), None);
         assert_eq!(
             peer.realm(server, REALM).mcp_status,
             bs::realm_logon::UNAVAILABLE
@@ -364,10 +364,10 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
     let address = "127.0.0.1:6100".parse().unwrap();
     let startup = peer
         .tickets
-        .issue(&account, CLIENT, address)?
+        .issue(&account, CLIENT, address, None)?
         .startup(true)
         .unwrap();
-    let lobby = peer.tickets.consume(&startup).unwrap();
+    let lobby = peer.tickets.consume(&startup, None).unwrap();
     peer.session.phase = Phase::SignedIn {
         tokens: Tokens {
             client: CLIENT,
@@ -448,7 +448,168 @@ fn check_registration_is_canonical_persistent_and_cannot_claim_an_existing_roste
     );
     let startup = next.realm(server, REALM).startup(true).unwrap();
     assert_eq!(
-        next.tickets.consume(&startup).as_deref(),
+        next.tickets.consume(&startup, None).as_deref(),
         Some(canonical.as_str())
     );
+}
+
+mod quic {
+    use super::*;
+    use crate::realm::gateway::limits::{Limits, Origin};
+    use d2_transport::ConnId;
+
+    const WRONG: [u8; 20] = [0; 20];
+
+    impl Peer {
+        fn quic(store: SocketAddr, limits: &Arc<Limits>, ip: &str) -> Self {
+            let origin = Origin {
+                conn: ConnId::next(),
+                peer: ip.parse().unwrap(),
+                limits: limits.clone(),
+            };
+            Self {
+                session: Session::quic(origin),
+                ..Self::new(store)
+            }
+        }
+    }
+
+    #[test]
+    fn logon_charges_the_address_once_then_the_connection_and_account() {
+        let service = crate::native::test_service();
+        let limits = Arc::new(Limits::default());
+        let mut first = Peer::quic(service.address(), &limits, "198.51.100.9");
+        let server = first.connect();
+        assert_eq!(first.register("local", VERIFIER), bs::account_create::OK);
+        let statuses: Vec<u32> = (0..7)
+            .map(|_| first.logon("local", server, &WRONG))
+            .collect();
+        assert_eq!(statuses[..5], [bs::logon::WRONG_PASSWORD; 5]);
+        assert_eq!(statuses[5..], [bs::logon::CLOSED; 2]);
+        // Six requests cost the address one token, so nine more connections still fit the ten.
+        for index in 0..9 {
+            let mut peer = Peer::quic(service.address(), &limits, "::ffff:198.51.100.9");
+            let server = peer.connect();
+            let status = peer.logon(&format!("nobody{index}"), server, &WRONG);
+            assert_eq!(status, bs::logon::NO_ACCOUNT, "connection {index}");
+        }
+        let mut late = Peer::quic(service.address(), &limits, "198.51.100.9");
+        let server = late.connect();
+        assert_eq!(late.logon("nobody", server, &WRONG), bs::logon::CLOSED);
+        // The refusal sticks to the connection even when a token has come back since.
+        assert_eq!(late.logon("other", server, &WRONG), bs::logon::CLOSED);
+        let mut elsewhere = Peer::quic(service.address(), &limits, "198.51.100.10");
+        let server = elsewhere.connect();
+        assert_eq!(
+            elsewhere.logon("nobody", server, &WRONG),
+            bs::logon::NO_ACCOUNT
+        );
+    }
+
+    #[test]
+    fn logon_is_limited_per_account_across_connections() {
+        let service = crate::native::test_service();
+        let limits = Arc::new(Limits::default());
+        let statuses: Vec<u32> = (1..=11)
+            .map(|index| {
+                let mut peer =
+                    Peer::quic(service.address(), &limits, &format!("198.51.100.{index}"));
+                let server = peer.connect();
+                peer.logon("Shared", server, &WRONG)
+            })
+            .collect();
+        assert_eq!(statuses[..10], [bs::logon::NO_ACCOUNT; 10]);
+        assert_eq!(statuses[10], bs::logon::CLOSED);
+    }
+
+    #[test]
+    fn register_charges_the_address_once_per_connection() {
+        let service = crate::native::test_service();
+        let limits = Arc::new(Limits::default());
+        let ip = "2001:db8:5:6::1";
+        let mut first = Peer::quic(service.address(), &limits, ip);
+        first.connect();
+        for name in ["alpha1", "alpha2", "alpha3", "alpha4", "alpha5"] {
+            assert_eq!(
+                first.register(name, VERIFIER),
+                bs::account_create::OK,
+                "{name}"
+            );
+        }
+        for name in ["bravo1", "charlie1"] {
+            // Another host in the same /64 shares the address bucket.
+            let mut peer = Peer::quic(service.address(), &limits, "2001:db8:5:6::2");
+            peer.connect();
+            assert_eq!(
+                peer.register(name, VERIFIER),
+                bs::account_create::OK,
+                "{name}"
+            );
+        }
+        let mut refused = Peer::quic(service.address(), &limits, ip);
+        refused.connect();
+        for name in ["delta1", "delta2"] {
+            assert_eq!(
+                refused.register(name, VERIFIER),
+                bs::account_create::STILL_BEING_CREATED
+            );
+        }
+        // Registrations that never reach the store leave no account behind.
+        let mut check = Peer::new(service.address());
+        check.connect();
+        assert_eq!(check.register("delta1", VERIFIER), bs::account_create::OK);
+    }
+
+    #[test]
+    fn chat_lines_are_limited_per_account() {
+        let service = crate::native::test_service();
+        let limits = Arc::new(Limits::default());
+        let mut peer = Peer::quic(service.address(), &limits, "198.51.100.77");
+        peer.session.phase = Phase::SignedIn {
+            tokens: Tokens {
+                client: CLIENT,
+                server: 7,
+            },
+            account: peer.tickets.reserve("talker".into()).unwrap().unwrap(),
+            chat: None,
+        };
+        let line = || bc::ChatCommand {
+            text: "hello".into(),
+        };
+        for _ in 0..5 {
+            assert!(peer.send(line()).unwrap().is_empty());
+        }
+        let replies = peer.send(line()).unwrap();
+        let [Server::ChatEvent(event)] = replies.as_slice() else {
+            panic!("expected a chat error")
+        };
+        assert_eq!(event.event_id, bs::chat_event::ERROR);
+        // The same account on another connection shares the bucket.
+        let mut other = Peer::quic(service.address(), &limits, "198.51.100.78");
+        other.session.phase = Phase::SignedIn {
+            tokens: Tokens {
+                client: CLIENT,
+                server: 7,
+            },
+            account: other.tickets.reserve("Talker".into()).unwrap().unwrap(),
+            chat: None,
+        };
+        assert_eq!(other.send(line()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn quic_tickets_name_the_connection_that_asked_for_them() {
+        let service = crate::native::test_service();
+        let limits = Arc::new(Limits::default());
+        let mut peer = Peer::quic(service.address(), &limits, "198.51.100.5");
+        let conn = peer.session.origin.as_ref().unwrap().conn;
+        let server = peer.connect();
+        assert_eq!(peer.register("local", VERIFIER), bs::account_create::OK);
+        assert_eq!(peer.logon("local", server, &VERIFIER), bs::logon::OK);
+        let startup = peer.realm(server, REALM).startup(true).unwrap();
+        assert_eq!(peer.tickets.consume(&startup, None), None);
+        assert_eq!(peer.tickets.consume(&startup, Some(ConnId::next())), None);
+        let lobby = peer.tickets.consume(&startup, Some(conn)).unwrap();
+        assert_eq!(&*lobby, "local");
+    }
 }

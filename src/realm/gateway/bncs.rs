@@ -14,7 +14,7 @@ use d2_bnet::{
     wire::{CBytes, text_bytes},
 };
 
-use super::{games, lock_games};
+use super::{games, limits::Origin, lock_games};
 use crate::realm::{store::Store, wire::valid_identity};
 
 mod accounts;
@@ -51,15 +51,55 @@ enum Phase {
     },
 }
 
+/// The one-time address verdicts of a connection; a refusal stays for the connection's life.
+#[derive(Default)]
+struct AddrVerdicts {
+    login: Option<bool>,
+    register: Option<bool>,
+}
+
 pub(super) struct Session {
     phase: Phase,
+    origin: Option<Origin>,
+    verdicts: AddrVerdicts,
 }
 
 impl Session {
     pub(super) fn new() -> Self {
         Self {
             phase: Phase::Connected,
+            origin: None,
+            verdicts: AddrVerdicts::default(),
         }
+    }
+
+    /// A session on a QUIC connection: tickets bind to its `ConnId` and requests are rate limited.
+    pub(super) fn quic(origin: Origin) -> Self {
+        Self {
+            origin: Some(origin),
+            ..Self::new()
+        }
+    }
+
+    fn allow_logon(&mut self, account: &str) -> bool {
+        let Some(origin) = &self.origin else {
+            return true;
+        };
+        let by_addr = *self
+            .verdicts
+            .login
+            .get_or_insert_with(|| origin.limits.login_addr(origin.peer));
+        by_addr && origin.limits.login(origin.conn, account)
+    }
+
+    fn allow_register(&mut self) -> bool {
+        let Some(origin) = &self.origin else {
+            return true;
+        };
+        *self
+            .verdicts
+            .register
+            .get_or_insert_with(|| origin.limits.register_addr(origin.peer))
     }
 
     fn challenge(&mut self, info: bc::AuthInfo) -> io::Result<bs::AuthInfo> {
@@ -130,17 +170,38 @@ impl Session {
                 }
                 .into()
             }
-            (Checked(_), Client::CreateAccount2(request)) => bs::CreateAccount2 {
-                status: accounts::create(store, request)?,
-                suggestion: None,
+            (Checked(_), Client::CreateAccount2(request)) => {
+                if !self.allow_register() {
+                    return Ok(vec![
+                        bs::CreateAccount2 {
+                            status: bs::account_create::STILL_BEING_CREATED,
+                            suggestion: None,
+                        }
+                        .into(),
+                    ]);
+                }
+                bs::CreateAccount2 {
+                    status: accounts::create(store, request)?,
+                    suggestion: None,
+                }
+                .into()
             }
-            .into(),
             (Checked(tokens), Client::LogonResponse2(request)) => {
-                let (status, info) = match accounts::logon(store, *tokens, request)? {
+                let tokens = *tokens;
+                if !self.allow_logon(&request.account) {
+                    return Ok(vec![
+                        bs::LogonResponse2 {
+                            status: bs::logon::CLOSED,
+                            info: Some("Too many logon attempts. Try again later.".into()),
+                        }
+                        .into(),
+                    ]);
+                }
+                let (status, info) = match accounts::logon(store, tokens, request)? {
                     Ok(account) => match admit(tickets, games, account) {
                         Ok(Some(account)) => {
                             self.phase = SignedIn {
-                                tokens: *tokens,
+                                tokens,
                                 account,
                                 chat: None,
                             };
@@ -192,7 +253,8 @@ impl Session {
                     if games.account_busy(account)? {
                         refused(request.client_token, bs::realm_logon::UNAVAILABLE)
                     } else {
-                        tickets.issue(account, tokens.client, mcp)?.into()
+                        let conn = self.origin.as_ref().map(|origin| origin.conn);
+                        tickets.issue(account, tokens.client, mcp, conn)?.into()
                     }
                 }
             }
@@ -219,11 +281,25 @@ impl Session {
                 *chat = None;
                 return Ok(Vec::new());
             }
+            (SignedIn { account, .. }, Client::ChatCommand(_)) => {
+                let limited = self
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| !origin.limits.chat(account));
+                return Ok(limited
+                    .then(|| {
+                        bs::ChatEvent {
+                            event_id: bs::chat_event::ERROR,
+                            text: CBytes(b"You are sending messages too quickly.".to_vec()),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .into_iter()
+                    .collect());
+            }
             // A game ending leaves the account signed in for the next MCP handoff.
-            (
-                SignedIn { .. },
-                Client::LeaveGame(_) | Client::ChatCommand(_) | Client::Other { .. },
-            ) => {
+            (SignedIn { .. }, Client::LeaveGame(_) | Client::Other { .. }) => {
                 return Ok(Vec::new());
             }
             _ => return Err(invalid_request()),

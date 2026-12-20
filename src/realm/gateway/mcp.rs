@@ -12,7 +12,11 @@ use d2_bnet::{
     mcp_server::{self as ms, McpServer as Server, result},
 };
 
-use super::{bncs, games, lock_games, roster};
+use super::{
+    bncs, games,
+    limits::{Limits, Origin},
+    lock_games, roster,
+};
 use crate::realm::store::Store;
 
 /// Entitlement bit matching `bnet_crypt_vm::ROTW_DLC`.
@@ -22,10 +26,13 @@ pub(super) struct Session<'a> {
     profile: roster::Profile<'a>,
     rotw_enabled: bool,
     lobby: Option<Lobby>,
+    origin: Option<Origin>,
 }
 
 struct Lobby {
     account: Arc<str>,
+    // Set on a QUIC stream: game joins carry their 0xE4 endpoint and requests are rate limited.
+    quic: Option<Arc<Limits>>,
     listed: bool,
     terror: TerrorState,
     selection: Option<Selection>,
@@ -153,6 +160,15 @@ impl<'a> Session<'a> {
             profile,
             rotw_enabled,
             lobby: None,
+            origin: None,
+        }
+    }
+
+    /// A session on one MCP stream of a QUIC connection; its startup ticket must come from that connection's BNCS.
+    pub(super) fn quic(profile: roster::Profile<'a>, rotw_enabled: bool, origin: Origin) -> Self {
+        Self {
+            origin: Some(origin),
+            ..Self::with_rotw_enabled(profile, rotw_enabled)
         }
     }
 
@@ -183,11 +199,13 @@ impl<'a> Session<'a> {
         if let Client::Startup(request) = message {
             // A second startup cannot switch the connection to another account
             // or leave a previous selection usable after a failed handoff.
+            let conn = self.origin.as_ref().map(|origin| origin.conn);
             let result = if self.lobby.take().is_none()
-                && let Some(account) = tickets.consume(&request)
+                && let Some(account) = tickets.consume(&request, conn)
             {
                 self.lobby = Some(Lobby {
                     account,
+                    quic: self.origin.as_ref().map(|origin| origin.limits.clone()),
                     listed: false,
                     terror: TerrorState::default(),
                     selection: None,
@@ -376,6 +394,12 @@ impl Lobby {
                 // Consume before refresh, including failed attempts. A replay after
                 // selection, roster refresh or an ambiguous backend timeout must fail.
                 let game = if self.terror.reserve(nonce) && !self.terror.confirmed.is_empty() {
+                    if self.limited(Limits::create_game) {
+                        return Ok(ms::TerrorZones::Create {
+                            nonce,
+                            game: refused(result::GAME_SERVERS_DOWN),
+                        });
+                    }
                     match self.refresh(store, profile)? {
                         Ok(hero) if self.terror.matches(&hero) => games
                             .create_with_choice_and_entitlement(
@@ -393,6 +417,13 @@ impl Lobby {
                 ms::TerrorZones::Create { nonce, game }
             }
         })
+    }
+
+    /// True when this QUIC session's account has used up the bucket `take` draws from.
+    fn limited(&self, take: fn(&Limits, &str) -> bool) -> bool {
+        self.quic
+            .as_ref()
+            .is_some_and(|limits| !take(limits, &self.account))
     }
 
     fn refresh(
@@ -435,6 +466,29 @@ impl Lobby {
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
     ) -> io::Result<Vec<Server>> {
+        match &message {
+            Client::CreateGame(request) if self.limited(Limits::create_game) => {
+                return Ok(vec![
+                    ms::CreateGame {
+                        request_id: request.request_id,
+                        result: result::GAME_SERVERS_DOWN,
+                        ..Default::default()
+                    }
+                    .into(),
+                ]);
+            }
+            Client::JoinGame(request) if self.limited(Limits::join_game) => {
+                return Ok(vec![
+                    ms::JoinGame {
+                        request_id: request.request_id,
+                        result: result::GAME_SERVERS_DOWN,
+                        ..Default::default()
+                    }
+                    .into(),
+                ]);
+            }
+            _ => {}
+        }
         let selected = self.refresh(store, profile)?;
         let reply: Server = match message {
             Client::GameList(request) => {
@@ -459,12 +513,9 @@ impl Lobby {
             }
             .into(),
             Client::CreateGame(request) => match selected {
-                Ok(hero) => games.create_with_choice_and_entitlement(
-                    &hero,
-                    &request,
-                    None,
-                    rotw_allowed,
-                ),
+                Ok(hero) => {
+                    games.create_with_choice_and_entitlement(&hero, &request, None, rotw_allowed)
+                }
                 Err(result) => ms::CreateGame {
                     request_id: request.request_id,
                     result,
@@ -472,24 +523,33 @@ impl Lobby {
                 },
             }
             .into(),
-            Client::JoinGame(request) => match selected {
-                Ok(hero) => {
-                    let reply = games.join_with_entitlement(&hero, &request, rotw_allowed);
-                    if reply.result == result::OK {
-                        self.selection
-                            .as_mut()
-                            .expect("refreshed selection")
-                            .joined()?;
+            Client::JoinGame(request) => {
+                let joined = match selected {
+                    Ok(hero) => {
+                        let joined =
+                            games.join_ex(&hero, &request, rotw_allowed, self.quic.is_some());
+                        if joined.reply.result == result::OK {
+                            self.selection
+                                .as_mut()
+                                .expect("refreshed selection")
+                                .joined()?;
+                        }
+                        joined
                     }
-                    reply
-                }
-                Err(result) => ms::JoinGame {
-                    request_id: request.request_id,
-                    result,
-                    ..Default::default()
-                },
+                    Err(result) => games::Joined::refused(ms::JoinGame {
+                        request_id: request.request_id,
+                        result,
+                        ..Default::default()
+                    }),
+                };
+                // The endpoint precedes the answer it belongs to, with the same request id.
+                return Ok(joined
+                    .endpoint
+                    .map(Server::from)
+                    .into_iter()
+                    .chain([joined.reply.into()])
+                    .collect());
             }
-            .into(),
             _ => return Err(invalid_request()),
         };
         Ok(vec![reply])
@@ -530,6 +590,7 @@ mod tests {
         fn signed_in(&mut self, account: &str) {
             self.session.lobby = Some(Lobby {
                 account: account.into(),
+                quic: None,
                 listed: false,
                 terror: TerrorState::default(),
                 selection: None,
@@ -638,28 +699,19 @@ mod tests {
 
         // Verified store entitlements gate ROTW_DLC per account on Native34.
         peer.store.set_account_entitlements("Owner", 1).unwrap();
-        assert!(!Session::account_rotw_allowed(
-            peer.session.profile,
-            true,
-            &mut peer.store,
-            "Owner",
-        )
-        .unwrap());
+        assert!(
+            !Session::account_rotw_allowed(peer.session.profile, true, &mut peer.store, "Owner",)
+                .unwrap()
+        );
         peer.store.set_account_entitlements("Owner", 1 | 4).unwrap();
-        assert!(Session::account_rotw_allowed(
-            peer.session.profile,
-            true,
-            &mut peer.store,
-            "Owner",
-        )
-        .unwrap());
-        assert!(!Session::account_rotw_allowed(
-            peer.session.profile,
-            false,
-            &mut peer.store,
-            "Owner",
-        )
-        .unwrap());
+        assert!(
+            Session::account_rotw_allowed(peer.session.profile, true, &mut peer.store, "Owner",)
+                .unwrap()
+        );
+        assert!(
+            !Session::account_rotw_allowed(peer.session.profile, false, &mut peer.store, "Owner",)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -907,6 +959,68 @@ mod tests {
         assert!(peer.send(mc::CancelGameCreate {}).unwrap().is_empty());
         assert_eq!(peer.one(mc::Startup::default()), Server::from(refused));
         assert!(peer.send(mc::Motd {}).is_err());
+    }
+
+    #[test]
+    fn quic_game_requests_are_limited_per_account_across_streams() {
+        use d2_transport::limits::{RATE_CREATE_GAME_PER_ACCOUNT, RATE_JOIN_GAME_PER_ACCOUNT};
+        let limits = Arc::new(Limits::default());
+        let mut peers = ["Fixture", "fixture"].map(|account| {
+            let mut peer = Peer::new(([127, 0, 0, 1], 0).into());
+            peer.signed_in(account);
+            peer.session.lobby.as_mut().unwrap().quic = Some(limits.clone());
+            peer
+        });
+        let creates = RATE_CREATE_GAME_PER_ACCOUNT.burst as usize;
+        let joins = RATE_JOIN_GAME_PER_ACCOUNT.burst as usize;
+        let create = |request_id| mc::CreateGame {
+            request_id,
+            ..Default::default()
+        };
+        let join = |request_id| mc::JoinGame {
+            request_id,
+            ..Default::default()
+        };
+        let create_result = |peer: &mut Peer, request_id| match peer.one(create(request_id)) {
+            Server::CreateGame(reply) => (reply.request_id, reply.result),
+            other => panic!("{other:?}"),
+        };
+        let join_result = |peer: &mut Peer, request_id| match peer.one(join(request_id)) {
+            Server::JoinGame(reply) => (reply.request_id, reply.result),
+            other => panic!("{other:?}"),
+        };
+        // Within the burst a request reaches character selection, which refuses it as unselected.
+        for id in 0..creates {
+            let peer = &mut peers[id % 2];
+            assert_eq!(
+                create_result(peer, id as u16),
+                (id as u16, result::LOGON_FAILED)
+            );
+        }
+        assert_eq!(
+            create_result(&mut peers[0], 99),
+            (99, result::GAME_SERVERS_DOWN)
+        );
+        assert_eq!(
+            create_result(&mut peers[1], 98),
+            (98, result::GAME_SERVERS_DOWN)
+        );
+        for id in 0..joins {
+            assert_eq!(
+                join_result(&mut peers[id % 2], id as u16),
+                (id as u16, result::LOGON_FAILED)
+            );
+        }
+        assert_eq!(
+            join_result(&mut peers[1], 97),
+            (97, result::GAME_SERVERS_DOWN)
+        );
+        // TCP lobbies are not limited.
+        let mut tcp = Peer::new(([127, 0, 0, 1], 0).into());
+        tcp.signed_in("Fixture");
+        for id in 0..=creates {
+            assert_eq!(create_result(&mut tcp, id as u16).1, result::LOGON_FAILED);
+        }
     }
 
     #[test]

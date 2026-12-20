@@ -121,6 +121,34 @@ impl Store {
         )
     }
 
+    /// [`Store::put_heartbeat`] plus the host's `gs-endpoint:<gsid>` record in the same round trip.
+    pub(super) fn put_heartbeat_with_endpoint(
+        &mut self,
+        gsid: u32,
+        payload: &[u8],
+        endpoint: &[u8],
+    ) -> io::Result<()> {
+        if !HEARTBEAT_LENGTH.contains(&payload.len()) {
+            return Err(invalid_input("invalid realm heartbeat length"));
+        }
+        let key = hex_key("realmd:gs:", gsid);
+        let endpoint_key = d2_realm::control::gs_endpoint_key(gsid);
+        let member = format!("{gsid:x}");
+        self.pipeline(
+            &[
+                &[b"SET", key.as_bytes(), payload, b"PX", b"90000"],
+                &[b"SET", endpoint_key.as_bytes(), endpoint, b"PX", b"90000"],
+                &[b"SADD", b"realmd:gs", member.as_bytes()],
+            ],
+            |reader| {
+                let stored = read_ok(reader);
+                let published = read_ok(reader);
+                let indexed = read_flag(reader);
+                stored.and(published).and(indexed)
+            },
+        )
+    }
+
     pub(super) fn pop_request(&mut self, gsid: u32) -> io::Result<Option<Vec<u8>>> {
         let key = hex_key("realmd:gsq:", gsid);
         match self.command(&[b"LPOP", key.as_bytes()], |reader| {
@@ -255,6 +283,62 @@ impl Store {
                 let stored = read_ok(reader);
                 let indexed = read_flag(reader);
                 pushed.and(trimmed).and(expired).and(stored).and(indexed)
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// [`Store::push_events_and_heartbeat`] plus the host's `gs-endpoint:<gsid>` record in the same round trip.
+    pub(super) fn push_events_and_heartbeat_with_endpoint(
+        &mut self,
+        packets: &[&[u8]],
+        gsid: u32,
+        payload: &[u8],
+        endpoint: &[u8],
+    ) -> io::Result<()> {
+        if packets.is_empty() {
+            return self.put_heartbeat_with_endpoint(gsid, payload, endpoint);
+        }
+        if !HEARTBEAT_LENGTH.contains(&payload.len()) {
+            return Err(invalid_input("invalid realm heartbeat length"));
+        }
+        for packet in packets {
+            check_packet_length(packet)?;
+        }
+        let key = hex_key("realmd:gs:", gsid);
+        let endpoint_key = d2_realm::control::gs_endpoint_key(gsid);
+        let member = format!("{gsid:x}");
+        let mut push: Vec<&[u8]> = vec![b"RPUSH", EVENT_LIST];
+        push.extend_from_slice(packets);
+        self.pipeline(
+            &[
+                &push,
+                &[b"LTRIM", EVENT_LIST, b"-4096", b"-1"],
+                &[b"EXPIRE", EVENT_LIST, b"3600"],
+                &[b"SET", key.as_bytes(), payload, b"PX", b"90000"],
+                &[b"SET", endpoint_key.as_bytes(), endpoint, b"PX", b"90000"],
+                &[b"SADD", b"realmd:gs", member.as_bytes()],
+            ],
+            |reader| {
+                let pushed = read_count(reader).and_then(|count| {
+                    if count < packets.len() as u64 {
+                        return Err(invalid_response());
+                    }
+                    Ok(())
+                });
+                let trimmed = read_ok(reader);
+                let expired = read_flag(reader);
+                let stored = read_ok(reader);
+                let published = read_ok(reader);
+                let indexed = read_flag(reader);
+                pushed
+                    .and(trimmed)
+                    .and(expired)
+                    .and(stored)
+                    .and(published)
+                    .and(indexed)
             },
         )
     }
@@ -444,7 +528,7 @@ fn read_line(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-fn read_ok(reader: &mut dyn BufRead) -> io::Result<()> {
+pub(super) fn read_ok(reader: &mut dyn BufRead) -> io::Result<()> {
     if read_line(reader)? != b"+OK" {
         return Err(invalid_response());
     }

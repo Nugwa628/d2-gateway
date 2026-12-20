@@ -336,7 +336,10 @@ impl Engine {
             return Err(FAILED);
         }
         let keys = dispatch::keys(cmd, self.namespace)?;
-        if keys.clone().any(|key| !key.starts_with(b"realmd:")) {
+        if keys
+            .clone()
+            .any(|key| !(key.starts_with(b"realmd:") || key.starts_with(b"gs-endpoint:")))
+        {
             return Err("key outside realm namespace");
         }
         self.expire(Instant::now());

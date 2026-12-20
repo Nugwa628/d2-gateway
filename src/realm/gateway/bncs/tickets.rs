@@ -11,6 +11,7 @@ use d2_bnet::{
     mcp_client::Startup,
     wire::PortBe,
 };
+use d2_transport::ConnId;
 
 use super::random_word;
 use crate::{native::Claims, realm::gateway::games::Games};
@@ -22,6 +23,8 @@ struct Pending {
     cookie: u32,
     account: String,
     expires: Instant,
+    // A QUIC ticket redeems only on the connection whose BNCS session issued it.
+    conn: Option<ConnId>,
 }
 
 type TicketKey = ([u32; 2], [u32; 12]);
@@ -157,6 +160,7 @@ impl<C: ClaimBackend> Tickets<C> {
         account: &Arc<str>,
         cookie: u32,
         mcp: SocketAddrV4,
+        conn: Option<ConnId>,
     ) -> io::Result<LogonRealmEx> {
         // The cookie comes from the client. Use the opaque words echoed by MCP
         // for the secret and match both chunks, including the reserved zeros.
@@ -189,6 +193,7 @@ impl<C: ClaimBackend> Tickets<C> {
                 cookie,
                 account: name.into(),
                 expires: now + LIFETIME,
+                conn,
             },
         );
         Ok(LogonRealmEx {
@@ -207,7 +212,11 @@ impl<C: ClaimBackend> Tickets<C> {
 
     /// Validate and take under one lock. A client may omit its name, but it can
     /// never choose which account the MCP connection receives.
-    pub(in crate::realm::gateway) fn consume(&self, startup: &Startup) -> Option<Arc<str>> {
+    pub(in crate::realm::gateway) fn consume(
+        &self,
+        startup: &Startup,
+        conn: Option<ConnId>,
+    ) -> Option<Arc<str>> {
         let mut state = self.lock().ok()?;
         let key = (startup.chunk1, startup.chunk2);
         let entry = state.pending.get(&key)?;
@@ -215,7 +224,8 @@ impl<C: ClaimBackend> Tickets<C> {
             state.pending.remove(&key);
             return None;
         }
-        if startup.mcp_status != 0
+        if entry.conn != conn
+            || startup.mcp_status != 0
             || startup.mcp_cookie != entry.cookie
             || startup
                 .unique_name
@@ -273,16 +283,22 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         first.reconcile(games.lock().unwrap())?;
         assert!(peer.reserve("local".into())?.is_none());
-        let stale = first.issue(&owner, 12, address)?.startup(true).unwrap();
+        let stale = first
+            .issue(&owner, 12, address, None)?
+            .startup(true)
+            .unwrap();
         drop(owner);
         first.reconcile(games.lock().unwrap())?;
         assert!(peer.reserve("local".into())?.is_none());
         let owner = first.reserve("local".into())?.unwrap();
-        assert!(first.consume(&stale).is_none());
-        let startup = first.issue(&owner, 13, address)?.startup(false).unwrap();
+        assert!(first.consume(&stale, None).is_none());
+        let startup = first
+            .issue(&owner, 13, address, None)?
+            .startup(false)
+            .unwrap();
         drop(owner);
         first.reconcile(games.lock().unwrap())?;
-        let lobby = first.consume(&startup).unwrap();
+        let lobby = first.consume(&startup, None).unwrap();
         first.reconcile(games.lock().unwrap())?;
         assert!(peer.reserve("local".into())?.is_none());
         drop(lobby);
@@ -294,7 +310,7 @@ mod tests {
         first.reconcile(games.lock().unwrap())?;
         let _next = peer.reserve("local".into())?.unwrap();
         assert!(first.reserve("local".into())?.is_none());
-        assert!(first.consume(&startup).is_none());
+        assert!(first.consume(&startup, None).is_none());
         Ok(())
     }
 
@@ -307,14 +323,17 @@ mod tests {
         let peer = Tickets::new(&claims);
         let owner = first.reserve("local".into())?.unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
-        let startup = first.issue(&owner, 12, address)?.startup(true).unwrap();
+        let startup = first
+            .issue(&owner, 12, address, None)?
+            .startup(true)
+            .unwrap();
         drop(owner);
         let key = (startup.chunk1, startup.chunk2);
         first.lock()?.pending.get_mut(&key).unwrap().expires = Instant::now();
         first.reconcile(games.lock().unwrap())?;
         assert!(first.lock()?.pending.is_empty());
         let _next = peer.reserve("local".into())?.unwrap();
-        assert!(first.consume(&startup).is_none());
+        assert!(first.consume(&startup, None).is_none());
         Ok(())
     }
 
@@ -333,8 +352,11 @@ mod tests {
         let peer = Tickets::new(&claims);
         let owner = first.reserve("local".into())?.unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
-        let startup = first.issue(&owner, 12, address)?.startup(true).unwrap();
-        let lobby = first.consume(&startup).unwrap();
+        let startup = first
+            .issue(&owner, 12, address, None)?
+            .startup(true)
+            .unwrap();
+        let lobby = first.consume(&startup, None).unwrap();
         let mut store = Store::new(service.address());
         let grants = b"realmd:gateway:grants";
         store.command(&[b"SADD", grants, b"invalid"], read_count)?;
@@ -366,28 +388,28 @@ mod tests {
         let tickets = Tickets::default();
         let address = "127.0.0.1:6100".parse().unwrap();
         let account = tickets.reserve("local".into()).unwrap().unwrap();
-        let reply = tickets.issue(&account, 12, address).unwrap();
+        let reply = tickets.issue(&account, 12, address, None).unwrap();
         let startup = reply.startup(true).unwrap();
         let mut wrong = startup.clone();
         wrong.unique_name = Some("other".into());
-        assert_eq!(tickets.consume(&wrong), None);
+        assert_eq!(tickets.consume(&wrong, None), None);
         let mut wrong = startup.clone();
         wrong.chunk1[0] ^= 1;
-        assert_eq!(tickets.consume(&wrong), None);
+        assert_eq!(tickets.consume(&wrong, None), None);
         let mut wrong = startup.clone();
         wrong.chunk2[11] ^= 1;
-        assert_eq!(tickets.consume(&wrong), None);
+        assert_eq!(tickets.consume(&wrong, None), None);
         let mut wrong = startup.clone();
         wrong.mcp_cookie ^= 1;
-        assert_eq!(tickets.consume(&wrong), None);
+        assert_eq!(tickets.consume(&wrong, None), None);
         let mut wrong = startup.clone();
         wrong.mcp_status = 1;
-        assert_eq!(tickets.consume(&wrong), None);
-        assert_eq!(tickets.consume(&startup).as_deref(), Some("local"));
-        assert_eq!(tickets.consume(&startup), None);
+        assert_eq!(tickets.consume(&wrong, None), None);
+        assert_eq!(tickets.consume(&startup, None).as_deref(), Some("local"));
+        assert_eq!(tickets.consume(&startup, None), None);
 
         let expired = tickets
-            .issue(&account, 12, address)
+            .issue(&account, 12, address, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -399,7 +421,7 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .expires = Instant::now();
-        assert_eq!(tickets.consume(&expired), None);
+        assert_eq!(tickets.consume(&expired, None), None);
     }
 
     #[test]
@@ -408,7 +430,7 @@ mod tests {
         let address = "127.0.0.1:6100".parse().unwrap();
         let issue = |owner: &Arc<str>| {
             tickets
-                .issue(owner, 12, address)
+                .issue(owner, 12, address, None)
                 .unwrap()
                 .startup(false)
                 .unwrap()
@@ -416,14 +438,14 @@ mod tests {
         let first = tickets.reserve("local".into()).unwrap().unwrap();
         let old = issue(&first);
         let current = issue(&first);
-        assert!(tickets.consume(&old).is_none());
+        assert!(tickets.consume(&old, None).is_none());
         drop(first);
         let next = tickets.reserve("local".into()).unwrap().unwrap();
-        assert!(tickets.consume(&current).is_none());
+        assert!(tickets.consume(&current, None).is_none());
         let fresh = issue(&next);
-        assert_eq!(tickets.consume(&fresh).as_deref(), Some("local"));
-        assert!(tickets.consume(&old).is_none());
-        assert!(tickets.consume(&current).is_none());
+        assert_eq!(tickets.consume(&fresh, None).as_deref(), Some("local"));
+        assert!(tickets.consume(&old, None).is_none());
+        assert!(tickets.consume(&current, None).is_none());
     }
 
     #[test]
@@ -432,7 +454,7 @@ mod tests {
         let address = "127.0.0.1:6100".parse().unwrap();
         let owner = tickets.reserve("local".into()).unwrap().unwrap();
         let startup = tickets
-            .issue(&owner, 12, address)
+            .issue(&owner, 12, address, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -441,13 +463,13 @@ mod tests {
         std::thread::scope(|scope| {
             let handoff = scope.spawn(|| {
                 start.wait();
-                tickets.consume(&startup)
+                tickets.consume(&startup, None)
             });
             start.wait();
             let login = tickets.reserve("local".into()).unwrap();
             let lobby = handoff.join().unwrap();
             assert_ne!(login.is_some(), lobby.is_some());
-            assert!(tickets.consume(&startup).is_none());
+            assert!(tickets.consume(&startup, None).is_none());
             assert!(tickets.reserve("local".into()).unwrap().is_none());
             assert!(tickets.reserve("another".into()).unwrap().is_some());
         });
@@ -460,13 +482,13 @@ mod tests {
         let account = tickets.reserve("local".into()).unwrap().unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = tickets
-            .issue(&account, 12, address)
+            .issue(&account, 12, address, None)
             .unwrap()
             .startup(false)
             .unwrap();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| tickets.consume(&startup));
-            let second = tickets.consume(&startup);
+            let first = scope.spawn(|| tickets.consume(&startup, None));
+            let second = tickets.consume(&startup, None);
             let accepted: Vec<_> = [first.join().unwrap(), second]
                 .into_iter()
                 .flatten()

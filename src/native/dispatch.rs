@@ -171,6 +171,7 @@ pub(super) fn apply(
         s if s == script!("load_grants") => commands::grants(db, expiry, keys, args),
         s if s == script!("heartbeat") => commands::heartbeat(db, expiry, keys, args),
         s if s == script!("enqueue") => commands::enqueue(db, expiry, keys, args),
+        s if s == script!("endpoint") => commands::endpoint(db, expiry, keys, args),
         s if s == SAVE_SALE.as_slice() => soj::sale(db, keys, args, true),
         _ => Err("unknown realm transaction"),
     }

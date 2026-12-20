@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashSet, btree_map::Entry},
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     thread,
     time::{Duration, Instant},
 };
@@ -15,9 +15,10 @@ use d2_bnet::{
     wire::{Ipv4, text_bytes},
 };
 use d2_realm::control::{
-    ControlPacket, Dialect, GsControl, GsRecord, Strings, decode_gs_control, decode_gs_record,
-    encode_gs_control, encode_gs_record,
+    ControlPacket, Dialect, GsControl, GsEndpoint, GsRecord, Strings, decode_gs_control,
+    decode_gs_endpoint, decode_gs_record, encode_gs_control, encode_gs_record,
 };
+use d2_transport::{JoinReach, TransportPolicy, udp::canonical_ip};
 
 use crate::native::Namespace;
 use crate::realm::{CONTROL_POLL, MAX_REALM_SEATS, RealmIdentity, Store, VOUCH_LIFETIME, wire};
@@ -289,11 +290,54 @@ impl Game {
     }
 }
 
+/// A join answer, with the QUIC endpoint that must precede it on a QUIC lobby stream.
+pub(super) struct Joined {
+    pub reply: ms::JoinGame,
+    pub endpoint: Option<ms::JoinGameEndpoint>,
+}
+
+impl Joined {
+    pub(super) fn refused(reply: ms::JoinGame) -> Self {
+        Self {
+            reply,
+            endpoint: None,
+        }
+    }
+}
+
+/// Loopback and the operator's `--advertise` list are the only addresses a host may publish.
+fn address_allowed(advertised: &[IpAddr], ip: IpAddr) -> bool {
+    let ip = canonical_ip(ip);
+    ip.is_loopback() || advertised.contains(&ip)
+}
+
+/// The host's `gs-endpoint` record when it is present, strictly decoded, and every candidate is allowed.
+/// A malformed or oversized record counts as absent; only a store failure is an error.
+fn load_endpoint(
+    store: &mut Store,
+    advertised: &[IpAddr],
+    gsid: u32,
+) -> io::Result<Option<GsEndpoint>> {
+    let bytes = match store.gateway_endpoint(gsid) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(decode_gs_endpoint(&bytes).ok().filter(|endpoint| {
+        endpoint
+            .candidates
+            .iter()
+            .all(|addr| addr.port() != 0 && address_allowed(advertised, addr.ip()))
+    }))
+}
+
 pub(super) struct Games {
     namespace: Namespace,
     store: Store,
     port: u16,
-    advertised: Option<Ipv4Addr>,
+    advertised: Vec<IpAddr>,
+    policy: TransportPolicy,
     games: BTreeMap<u16, Game>,
     grants: BTreeMap<String, Grant>,
     loaded: bool,
@@ -314,7 +358,8 @@ impl Games {
             namespace,
             store: Store::for_namespace(store_addr, namespace),
             port: game_port,
-            advertised: None,
+            advertised: Vec::new(),
+            policy: TransportPolicy::Tcp,
             games: BTreeMap::new(),
             grants: BTreeMap::new(),
             loaded: false,
@@ -323,8 +368,16 @@ impl Games {
 
     /// MCP carries only the IP. Publish the backend's loopback or explicitly
     /// configured address, on the shared game port, only after a successful JOIN.
-    pub(super) fn allow_advertised(&mut self, ip: Ipv4Addr) {
-        self.advertised = Some(ip);
+    pub(super) fn allow_advertised(&mut self, ip: IpAddr) {
+        let ip = canonical_ip(ip);
+        if !self.advertised.contains(&ip) {
+            self.advertised.push(ip);
+        }
+    }
+
+    /// Under quic-only a host is offered only with a valid `gs-endpoint`; otherwise it serves TCP as before.
+    pub(super) fn set_policy(&mut self, policy: TransportPolicy) {
+        self.policy = policy;
     }
 
     fn accepts(&self, record: &GsRecord) -> bool {
@@ -334,7 +387,7 @@ impl Games {
             && !ip.is_unspecified()
             && !ip.is_multicast()
             && !ip.is_broadcast()
-            && (ip.is_loopback() || self.advertised == Some(ip))
+            && address_allowed(&self.advertised, ip.into())
             && record.maxgame > 0
             && record.live <= record.maxgame
             && record.full <= 1
@@ -389,10 +442,16 @@ impl Games {
                     .map(|bytes| decode_gs_record(&bytes))
                     .transpose()?
                     .filter(|r| r.live > 0);
-                let endpoint = record
+                let mut endpoint = record
                     .as_ref()
                     .filter(|r| self.accepts(r))
                     .map(|r| Ipv4Addr::from(r.ip));
+                if endpoint.is_some()
+                    && self.policy.require_quic()
+                    && load_endpoint(&mut self.store, &self.advertised, gsid)?.is_none()
+                {
+                    endpoint = None;
+                }
                 slot.insert((record.is_some(), endpoint));
             }
         }
@@ -599,6 +658,13 @@ impl Games {
             if host.full != 0 || host.live >= host.maxgame {
                 continue;
             }
+            if self.policy.require_quic()
+                && load_endpoint(&mut self.store, &self.advertised, gsid)
+                    .map_err(|_| DOWN)?
+                    .is_none()
+            {
+                continue;
+            }
             // Retry another host only after a definite capacity refusal. A timed-out
             // CREATE might already have allocated the name and game on this one.
             let (code, id) = self.exchange(gsid, &host, body.clone(), None)?;
@@ -640,18 +706,42 @@ impl Games {
         request: &mc::JoinGame,
         rotw_allowed: bool,
     ) -> ms::JoinGame {
-        let (game_token, game_server_ip, result) =
-            match self.try_join(selected, request, rotw_allowed) {
-                Ok((id, ip)) => (id, Ipv4::from(ip), result::OK),
-                Err(error) => (0, Ipv4::default(), error),
+        self.join_ex(selected, request, rotw_allowed, false).reply
+    }
+
+    /// `quic` joins also return the host's validated endpoint as the `0xE4` that precedes the answer.
+    pub(super) fn join_ex(
+        &mut self,
+        selected: &Selected,
+        request: &mc::JoinGame,
+        rotw_allowed: bool,
+        quic: bool,
+    ) -> Joined {
+        let (game_token, game_server_ip, result, endpoint) =
+            match self.try_join(selected, request, rotw_allowed, quic) {
+                Ok((id, ip, endpoint)) => (id, Ipv4::from(ip), result::OK, endpoint),
+                Err(error) => (0, Ipv4::default(), error, None),
             };
-        ms::JoinGame {
-            request_id: request.request_id,
-            game_token,
-            unknown: 0,
-            game_server_ip,
-            game_hash: 0,
-            result,
+        let endpoint = endpoint.map(|endpoint| {
+            let mut message = ms::JoinGameEndpoint::new(
+                request.request_id,
+                endpoint.candidates,
+                endpoint.node_cert_sha256,
+                JoinReach::Direct,
+            );
+            message.player_hosted = endpoint.player_hosted;
+            message
+        });
+        Joined {
+            reply: ms::JoinGame {
+                request_id: request.request_id,
+                game_token,
+                unknown: 0,
+                game_server_ip,
+                game_hash: 0,
+                result,
+            },
+            endpoint,
         }
     }
 
@@ -660,7 +750,8 @@ impl Games {
         selected: &Selected,
         request: &mc::JoinGame,
         rotw_allowed: bool,
-    ) -> Decision<(u16, Ipv4Addr)> {
+        quic: bool,
+    ) -> Decision<(u16, Ipv4Addr, Option<GsEndpoint>)> {
         self.tick().map_err(|_| DOWN)?;
         let id = self
             .find(&request.game_name)
@@ -682,6 +773,14 @@ impl Games {
             .map_err(|_| DOWN)?
             .filter(|r| r.ip == ip.octets() && r.live > 0)
             .ok_or(DOWN)?;
+        // A host without a valid endpoint is not offered to QUIC. Decide before any seat or grant exists.
+        let endpoint = if quic {
+            let loaded =
+                load_endpoint(&mut self.store, &self.advertised, gsid).map_err(|_| DOWN)?;
+            Some(loaded.ok_or(DOWN)?)
+        } else {
+            None
+        };
         let key = owner.character.to_ascii_lowercase();
         let fresh = !self.grants.contains_key(&key);
         let grant = fresh.then(|| Grant {
@@ -723,7 +822,7 @@ impl Games {
         self.tick().map_err(|_| DOWN)?;
         self.games
             .contains_key(&id)
-            .then_some((id, ip))
+            .then_some((id, ip, endpoint))
             .ok_or(result::JOIN_NO_SUCH_GAME)
     }
 
@@ -1152,7 +1251,10 @@ mod tests {
         hero.edition = d2_save::d2r::game_version::CLASSIC;
         assert!(create_request(Namespace::Legacy, &hero, &request, None, true).is_ok());
         let (_, body) = create_request(Namespace::Native34, &hero, &request, None, false).unwrap();
-        let GsControl::CreateGameReq { expansion, tail, .. } = body else {
+        let GsControl::CreateGameReq {
+            expansion, tail, ..
+        } = body
+        else {
             panic!()
         };
         assert_eq!(expansion, 0);
@@ -1632,5 +1734,359 @@ mod tests {
         backend
             .put_heartbeat(gsid, &encode_gs_record(&record))
             .unwrap();
+    }
+
+    mod endpoints {
+        use super::*;
+        use d2_realm::control::{GS_ENDPOINT_MAX_BYTES, encode_gs_endpoint};
+
+        const GSID: u32 = 0x77;
+        const FINGERPRINT: [u8; 32] = [0x5a; 32];
+
+        fn encoded(candidates: &[&str], player_hosted: bool) -> Vec<u8> {
+            encode_gs_endpoint(&GsEndpoint {
+                player_hosted,
+                candidates: candidates.iter().map(|c| c.parse().unwrap()).collect(),
+                node_cert_sha256: FINGERPRINT,
+            })
+            .unwrap()
+        }
+
+        fn raw(version: u8, flags: u8, entries: &[(u8, [u8; 16], u16)]) -> Vec<u8> {
+            let mut out = vec![version, flags, entries.len() as u8];
+            for (family, address, port) in entries {
+                out.push(*family);
+                out.extend_from_slice(address);
+                out.extend_from_slice(&port.to_be_bytes());
+            }
+            out.extend_from_slice(&FINGERPRINT);
+            out
+        }
+
+        fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> (u8, [u8; 16], u16) {
+            let mut address = [0; 16];
+            address[..4].copy_from_slice(&[a, b, c, d]);
+            (4, address, port)
+        }
+
+        fn load(store: &mut Store, advertised: &[IpAddr]) -> Option<GsEndpoint> {
+            load_endpoint(store, advertised, GSID).unwrap()
+        }
+
+        #[test]
+        fn maximal_record_fits_and_the_heartbeat_stays_untouched() {
+            let service = crate::native::test_service();
+            let mut store = Store::new(service.address());
+            let candidates = [
+                "[2001:db8:1::1]:4000",
+                "[2001:db8:2::2]:4001",
+                "[2001:db8:3::3]:4002",
+                "[2001:db8:4::4]:4003",
+            ];
+            let bytes = encoded(&candidates, true);
+            assert_eq!(bytes.len(), 3 + 4 * 19 + 32);
+            assert!(bytes.len() <= 111 && bytes.len() <= GS_ENDPOINT_MAX_BYTES);
+            let heartbeat = encode_gs_record(&host());
+            assert!((15..=111).contains(&heartbeat.len()));
+            store
+                .put_heartbeat_with_endpoint(GSID, &heartbeat, &bytes)
+                .unwrap();
+            assert_eq!(store.gateway_heartbeat(GSID).unwrap().unwrap(), heartbeat);
+            let allowed: Vec<IpAddr> = candidates
+                .iter()
+                .map(|c| c.parse::<SocketAddr>().unwrap().ip())
+                .collect();
+            let endpoint = load(&mut store, &allowed).unwrap();
+            assert!(endpoint.player_hosted);
+            assert_eq!(endpoint.candidates.len(), 4);
+            assert_eq!(endpoint.node_cert_sha256, FINGERPRINT);
+            // One candidate outside the operator's list rejects the whole record.
+            assert_eq!(load(&mut store, &allowed[..3]), None);
+            assert_eq!(load(&mut store, &[]), None);
+            // Events, heartbeat and endpoint travel in one round trip.
+            let event = wire::encode_population_update(1, 5, 0);
+            store
+                .push_events_and_heartbeat_with_endpoint(&[&event], GSID, &heartbeat, &bytes)
+                .unwrap();
+            assert_eq!(store.gateway_event().unwrap(), Some(event));
+            assert!(load(&mut store, &allowed).is_some());
+        }
+
+        #[test]
+        fn loopback_is_always_allowed_and_other_addresses_need_the_list() {
+            let service = crate::native::test_service();
+            let mut store = Store::new(service.address());
+            let heartbeat = encode_gs_record(&host());
+            let put = |store: &mut Store, bytes: &[u8]| {
+                store
+                    .put_heartbeat_with_endpoint(GSID, &heartbeat, bytes)
+                    .unwrap();
+            };
+            put(
+                &mut store,
+                &encoded(&["127.0.0.1:4000", "[::1]:4000"], false),
+            );
+            assert_eq!(load(&mut store, &[]).unwrap().candidates.len(), 2);
+            put(&mut store, &encoded(&["192.0.2.9:4000"], false));
+            assert_eq!(load(&mut store, &[]), None);
+            assert!(load(&mut store, &["192.0.2.9".parse().unwrap()]).is_some());
+            // A mapped list entry is canonical IPv4.
+            let mut games = Games::new(service.address(), 4000);
+            games.allow_advertised("::ffff:192.0.2.9".parse().unwrap());
+            assert!(load(&mut store, &games.advertised).is_some());
+        }
+
+        #[test]
+        fn missing_malformed_duplicate_and_noncanonical_records_are_absent() {
+            let service = crate::native::test_service();
+            let mut store = Store::new(service.address());
+            let heartbeat = encode_gs_record(&host());
+            assert_eq!(load(&mut store, &[]), None);
+            let good = raw(1, 0, &[v4(127, 0, 0, 1, 4000)]);
+            let mut mapped = [0; 16];
+            mapped[10] = 0xff;
+            mapped[11] = 0xff;
+            mapped[12..].copy_from_slice(&[127, 0, 0, 1]);
+            let mut trailing = good.clone();
+            trailing.push(0);
+            let mut oversize = good.clone();
+            oversize.resize(GS_ENDPOINT_MAX_BYTES + 1, 0);
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                ("version", raw(2, 0, &[v4(127, 0, 0, 1, 4000)])),
+                ("reserved flag", raw(1, 2, &[v4(127, 0, 0, 1, 4000)])),
+                ("no candidates", raw(1, 0, &[])),
+                (
+                    "five candidates",
+                    raw(
+                        1,
+                        0,
+                        &(1..=5).map(|i| v4(127, 0, 0, i, 4000)).collect::<Vec<_>>(),
+                    ),
+                ),
+                (
+                    "duplicate",
+                    raw(1, 0, &[v4(127, 0, 0, 1, 4000), v4(127, 0, 0, 1, 4000)]),
+                ),
+                ("mapped IPv4 as IPv6", raw(1, 0, &[(6, mapped, 4000)])),
+                ("unknown family", raw(1, 0, &[(5, [0; 16], 4000)])),
+                ("trailing byte", trailing),
+                ("truncated", good[..good.len() - 1].to_vec()),
+                ("zero port", raw(1, 0, &[v4(127, 0, 0, 1, 0)])),
+                ("oversize", oversize),
+                ("empty", Vec::new()),
+            ];
+            for (name, bytes) in cases {
+                store
+                    .put_heartbeat_with_endpoint(GSID, &heartbeat, &bytes)
+                    .unwrap();
+                assert_eq!(load(&mut store, &[]), None, "{name}");
+            }
+            // The store connection survives an oversized reply and the good record is readable again.
+            store
+                .put_heartbeat_with_endpoint(GSID, &heartbeat, &good)
+                .unwrap();
+            assert!(load(&mut store, &[]).is_some());
+        }
+
+        #[test]
+        fn endpoint_records_expire_like_the_heartbeat_and_stay_in_their_namespace() {
+            let service = crate::native::test_service();
+            let mut store = Store::new(service.address());
+            let key = d2_realm::control::gs_endpoint_key(GSID);
+            let bytes = encoded(&["127.0.0.1:4000"], false);
+            let ok = crate::realm::store::read_ok;
+            // A record without a lifetime is not live.
+            store
+                .command(&[b"SET", key.as_bytes(), &bytes], ok)
+                .unwrap();
+            assert_eq!(store.gateway_endpoint(GSID).unwrap(), None);
+            store
+                .command(&[b"SET", key.as_bytes(), &bytes, b"PX", b"150"], ok)
+                .unwrap();
+            assert_eq!(store.gateway_endpoint(GSID).unwrap(), Some(bytes));
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(store.gateway_endpoint(GSID).unwrap(), None);
+            for key in [&b"other:1"[..], b"gs-endpoint", b"realmd"] {
+                assert!(
+                    store.command(&[b"SET", key, b"v"], ok).is_err(),
+                    "{}",
+                    String::from_utf8_lossy(key)
+                );
+            }
+        }
+
+        struct Host {
+            backend: Store,
+            record: GsRecord,
+            endpoint: Vec<u8>,
+        }
+
+        impl Host {
+            fn start(addr: SocketAddr, endpoint: Option<Vec<u8>>) -> Self {
+                let mut host = Self {
+                    backend: Store::new(addr),
+                    record: host(),
+                    endpoint: endpoint.clone().unwrap_or_default(),
+                };
+                match endpoint {
+                    Some(bytes) => host.publish(&bytes),
+                    None => host
+                        .backend
+                        .put_heartbeat(GSID, &encode_gs_record(&host.record))
+                        .unwrap(),
+                }
+                host
+            }
+
+            fn publish(&mut self, endpoint: &[u8]) {
+                self.endpoint = endpoint.to_vec();
+                self.backend
+                    .put_heartbeat_with_endpoint(
+                        GSID,
+                        &encode_gs_record(&self.record),
+                        &self.endpoint,
+                    )
+                    .unwrap();
+            }
+
+            /// Answers the next `requests` control requests the way a live game host does.
+            fn serve(mut self, id: u16, requests: Vec<bool>) -> thread::JoinHandle<Self> {
+                thread::spawn(move || {
+                    for create in requests {
+                        let deadline = Instant::now() + CONTROL_TIMEOUT;
+                        let frame = loop {
+                            if let Some(frame) = self.backend.pop_request(GSID).unwrap() {
+                                break frame;
+                            }
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(CONTROL_POLL);
+                        };
+                        let DecodedRequest::Request(req) = wire::decode_request(&frame).unwrap()
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(matches!(req.kind, RequestKind::Create(_)), create);
+                        self.backend
+                            .put_reply(req.seqno, &req.reply(0, id))
+                            .unwrap();
+                        if create {
+                            self.record.live = 1;
+                            self.record.full = 1;
+                            let endpoint = self.endpoint.clone();
+                            self.publish(&endpoint);
+                        }
+                    }
+                    self
+                })
+            }
+        }
+
+        fn quic_games(addr: SocketAddr, policy: TransportPolicy) -> Games {
+            let mut games = Games::new(addr, host().game_port);
+            games.set_policy(policy);
+            games
+        }
+
+        #[test]
+        fn quic_join_answers_with_the_endpoint_of_the_same_request() {
+            let service = crate::native::test_service();
+            let bytes = encoded(&["127.0.0.1:59873", "[::1]:59873"], true);
+            let host = Host::start(service.address(), Some(bytes));
+            let worker = host.serve(901, vec![true, false, false]);
+            let mut games = quic_games(service.address(), TransportPolicy::Dual);
+            let hero = selected();
+            assert_eq!(games.create(&hero, &create()).result, result::OK);
+            let mut join = mc::JoinGame {
+                request_id: 33,
+                game_name: "Round".into(),
+                password: String::new(),
+            };
+            let tcp = games.join_ex(&hero, &join, true, false);
+            assert_eq!((tcp.reply.result, tcp.reply.game_token), (result::OK, 901));
+            assert!(tcp.endpoint.is_none());
+            join.request_id = 34;
+            let quic = games.join_ex(&hero, &join, true, true);
+            assert_eq!((quic.reply.request_id, quic.reply.result), (34, result::OK));
+            let endpoint = quic.endpoint.unwrap();
+            assert_eq!(endpoint.request_id, 34);
+            assert_eq!(
+                endpoint.candidates,
+                [
+                    "127.0.0.1:59873".parse::<SocketAddr>().unwrap(),
+                    "[::1]:59873".parse().unwrap()
+                ]
+            );
+            assert_eq!(endpoint.node_cert_sha256, FINGERPRINT);
+            assert_eq!(endpoint.reach, JoinReach::Direct);
+            assert!(endpoint.ticket.is_empty() && endpoint.player_hosted && !endpoint.reissue);
+            let mut host = worker.join().unwrap();
+            // A bad record stops QUIC joins before any seat is touched, while TCP joins carry on.
+            host.publish(&raw(
+                1,
+                0,
+                &[v4(127, 0, 0, 1, 4000), v4(127, 0, 0, 1, 4000)],
+            ));
+            join.request_id = 35;
+            let refused = games.join_ex(&hero, &join, true, true);
+            assert_eq!(refused.reply.result, DOWN);
+            assert!(refused.endpoint.is_none());
+            let worker = host.serve(901, vec![false]);
+            join.request_id = 36;
+            assert_eq!(
+                games.join_ex(&hero, &join, true, false).reply.result,
+                result::OK
+            );
+            worker.join().unwrap();
+        }
+
+        #[test]
+        fn quic_only_offers_a_host_only_with_a_valid_endpoint() {
+            let service = crate::native::test_service();
+            let mut host = Host::start(service.address(), None);
+            let mut games = quic_games(service.address(), TransportPolicy::QuicOnly);
+            let hero = selected();
+            assert_eq!(games.create(&hero, &create()).result, DOWN);
+            host.publish(&raw(1, 0, &[v4(192, 0, 2, 7, 4000)]));
+            assert_eq!(games.create(&hero, &create()).result, DOWN);
+            host.publish(&encoded(&["127.0.0.1:59873"], false));
+            let worker = host.serve(902, vec![true]);
+            assert_eq!(games.create(&hero, &create()).result, result::OK);
+            let mut host = worker.join().unwrap();
+            let search = mc::GameList {
+                request_id: 8,
+                filter: difficulty::NIGHTMARE,
+                search: String::new(),
+            };
+            assert_eq!(games.list(&hero, &search).len(), 2);
+            // The host's endpoint goes bad: its game disappears from the lobby.
+            host.publish(&[1, 0, 0]);
+            let entries = games.list(&hero, &search);
+            assert!(entries.len() == 1 && entries[0].is_end());
+            let join = mc::JoinGame {
+                request_id: 3,
+                game_name: "Round".into(),
+                password: String::new(),
+            };
+            assert_eq!(games.join(&hero, &join).result, result::JOIN_NO_SUCH_GAME);
+        }
+
+        #[test]
+        fn tcp_policy_ignores_the_endpoint_record() {
+            let service = crate::native::test_service();
+            let host = Host::start(service.address(), None);
+            let mut games = quic_games(service.address(), TransportPolicy::Tcp);
+            let worker = host.serve(903, vec![true, false]);
+            let hero = selected();
+            assert_eq!(games.create(&hero, &create()).result, result::OK);
+            let join = mc::JoinGame {
+                request_id: 4,
+                game_name: "Round".into(),
+                password: String::new(),
+            };
+            let joined = games.join_ex(&hero, &join, true, false);
+            assert_eq!(joined.reply.result, result::OK);
+            assert!(joined.endpoint.is_none());
+            worker.join().unwrap();
+        }
     }
 }

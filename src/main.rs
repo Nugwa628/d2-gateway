@@ -7,8 +7,8 @@ use std::{
     error::Error,
     ffi::OsString,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    num::{NonZeroU16, NonZeroU64},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -16,6 +16,10 @@ use std::{
     time::Duration,
 };
 
+use d2_transport::{
+    TransportPolicy,
+    udp::{canonical_ip, validate_endpoint_ip},
+};
 use host::StopHandle;
 use native::Backend;
 use realm::gateway::{self, Config};
@@ -40,11 +44,18 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --db-password-file PATH
                         Read the optional PostgreSQL password from a file
   --store-bind ADDR     Native store loopback IP:PORT (default 127.0.0.1:6380)
-  --bind IPV4:PORT      Account listener (default 127.0.0.1:6112)
-  --mcp-bind IPV4:PORT  Realm listener (default 127.0.0.1:6113)
+  --bind ADDR:PORT      Account listener (default 127.0.0.1:6112; [::]:6112 with --quic-only)
+  --mcp-bind IPV4:PORT  Realm listener (default 127.0.0.1:6113; not with --quic-only)
   --realm NAME          Realm name, 1 to 31 printable ASCII characters (default Local)
   --game-port PORT      Advertised game port (default 4000)
-  --advertise IPV4      Unicast address required for non-loopback listeners
+  --advertise IP        Unicast address a game host may publish (repeatable); a non-loopback TCP
+                        listener needs an IPv4 one
+  --quic-only           Serve the lobby over QUIC only (UDP; no TCP listener is opened)
+  --quic-cert PATH      PEM certificate chain of the QUIC lobby (with --quic-key)
+  --quic-key PATH       PEM PKCS#8 private key of the QUIC lobby
+  --quic-identity BASE  Dev and test: load or create a self-signed BASE.crt and BASE.key pair
+  --quic-threads N      QUIC worker threads (default 2)
+  --quic-cc cubic|bbr   QUIC congestion control (default cubic)
   --exit-after SECONDS  Stop gracefully after a positive number of seconds
   --exit-on-input-end   Stop gracefully when stdin reaches EOF (default off)
   -h, --help            Print help
@@ -91,12 +102,77 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
+fn endpoint_ip(value: &str) -> Result<IpAddr, Box<dyn Error>> {
+    let ip = canonical_ip(value.parse()?);
+    validate_endpoint_ip(ip)?;
+    if ip.is_unspecified() {
+        return Err("expected a unicast address".into());
+    }
+    Ok(ip)
+}
+
+fn no_quic(flag: &str) -> Box<dyn Error> {
+    format!("{flag} requires a build with the quic feature").into()
+}
+
+/// The QUIC options as given on the command line, before the identity is loaded.
+#[derive(Default)]
+struct QuicArgs {
+    only: bool,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    identity: Option<PathBuf>,
+    threads: Option<NonZeroUsize>,
+    congestion: Option<String>,
+}
+
+impl QuicArgs {
+    fn supplied(&self) -> bool {
+        self.cert.is_some()
+            || self.key.is_some()
+            || self.identity.is_some()
+            || self.threads.is_some()
+            || self.congestion.is_some()
+    }
+
+    #[cfg(feature = "quic")]
+    fn config(self) -> Result<gateway::QuicConfig, Box<dyn Error>> {
+        use d2_transport::quic::{CongestionControl, Identity};
+        let congestion = match self.congestion {
+            Some(name) => name.parse::<CongestionControl>()?,
+            None => CongestionControl::default(),
+        };
+        let identity = match (self.cert, self.key, self.identity) {
+            (Some(cert), Some(key), None) => Identity::from_pem_files(&cert, &key)?,
+            (None, None, Some(base)) => {
+                let named = |suffix: &str| {
+                    let mut path = base.clone().into_os_string();
+                    path.push(suffix);
+                    PathBuf::from(path)
+                };
+                Identity::load_or_create(&named(".crt"), &named(".key"))?
+            }
+            _ => {
+                return Err(
+                    "--quic-only requires --quic-cert with --quic-key, or --quic-identity".into(),
+                );
+            }
+        };
+        Ok(gateway::QuicConfig {
+            identity,
+            threads: self.threads.map_or(2, NonZeroUsize::get),
+            congestion,
+        })
+    }
+}
+
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>> {
     let mut args = args.peekable();
     args.next_if(|arg| arg == "serve-gateway");
 
-    let mut bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6112);
-    let mut mcp_bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6113);
+    let mut bind: Option<SocketAddr> = None;
+    let mut mcp_bind: Option<SocketAddr> = None;
+    let mut quic = QuicArgs::default();
     let mut profile = None;
     let mut server_exe = None;
     let mut data_dir = None;
@@ -111,7 +187,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     let mut store_bind = None;
     let mut game_port = NonZeroU16::new(4000).unwrap();
     let mut realm = String::from("Local");
-    let mut advertise = None;
+    let mut advertise: Vec<IpAddr> = Vec::new();
     let mut stop = StopHandle::default();
     let mut exit_on_input_end = false;
     while let Some(arg) = args.next() {
@@ -129,8 +205,26 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         match flag {
             "--help" | "-h" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
-            "--bind" => bind = value()?.parse()?,
-            "--mcp-bind" => mcp_bind = value()?.parse()?,
+            "--bind" => {
+                let address: SocketAddr = value()?.parse()?;
+                validate_endpoint_ip(address.ip())?;
+                set_once(&mut bind, address, flag)?;
+            }
+            "--mcp-bind" => {
+                let address: SocketAddr = value()?.parse()?;
+                validate_endpoint_ip(address.ip())?;
+                set_once(&mut mcp_bind, address, flag)?;
+            }
+            _ if flag.starts_with("--quic-") && cfg!(not(feature = "quic")) => {
+                return Err(no_quic(flag));
+            }
+            "--quic-only" if quic.only => return Err("duplicate --quic-only".into()),
+            "--quic-only" => quic.only = true,
+            "--quic-cert" => set_once(&mut quic.cert, PathBuf::from(raw_value()?), flag)?,
+            "--quic-key" => set_once(&mut quic.key, PathBuf::from(raw_value()?), flag)?,
+            "--quic-identity" => set_once(&mut quic.identity, PathBuf::from(raw_value()?), flag)?,
+            "--quic-threads" => set_once(&mut quic.threads, value()?.parse()?, flag)?,
+            "--quic-cc" => set_once(&mut quic.congestion, value()?, flag)?,
             "--profile" => set_once(&mut profile, value()?, flag)?,
             "--server-exe" => set_once(&mut server_exe, PathBuf::from(raw_value()?), flag)?,
             "--data-dir" => set_once(&mut data_dir, PathBuf::from(raw_value()?), flag)?,
@@ -175,7 +269,12 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             }
             "--game-port" => game_port = value()?.parse()?,
             "--realm" => realm = value()?,
-            "--advertise" => advertise = Some(value()?.parse()?),
+            "--advertise" => {
+                let ip = endpoint_ip(&value()?)?;
+                if !advertise.contains(&ip) {
+                    advertise.push(ip);
+                }
+            }
             "--exit-after" => {
                 let seconds = value()?.parse::<NonZeroU64>()?;
                 stop = StopHandle::after(Duration::from_secs(seconds.get()))?;
@@ -217,9 +316,31 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         ))),
         _ => return Err("--profile must be 1.14d or 3.4".into()),
     };
+    let policy = if quic.only {
+        TransportPolicy::QuicOnly
+    } else {
+        TransportPolicy::Tcp
+    };
+    if !quic.only && quic.supplied() {
+        return Err("the --quic-* options require --quic-only".into());
+    }
+    if quic.only && mcp_bind.is_some() {
+        return Err("--mcp-bind conflicts with --quic-only".into());
+    }
+    let default_bind = if quic.only {
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 6112))
+    } else {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 6112))
+    };
+    let bind = bind.unwrap_or(default_bind);
+    let mcp_bind = mcp_bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 6113)));
+    if !quic.only && !(bind.is_ipv4() && mcp_bind.is_ipv4()) {
+        return Err("TCP gateway listeners must be IPv4".into());
+    }
     let config = Config {
         characters,
         rotw_enabled,
+        policy,
         bind,
         mcp_bind,
         store_addr: store_bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 6380))),
@@ -227,6 +348,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         game_port,
         realm,
         advertise,
+        #[cfg(feature = "quic")]
+        quic: quic.only.then(|| quic.config()).transpose()?,
     };
     Ok(Command::Serve {
         config: Box::new(config),
@@ -325,7 +448,8 @@ mod tests {
         assert_eq!(config.mcp_bind.to_string(), "127.0.0.1:6113");
         assert_eq!(config.game_port.get(), 4000);
         assert_eq!(config.realm, "Local");
-        assert_eq!(config.advertise, None);
+        assert!(config.advertise.is_empty());
+        assert_eq!(config.policy, TransportPolicy::Tcp);
         assert!(!stop.is_requested());
         assert!(!exit_on_input_end);
     }
@@ -474,7 +598,171 @@ mod tests {
         assert_eq!(config.mcp_bind.to_string(), "0.0.0.0:7113");
         assert_eq!(config.game_port.get(), 5000);
         assert_eq!(config.realm, "Test Realm");
-        assert_eq!(config.advertise, Some(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(config.advertise, [IpAddr::from([192, 0, 2, 1])]);
+    }
+
+    #[test]
+    fn advertise_is_repeatable_canonical_and_unicast() {
+        let Command::Serve { config, .. } = parse(&[
+            "--database",
+            "a",
+            "--advertise",
+            "192.0.2.1",
+            "--advertise",
+            "::ffff:192.0.2.1",
+            "--advertise",
+            "2001:db8::7",
+        ])
+        .unwrap() else {
+            panic!("expected gateway configuration");
+        };
+        assert_eq!(
+            config.advertise,
+            [
+                IpAddr::from([192, 0, 2, 1]),
+                "2001:db8::7".parse::<IpAddr>().unwrap()
+            ]
+        );
+        let multicast = std::net::Ipv4Addr::new(224, 0, 0, 1).to_string();
+        for bad in [
+            multicast.as_str(),
+            "255.255.255.255",
+            "ff02::1",
+            "0.0.0.0",
+            "::",
+            "192.0.2.1:80",
+        ] {
+            assert!(
+                parse(&["--database", "a", "--advertise", bad]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_listeners_stay_ipv4_and_unicast() {
+        let multicast = format!("{}:6112", std::net::Ipv4Addr::new(224, 0, 0, 1));
+        for (flag, value) in [
+            ("--bind", "[2001:db8::1]:6112"),
+            ("--mcp-bind", "[::1]:6113"),
+            ("--bind", multicast.as_str()),
+            ("--bind", "255.255.255.255:6112"),
+        ] {
+            assert!(
+                parse(&["--database", "a", flag, value]).is_err(),
+                "{flag} {value}"
+            );
+        }
+        assert!(
+            parse(&[
+                "--database",
+                "a",
+                "--bind",
+                "127.0.0.1:1",
+                "--bind",
+                "127.0.0.1:2"
+            ])
+            .is_err()
+        );
+    }
+
+    #[cfg(not(feature = "quic"))]
+    #[test]
+    fn quic_options_need_a_build_with_the_feature() {
+        for args in [
+            &["--quic-only"][..],
+            &["--quic-cert", "chain"],
+            &["--quic-key", "key"],
+            &["--quic-identity", "dev"],
+            &["--quic-threads", "2"],
+            &["--quic-cc", "bbr"],
+        ] {
+            let error = parse(&[&["--database", "a"][..], args].concat())
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("quic feature"),
+                "{args:?}: {error}"
+            );
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn quic_only_binds_the_dual_stack_port_by_default() {
+        use d2_transport::quic::CongestionControl;
+        let directory = tempfile::tempdir().unwrap();
+        let identity = directory.path().join("gateway");
+        let identity = identity.to_str().unwrap();
+        let Command::Serve { config, .. } = parse(&[
+            "--database",
+            "a",
+            "--quic-only",
+            "--quic-identity",
+            identity,
+            "--quic-threads",
+            "3",
+            "--quic-cc",
+            "bbr",
+        ])
+        .unwrap() else {
+            panic!("expected gateway configuration");
+        };
+        assert_eq!(config.policy, TransportPolicy::QuicOnly);
+        assert_eq!(config.bind.to_string(), "[::]:6112");
+        let quic = config.quic.unwrap();
+        assert_eq!((quic.threads, quic.congestion), (3, CongestionControl::Bbr));
+        assert!(directory.path().join("gateway.crt").exists());
+        // A second start reloads the same identity.
+        let Command::Serve { config: again, .. } = parse(&[
+            "--database",
+            "a",
+            "--quic-only",
+            "--quic-identity",
+            identity,
+        ])
+        .unwrap() else {
+            panic!("expected gateway configuration");
+        };
+        assert_eq!(
+            again.quic.unwrap().identity.fingerprint(),
+            quic.identity.fingerprint()
+        );
+        let bind = ["--bind", "127.0.0.1:7000"];
+        let Command::Serve { config, .. } = parse(
+            &[
+                &[
+                    "--database",
+                    "a",
+                    "--quic-only",
+                    "--quic-identity",
+                    identity,
+                ][..],
+                &bind,
+            ]
+            .concat(),
+        )
+        .unwrap() else {
+            panic!("expected gateway configuration");
+        };
+        assert_eq!(config.bind.to_string(), "127.0.0.1:7000");
+        for conflict in [
+            &["--mcp-bind", "127.0.0.1:7001"][..],
+            &["--quic-cert", "chain", "--quic-key", "key"],
+        ] {
+            let args = [
+                &[
+                    "--database",
+                    "a",
+                    "--quic-only",
+                    "--quic-identity",
+                    identity,
+                ][..],
+                conflict,
+            ]
+            .concat();
+            assert!(parse(&args).is_err(), "{conflict:?}");
+        }
     }
 
     const POSTGRES: &[&str] = &[
