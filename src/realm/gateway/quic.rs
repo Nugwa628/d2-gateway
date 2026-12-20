@@ -18,6 +18,9 @@ use d2_transport::{
 
 use super::{Gateway, MAX_CONNECTIONS, Protocol, limits::Origin};
 
+/// Consecutive rate-limited MCP reopen attempts before closing the connection.
+const MAX_CONSECUTIVE_MCP_REOPEN_REJECTIONS: u32 = 16;
+
 /// The gateway's own TLS identity and the QUIC runtime knobs.
 pub struct QuicConfig {
     pub identity: Identity,
@@ -147,12 +150,19 @@ fn serve_connection(gateway: &Arc<Gateway>, conn: &QuicConn) {
         }
         // The transport admits one MCP stream at a time and resets any other with MCP_BUSY.
         let mut mcp_opened = false;
+        let mut mcp_reopen_rejections = 0u32;
         while let Ok(stream) = conn.accept_bi() {
             if mcp_opened && !gateway.limits.mcp_reopen(conn_id) {
                 let _ = stream.shutdown(Shutdown::Both);
+                mcp_reopen_rejections += 1;
+                if mcp_reopen_rejections >= MAX_CONSECUTIVE_MCP_REOPEN_REJECTIONS {
+                    conn.close(STREAM_ROLE_ERROR_CODE, b"too many MCP reopens");
+                    break;
+                }
                 continue;
             }
             mcp_opened = true;
+            mcp_reopen_rejections = 0;
             let origin = origin.clone();
             let spawned = thread::Builder::new()
                 .name("lobby-mcp".into())

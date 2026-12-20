@@ -401,13 +401,13 @@ impl Lobby {
                         });
                     }
                     match self.refresh(store, profile)? {
-                        Ok(hero) if self.terror.matches(&hero) => games
-                            .create_with_choice_and_entitlement(
-                                &hero,
-                                &game,
-                                Some(enabled),
-                                rotw_allowed,
-                            ),
+                        Ok(hero) if self.terror.matches(&hero) => games.create_ex(
+                            &hero,
+                            &game,
+                            Some(enabled),
+                            rotw_allowed,
+                            self.quic.is_some(),
+                        ),
                         Ok(_) => refused(result::LOGON_FAILED),
                         Err(error) => refused(error),
                     }
@@ -493,7 +493,7 @@ impl Lobby {
         let reply: Server = match message {
             Client::GameList(request) => {
                 let list = match selected {
-                    Ok(hero) => games.list(&hero, &request),
+                    Ok(hero) => games.list_ex(&hero, &request, self.quic.is_some()),
                     Err(_) => vec![ms::GameList {
                         request_id: request.request_id,
                         status: ms::GAME_LIST_END,
@@ -503,7 +503,7 @@ impl Lobby {
                 return Ok(list.into_iter().map(Server::from).collect());
             }
             Client::GameInfo(request) => match selected {
-                Ok(hero) => games.info(&hero, &request),
+                Ok(hero) => games.info_ex(&hero, &request, self.quic.is_some()),
                 Err(_) => ms::GameInfo {
                     request_id: request.request_id,
                     status: ms::GAME_INFO_NONE,
@@ -514,7 +514,7 @@ impl Lobby {
             .into(),
             Client::CreateGame(request) => match selected {
                 Ok(hero) => {
-                    games.create_with_choice_and_entitlement(&hero, &request, None, rotw_allowed)
+                    games.create_ex(&hero, &request, None, rotw_allowed, self.quic.is_some())
                 }
                 Err(result) => ms::CreateGame {
                     request_id: request.request_id,

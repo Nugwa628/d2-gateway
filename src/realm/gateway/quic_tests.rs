@@ -226,6 +226,62 @@ fn mcp_reopens_are_limited_per_connection_without_closing_it() {
     assert!(!bncs.quic_conn().unwrap().is_closed());
 }
 
+#[test]
+fn repeated_rate_limited_mcp_reopens_close_the_connection() {
+    use d2_transport::quic::STREAM_ROLE_ERROR_CODE;
+    use std::io::{Read, Write};
+
+    let lobby = Lobby::start();
+    let mut bncs = login(&lobby, "churn2");
+    for _ in 0..7 {
+        let granted = ticket(&mut bncs);
+        let mcp = McpSession::connect_via(&bncs, &granted).unwrap();
+        drop(mcp);
+    }
+    let conn = bncs.quic_conn().unwrap().clone();
+    let mut close_error = None;
+    for _ in 0..20 {
+        let mut stream = match conn.open_bi() {
+            Ok(stream) => stream,
+            Err(error) => {
+                close_error = Some(error.to_string());
+                break;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(TIMEOUT));
+        if let Err(error) = stream.write_all(&[0x01]) {
+            close_error = Some(error.to_string());
+            break;
+        }
+        let mut sink = [0u8; 16];
+        match stream.read(&mut sink) {
+            Ok(_) => {}
+            Err(error) => {
+                let text = error.to_string();
+                if text.contains(&format!("(code {STREAM_ROLE_ERROR_CODE})")) {
+                    close_error = Some(text);
+                    break;
+                }
+            }
+        }
+    }
+    let error = close_error.unwrap_or_else(|| {
+        let deadline = Instant::now() + TIMEOUT;
+        while !conn.is_closed() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        conn.accept_bi()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    });
+    assert!(
+        error.contains(&format!("(code {STREAM_ROLE_ERROR_CODE})")),
+        "expected STREAM_ROLE_ERROR_CODE ({STREAM_ROLE_ERROR_CODE}), got: {error}"
+    );
+    assert!(conn.is_closed());
+}
+
 struct Host {
     store: Store,
     record: GsRecord,

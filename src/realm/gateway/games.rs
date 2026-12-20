@@ -622,10 +622,23 @@ impl Games {
         choice: Option<bool>,
         rotw_allowed: bool,
     ) -> ms::CreateGame {
-        let (game_token, result) = match self.try_create(selected, request, choice, rotw_allowed) {
-            Ok(id) => (id, result::OK),
-            Err(error) => (0, error),
-        };
+        self.create_ex(selected, request, choice, rotw_allowed, false)
+    }
+
+    /// `quic` creates require a valid `gs-endpoint` even under `TransportPolicy::Dual`.
+    pub(super) fn create_ex(
+        &mut self,
+        selected: &Selected,
+        request: &mc::CreateGame,
+        choice: Option<bool>,
+        rotw_allowed: bool,
+        quic: bool,
+    ) -> ms::CreateGame {
+        let (game_token, result) =
+            match self.try_create(selected, request, choice, rotw_allowed, quic) {
+                Ok(id) => (id, result::OK),
+                Err(error) => (0, error),
+            };
         ms::CreateGame {
             request_id: request.request_id,
             game_token,
@@ -640,6 +653,7 @@ impl Games {
         request: &mc::CreateGame,
         choice: Option<bool>,
         rotw_allowed: bool,
+        quic: bool,
     ) -> Decision<u16> {
         let (difficulty, body) =
             create_request(self.namespace, selected, request, choice, rotw_allowed)?;
@@ -658,7 +672,7 @@ impl Games {
             if host.full != 0 || host.live >= host.maxgame {
                 continue;
             }
-            if self.policy.require_quic()
+            if (quic || self.policy.require_quic())
                 && load_endpoint(&mut self.store, &self.advertised, gsid)
                     .map_err(|_| DOWN)?
                     .is_none()
@@ -936,14 +950,26 @@ impl Games {
         (Instant::now() < deadline).then_some(reply).ok_or(DOWN)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn list(
         &mut self,
         selected: &Selected,
         request: &mc::GameList,
     ) -> Vec<ms::GameList> {
+        self.list_ex(selected, request, false)
+    }
+
+    pub(super) fn list_ex(
+        &mut self,
+        selected: &Selected,
+        request: &mc::GameList,
+        quic: bool,
+    ) -> Vec<ms::GameList> {
         let mut entries = Vec::new();
         if self.tick().is_ok() {
             let search = request.search.to_ascii_lowercase();
+            let mut quic_hosts: BTreeMap<u32, bool> = BTreeMap::new();
+            let check_endpoint = quic && !self.policy.require_quic();
             for (&id, game) in &self.games {
                 if game.visible(selected)
                     && !game.full()
@@ -954,6 +980,17 @@ impl Games {
                         .to_ascii_lowercase()
                         .contains(&search)
                 {
+                    if check_endpoint {
+                        let ok = *quic_hosts.entry(game.gsid).or_insert_with(|| {
+                            load_endpoint(&mut self.store, &self.advertised, game.gsid)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        });
+                        if !ok {
+                            continue;
+                        }
+                    }
                     entries.push(ms::GameList {
                         request_id: request.request_id,
                         index: id.into(),
@@ -973,10 +1010,26 @@ impl Games {
         entries
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn info(&mut self, selected: &Selected, request: &mc::GameInfo) -> ms::GameInfo {
+        self.info_ex(selected, request, false)
+    }
+
+    pub(super) fn info_ex(
+        &mut self,
+        selected: &Selected,
+        request: &mc::GameInfo,
+        quic: bool,
+    ) -> ms::GameInfo {
         if self.tick().is_ok()
             && let Some(id) = self.find(&request.game_name)
             && self.games[&id].visible(selected)
+            && (!quic
+                || self.policy.require_quic()
+                || load_endpoint(&mut self.store, &self.advertised, self.games[&id].gsid)
+                    .ok()
+                    .flatten()
+                    .is_some())
         {
             ms::GameInfo {
                 request_id: request.request_id,
@@ -1916,6 +1969,7 @@ mod tests {
         }
 
         struct Host {
+            gsid: u32,
             backend: Store,
             record: GsRecord,
             endpoint: Vec<u8>,
@@ -1923,7 +1977,12 @@ mod tests {
 
         impl Host {
             fn start(addr: SocketAddr, endpoint: Option<Vec<u8>>) -> Self {
+                Self::start_with_gsid(addr, GSID, endpoint)
+            }
+
+            fn start_with_gsid(addr: SocketAddr, gsid: u32, endpoint: Option<Vec<u8>>) -> Self {
                 let mut host = Self {
+                    gsid,
                     backend: Store::new(addr),
                     record: host(),
                     endpoint: endpoint.clone().unwrap_or_default(),
@@ -1932,7 +1991,7 @@ mod tests {
                     Some(bytes) => host.publish(&bytes),
                     None => host
                         .backend
-                        .put_heartbeat(GSID, &encode_gs_record(&host.record))
+                        .put_heartbeat(gsid, &encode_gs_record(&host.record))
                         .unwrap(),
                 }
                 host
@@ -1940,13 +1999,19 @@ mod tests {
 
             fn publish(&mut self, endpoint: &[u8]) {
                 self.endpoint = endpoint.to_vec();
-                self.backend
-                    .put_heartbeat_with_endpoint(
-                        GSID,
-                        &encode_gs_record(&self.record),
-                        &self.endpoint,
-                    )
-                    .unwrap();
+                if self.endpoint.is_empty() {
+                    self.backend
+                        .put_heartbeat(self.gsid, &encode_gs_record(&self.record))
+                        .unwrap();
+                } else {
+                    self.backend
+                        .put_heartbeat_with_endpoint(
+                            self.gsid,
+                            &encode_gs_record(&self.record),
+                            &self.endpoint,
+                        )
+                        .unwrap();
+                }
             }
 
             /// Answers the next `requests` control requests the way a live game host does.
@@ -1955,7 +2020,7 @@ mod tests {
                     for create in requests {
                         let deadline = Instant::now() + CONTROL_TIMEOUT;
                         let frame = loop {
-                            if let Some(frame) = self.backend.pop_request(GSID).unwrap() {
+                            if let Some(frame) = self.backend.pop_request(self.gsid).unwrap() {
                                 break frame;
                             }
                             assert!(Instant::now() < deadline);
@@ -2118,6 +2183,70 @@ mod tests {
                 ]
             );
             worker.join().unwrap();
+        }
+
+        #[test]
+        fn dual_policy_filters_endpointless_hosts_for_quic_create_and_list() {
+            let service = crate::native::test_service();
+            let tcp_host = Host::start_with_gsid(service.address(), 0x21, None);
+            let mut games = quic_games(service.address(), TransportPolicy::Dual);
+            let hero = selected();
+
+            // Only an endpoint-less node exists: QUIC create is refused, TCP create succeeds.
+            let mut tcp_create = create();
+            tcp_create.game_name = "TcpOnlyGame".into();
+            assert_eq!(
+                games.create_ex(&hero, &tcp_create, None, true, true).result,
+                DOWN
+            );
+            let tcp_worker = tcp_host.serve(910, vec![true]);
+            assert_eq!(
+                games.create_ex(&hero, &tcp_create, None, true, false).result,
+                result::OK
+            );
+            tcp_worker.join().unwrap();
+
+            let search = mc::GameList {
+                request_id: 9,
+                filter: difficulty::NIGHTMARE,
+                search: String::new(),
+            };
+            let tcp_list = games.list_ex(&hero, &search, false);
+            assert_eq!(tcp_list.len(), 2);
+            let quic_list = games.list_ex(&hero, &search, true);
+            assert!(quic_list.len() == 1 && quic_list[0].is_end());
+
+            // Adding a QUIC-capable host allows QUIC create, list, and join while skipping the TCP-only host.
+            let quic_host = Host::start_with_gsid(
+                service.address(),
+                0x22,
+                Some(encoded(&["127.0.0.1:59873"], false)),
+            );
+            let quic_worker = quic_host.serve(911, vec![true, false]);
+            let mut quic_create = create();
+            quic_create.game_name = "QuicReadyGame".into();
+            assert_eq!(
+                games
+                    .create_ex(&hero, &quic_create, None, true, true)
+                    .result,
+                result::OK
+            );
+            let quic_list = games.list_ex(&hero, &search, true);
+            assert_eq!(quic_list.len(), 2);
+            assert_eq!(quic_list[0].game_name.as_deref(), Some("QuicReadyGame"));
+            let joined = games.join_ex(
+                &hero,
+                &mc::JoinGame {
+                    request_id: 42,
+                    game_name: "QuicReadyGame".into(),
+                    password: String::new(),
+                },
+                true,
+                true,
+            );
+            assert_eq!(joined.reply.result, result::OK);
+            assert!(joined.endpoint.is_some());
+            quic_worker.join().unwrap();
         }
     }
 }
