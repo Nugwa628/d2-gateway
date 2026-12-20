@@ -2201,7 +2201,9 @@ mod tests {
             );
             let tcp_worker = tcp_host.serve(910, vec![true]);
             assert_eq!(
-                games.create_ex(&hero, &tcp_create, None, true, false).result,
+                games
+                    .create_ex(&hero, &tcp_create, None, true, false)
+                    .result,
                 result::OK
             );
             tcp_worker.join().unwrap();

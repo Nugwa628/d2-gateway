@@ -60,7 +60,7 @@ fn quic_only_fails_fast_without_the_quic_feature() {
 mod quic {
     use super::*;
     use d2_bnet::session::{BncsSession, Config, McpSession};
-    use d2_transport::{parse_fingerprint_hex, ServerTrust, TransportPolicy};
+    use d2_transport::{ServerTrust, TransportPolicy, parse_fingerprint_hex};
     use std::{collections::HashSet, net::SocketAddr};
 
     fn start(command: &mut Command) -> (Gateway, SocketAddr, [u8; 32]) {
