@@ -313,6 +313,48 @@ fn the_snapshot_refuses_games_the_session_does_not_own<R: Rig>(rig: &mut R) {
     );
 }
 
+fn the_snapshot_preserves_the_reserved_password_digest<R: Rig>(rig: &mut R) {
+    let a = link_node(rig, "a", 1, 1, 1);
+    let locked = reserve(rig, "a", Some("hunter2"));
+    assert_eq!(
+        rig.link(|l| l.open_game(&a, locked, 1)).unwrap(),
+        OpenOutcome::Opened
+    );
+    let stored = password_digest(locked, "hunter2").to_vec();
+    let plain = open_game(rig, &a, 2);
+    // V-LOBBY-1: the node cannot report the digest, so the reconnect snapshot carries none.
+    let out = rig
+        .link(|l| l.games_snapshot(&a, &[snapshot_entry(locked, 1), snapshot_entry(plain, 2)]))
+        .unwrap();
+    assert_eq!(
+        out.verdicts,
+        vec![(locked, GameVerdict::Keep), (plain, GameVerdict::Keep)]
+    );
+    assert!(out.missing.is_empty());
+    assert_eq!(game(rig, locked).password_digest, Some(stored.clone()));
+    assert_eq!(game(rig, plain).password_digest, None);
+    // A reported digest that equals the stored one agrees.
+    let mut same = snapshot_entry(locked, 1);
+    same.password_digest = Some(stored.clone());
+    let out = rig
+        .link(|l| l.games_snapshot(&a, &[same, snapshot_entry(plain, 2)]))
+        .unwrap();
+    assert_eq!(out.verdicts[0], (locked, GameVerdict::Keep));
+    // A reported digest that differs, or any digest on an unpassworded game, aborts it.
+    let mut wrong = snapshot_entry(locked, 1);
+    wrong.password_digest = Some(password_digest(locked, "other").to_vec());
+    let mut spurious = snapshot_entry(plain, 2);
+    spurious.password_digest = Some(password_digest(plain, "pw").to_vec());
+    let out = rig
+        .link(|l| l.games_snapshot(&a, &[wrong, spurious]))
+        .unwrap();
+    assert_eq!(
+        out.verdicts,
+        vec![(locked, GameVerdict::Abort), (plain, GameVerdict::Abort)]
+    );
+    assert_eq!(game(rig, locked).password_digest, Some(stored));
+}
+
 scenarios!(
     reservation_open_and_expiry_follow_the_atomic_update,
     the_games_table_checks_hold,
@@ -321,4 +363,5 @@ scenarios!(
     close_and_abort_follow_the_seats,
     a_reservation_is_not_an_owned_game,
     the_snapshot_refuses_games_the_session_does_not_own,
+    the_snapshot_preserves_the_reserved_password_digest,
 );

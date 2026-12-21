@@ -13,7 +13,7 @@ use d2_link::LinkBundle;
 use d2_transport::parse_fingerprint_hex;
 
 use super::{
-    hub::{EDITIONS_ALL, EDITIONS_NO_ROTW},
+    hub::{EDITIONS_ALL, EDITIONS_NO_ROTW, empty_manifest_digest},
     keys::{self, Keys},
 };
 use crate::native::{
@@ -316,9 +316,7 @@ impl LinkArgs {
             .journal_mirror
             .ok_or("--link-bind requires --link-journal-mirror")?;
         check_independent(&journal_dir, &journal_mirror)?;
-        let manifest = self
-            .manifest
-            .ok_or("--link-bind requires --manifest-sha256")?;
+        let manifest = self.manifest.unwrap_or_else(empty_manifest_digest);
         let editions = match (self.edition_mask, rotw_enabled) {
             (Some(mask), true) => mask,
             (Some(mask), false) if mask & !EDITIONS_NO_ROTW == 0 => mask,

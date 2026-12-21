@@ -27,6 +27,7 @@ use crate::{
             model::{Game, Id16, Lease},
             tx::{games::SnapshotEntry, hello::SweepReport},
         },
+        sha256::sha256,
     },
 };
 
@@ -44,6 +45,11 @@ const MAINTENANCE_TICK: Duration = Duration::from_millis(250);
 pub(crate) struct SojTerms {
     pub scope: u32,
     pub threshold: u32,
+}
+
+/// `d2-server-game`'s canonical digest of a vanilla (empty) mod list: `SHA-256("d2-mod-manifest/v1\0" || 0u16_le)`.
+pub(crate) fn empty_manifest_digest() -> [u8; 32] {
+    sha256(&[b"d2-mod-manifest/v1\0".as_slice(), &0u16.to_le_bytes()].concat())
 }
 
 /// The native editions a node can host, as `1 << (edition - 1)`: classic, expansion and Reign of the Warlock.
@@ -404,9 +410,12 @@ impl LinkHub {
         self.session(node_id).map(|live| live.online())
     }
 
-    /// The realm's mod manifest digest, which join tickets carry (all zero when none is configured).
+    /// The realm's mod manifest digest, which join tickets carry (the empty mod list's when none is configured).
     pub(crate) fn manifest_digest(&self) -> [u8; 32] {
-        self.0.config.expected_manifest.unwrap_or_default()
+        self.0
+            .config
+            .expected_manifest
+            .unwrap_or_else(empty_manifest_digest)
     }
 
     /// The realm incarnation: every node and ticket of this hub generation names it.

@@ -331,6 +331,9 @@ impl Games {
         for game in self.games.values_mut() {
             game.pending
                 .retain(|(_, expires)| expires.is_none_or(|expires| now < expires));
+            if let Some(link) = game.link.as_mut() {
+                link.retain_reservations(&game.pending);
+            }
         }
         Ok(())
     }

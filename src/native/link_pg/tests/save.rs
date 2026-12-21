@@ -9,6 +9,7 @@ use crate::native::{
             Local, Session,
             lease::{HbSeat, HbVerdict, Heartbeat},
             save::{RejectReason, Sale, SaveGroup, SaveOutcome, SeatSave},
+            soj::{self, SojPosition},
         },
     },
 };
@@ -635,6 +636,21 @@ fn a_sale_commits_with_its_ledger_and_the_group<R: Rig>(rig: &mut R) {
         &group(g, 1, 2, first.group_id, 0xB1, inc, vec![two]),
     ));
     assert_eq!(head(rig).as_deref(), Some("2:1"));
+    // The node reads the same ledger: sale 1 ended in epoch 0, sale 2 in epoch 1.
+    let position =
+        |rig: &mut R, scope, since| rig.link(|l| l.read(|s| soj::t_soj_poll(s, scope, since)));
+    let at = |sold, spawned| SojPosition { sold, spawned };
+    assert_eq!(position(rig, 4, 0).unwrap(), at(2, true));
+    assert_eq!(position(rig, 4, 1).unwrap(), at(2, true));
+    assert_eq!(position(rig, 4, 2).unwrap(), at(2, false));
+    assert!(matches!(position(rig, 4, 3), Err(TxError::Invalid(_))));
+    assert_eq!(
+        rig.link(|l| l.read(|s| soj::t_soj_enroll(s, 4))).unwrap(),
+        at(2, false)
+    );
+    // An empty ledger has sold nothing.
+    assert_eq!(position(rig, 5, 0).unwrap(), at(0, false));
+    assert!(matches!(position(rig, 5, 1), Err(TxError::Invalid(_))));
 }
 
 fn character_only_seats_save_without_the_stash<R: Rig>(rig: &mut R) {

@@ -61,7 +61,7 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --quic-cc cubic|bbr   QUIC congestion control (default cubic)
   --link-bind ADDR:PORT Serve nodes over d2-node/1 (mTLS) on this UDP port (link mode; implies
                         --require-identity; needs --postgres, --link-journal-dir,
-                        --link-journal-mirror, --manifest-sha256, a QUIC identity and a build
+                        --link-journal-mirror, a QUIC identity and a build
                         with the quic feature)
   --require-identity    Require a Battle.net identity proof at logon (link mode only; --link-bind implies it)
   --link-journal-dir PATH
@@ -70,7 +70,8 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
                         Directory of the journal's off-box copy, never the journal directory and
                         preferably on another filesystem (link mode; required)
   --manifest-sha256 HEX Realm mod manifest digest, 64 hex digits: nodes presenting another one are
-                        refused and join tickets carry it (link mode; required)
+                        refused and join tickets carry it (link mode; default: the canonical digest of
+                        an empty mod list, as d2-server computes it for a vanilla realm)
   --data-hash HEX       Realm data hash, 64 hex digits: nodes presenting another one are refused
                         (link mode)
   --edition-mask MASK   Editions the realm serves as 1 << (edition - 1), for example 0b011 or 3

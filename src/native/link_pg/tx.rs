@@ -10,6 +10,7 @@ pub(crate) mod games;
 pub(crate) mod hello;
 pub(crate) mod lease;
 pub(crate) mod save;
+pub(crate) mod soj;
 
 /// Timing constants of the link protocol (spec §5.6) plus the hub's deadlines.
 #[derive(Clone, Copy, Debug)]

@@ -16,6 +16,8 @@ mod tests;
 
 #[cfg(any(test, feature = "quic"))]
 pub(crate) use hub::HubConfig;
+#[cfg(test)]
+pub(crate) use hub::empty_manifest_digest;
 pub(crate) use hub::{LinkHub, LobbyEvent, OnlineNode};
 #[cfg(test)]
 pub(crate) use session::{Close, Flow, Handler, Inbox, Outbound};

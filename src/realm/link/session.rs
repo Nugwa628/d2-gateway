@@ -29,13 +29,14 @@ use super::{
 use crate::native::link_pg::{
     TxError, TxResult,
     link::Link,
-    model::Refusal,
+    model::{Refusal, refuse},
     tx::{
         Session,
         games::{CloseOutcome, GameVerdict as StoredVerdict, OpenOutcome},
         hello::{HelloOutcome, Welcome},
         lease::{AbortOutcome, ClaimOutcome, KeyAckOutcome, TakeOutcome},
         owns,
+        soj::{self, SojPosition},
     },
 };
 
@@ -760,21 +761,28 @@ impl LiveSession {
                 lease_id, game_uid, ..
             } => {
                 let lease = int!(lease_id);
-                match self.tx(|l| l.read(|s| s.lease(lease))) {
-                    Ok(Some(row)) if row.owner_node != self.node_id() => self.close(Close::Lpro),
-                    other => self.answer(other, |_| self.soj_answer(game_uid, 0)),
-                }
+                let scope = self.hub.config().soj.scope;
+                let result = self.tx(|l| {
+                    l.read(|s| match s.lease(lease)? {
+                        Some(row) if row.owner_node != self.node_id() => refuse(Refusal::Lpro),
+                        _ => soj::t_soj_enroll(s, scope),
+                    })
+                });
+                self.answer(result, |position| self.soj_answer(game_uid, position))
             }
             ControlFrame::SojPoll {
                 game_uid,
                 since_seq,
             } => {
-                let uid = int!(game_uid);
-                let row = self.tx(|l| l.read(|s| s.game(uid)));
-                match row {
-                    Ok(Some(game)) if !owns(&game, &self.session) => self.close(Close::Lpro),
-                    other => self.answer(other, |_| self.soj_answer(game_uid, since_seq)),
-                }
+                let (uid, since) = (int!(game_uid), int!(since_seq));
+                let scope = self.hub.config().soj.scope;
+                let result = self.tx(|l| {
+                    l.read(|s| match s.game(uid)? {
+                        Some(game) if !owns(&game, &self.session) => refuse(Refusal::Lpro),
+                        _ => soj::t_soj_poll(s, scope, since),
+                    })
+                });
+                self.answer(result, |position| self.soj_answer(game_uid, position))
             }
             ControlFrame::KeysAck { active_key_id } => {
                 let result = self.tx(|l| l.ack_key(&self.session, i16::from(active_key_id)));
@@ -809,13 +817,13 @@ impl LiveSession {
         }
     }
 
-    /// The realm's sale ledger is not on the link yet: a node is told nothing has sold or spawned.
-    fn soj_answer(&self, game_uid: u64, seq: u64) {
+    /// The realm's sale ledger as the node reads it: `seq` is the sale number the answer covers.
+    fn soj_answer(&self, game_uid: u64, position: SojPosition) {
         self.send(ControlFrame::SojAnswer {
             game_uid,
-            seq,
-            sold_total: 0,
-            spawned: false,
+            seq: u64::from(position.sold),
+            sold_total: u64::from(position.sold),
+            spawned: position.spawned,
         });
     }
 

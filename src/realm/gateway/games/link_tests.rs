@@ -28,7 +28,7 @@ use crate::{
         VOUCH_LIFETIME,
         gateway::bncs::VerifiedIdentity,
         link::{
-            Outbound,
+            Outbound, empty_manifest_digest,
             testkit::{Conn, Node, Rig, Sim, USER, image, lock, seed_character, stash_image, up},
         },
         wire::{self, Membership},
@@ -722,7 +722,7 @@ fn a_join_mints_a_ticket_the_node_verifies_with_the_lease_it_was_granted() {
     assert_eq!(body.request_id, 52);
     assert_eq!((body.hardcore, body.ladder, body.edition), (true, true, 3));
     assert_eq!(body.incarnation, incarnation);
-    assert_eq!(body.mod_manifest_sha256, [0; 32]);
+    assert_eq!(body.mod_manifest_sha256, empty_manifest_digest());
     assert_eq!(body.ttl_ms, d2_tickets::TICKET_TTL_MS);
 
     // The node was offered the same seat with the character and stash it will load.
@@ -1319,6 +1319,6 @@ fn tickets_carry_the_hub_manifest_digest_and_incarnation() {
         ..Default::default()
     });
     assert_eq!(rig.hub.manifest_digest(), [0x5a; 32]);
-    assert_eq!(Rig::new().hub.manifest_digest(), [0; 32]);
+    assert_eq!(Rig::new().hub.manifest_digest(), empty_manifest_digest());
     assert_eq!(rig.hub.incarnation().unwrap(), rig.incarnation());
 }

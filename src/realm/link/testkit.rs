@@ -114,6 +114,30 @@ impl Rig {
             .unwrap();
     }
 
+    /// Stores the sale ledger of `scope` as the realm's sale script leaves it: `sales[n - 1]` is the walk epoch after sale `n`.
+    pub(crate) fn seed_soj(&self, scope: u32, sales: &[u32]) {
+        let mut ledger = std::collections::BTreeMap::new();
+        for (n, epoch) in (1..).zip(sales) {
+            ledger.insert(n.to_string().into_bytes(), epoch.to_string().into_bytes());
+        }
+        if let Some(epoch) = sales.last() {
+            ledger.insert(
+                b"head".to_vec(),
+                format!("{}:{epoch}", sales.len()).into_bytes(),
+            );
+            ledger.insert(b"cycle".to_vec(), b"0:0".to_vec());
+        }
+        self.hub
+            .link()
+            .with_mem(|_, backend| {
+                backend.state.db.insert(
+                    format!("realmd:soj:{scope}").into_bytes(),
+                    Value::Hash(ledger),
+                );
+            })
+            .unwrap();
+    }
+
     pub(crate) fn enroll(&self, id: &str, gsid: i32, fp: u8) {
         self.link(|l| {
             l.node_add(&NodeSpec {

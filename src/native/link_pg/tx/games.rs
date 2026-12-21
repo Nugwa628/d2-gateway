@@ -192,6 +192,11 @@ pub(crate) struct SnapshotOutcome {
     pub missing: Vec<i64>,
 }
 
+/// The node reports no digest (`CreateGameRequest` only carries `password_present`), so an absent one keeps the stored digest; a reported one must equal it.
+fn password_agrees(stored: Option<&[u8]>, reported: Option<&[u8]>) -> bool {
+    reported.is_none_or(|digest| stored == Some(digest))
+}
+
 /// T-GAMES: reconcile the node's report with `d2link.games`; a foreign game id ends it unchanged (V-ISO-1).
 pub(crate) fn t_games_snapshot(
     s: &mut dyn LinkStore,
@@ -218,7 +223,10 @@ pub(crate) fn t_games_snapshot(
         }
         let agrees = game.state == GameState::Open
             && game.local_id == Some(entry.local_id)
-            && game.password_digest == entry.password_digest;
+            && password_agrees(
+                game.password_digest.as_deref(),
+                entry.password_digest.as_deref(),
+            );
         if !agrees {
             verdicts.push((entry.game_uid, GameVerdict::Abort));
             continue;

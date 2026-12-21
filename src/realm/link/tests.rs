@@ -21,6 +21,7 @@ use d2_save::offline_import::sha256::sha256;
 use super::{
     Close, Flow, Handler, HubConfig, LobbyEvent, Outbound,
     cli::{self, AdminCmd},
+    empty_manifest_digest,
     keys::{self, Keys},
     session::{HelloGate, PromoteError},
 };
@@ -982,13 +983,13 @@ fn events_replies_goodbye_and_soj_frames_are_handled_cleanly() {
     let uid = u64::try_from(game).unwrap();
     let (_, out) = conn.send(ControlFrame::SojPoll {
         game_uid: uid,
-        since_seq: 5,
+        since_seq: 0,
     });
     assert_eq!(
         out,
         vec![ControlFrame::SojAnswer {
             game_uid: uid,
-            seq: 5,
+            seq: 0,
             sold_total: 0,
             spawned: false
         }]
@@ -1028,7 +1029,104 @@ fn another_nodes_game_in_a_soj_poll_is_a_violation() {
     assert_eq!(flow, Flow::Close(Close::Lpro));
 }
 
+#[test]
+fn soj_frames_answer_from_the_realm_sale_ledger() {
+    let rig = Rig::with(HubConfig {
+        soj: super::hub::SojTerms {
+            scope: 6,
+            threshold: 3,
+        },
+        ..HubConfig::default()
+    });
+    let (node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let game = open_game(&rig, &node, 1);
+    let uid = u64::try_from(game).unwrap();
+    let poll = |conn: &mut Conn, since_seq| {
+        conn.send(ControlFrame::SojPoll {
+            game_uid: uid,
+            since_seq,
+        })
+    };
+    let answer = |seq, sold_total, spawned| {
+        vec![ControlFrame::SojAnswer {
+            game_uid: uid,
+            seq,
+            sold_total,
+            spawned,
+        }]
+    };
+    // An empty ledger: nothing sold, and a node that never saw a sale is at its start.
+    assert_eq!(poll(&mut conn, 0).1, answer(0, 0, false));
+    // Sales 1..=4 end in walk epochs 0, 0, 1, 1: the third sale spawned.
+    rig.seed_soj(6, &[0, 0, 1, 1]);
+    let enroll = ControlFrame::SojEnroll {
+        lease_id: 0,
+        lease_epoch: 0,
+        game_uid: uid,
+        count: 0,
+    };
+    // Enrolling starts the game at the head: only later sales can arm it.
+    assert_eq!(conn.send(enroll).1, answer(4, 4, false));
+    assert_eq!(poll(&mut conn, 0).1, answer(4, 4, true));
+    assert_eq!(poll(&mut conn, 1).1, answer(4, 4, true));
+    assert_eq!(poll(&mut conn, 2).1, answer(4, 4, true));
+    assert_eq!(poll(&mut conn, 3).1, answer(4, 4, false));
+    assert_eq!(poll(&mut conn, 4).1, answer(4, 4, false));
+    // The ledger of another scope is not this realm's.
+    rig.seed_soj(7, &[0, 1, 2]);
+    assert_eq!(poll(&mut conn, 4).1, answer(4, 4, false));
+    // A cursor past the ledger or a damaged ledger is not answered: the link closes.
+    assert_eq!(poll(&mut conn, 5).0, Flow::Close(Close::Lpro));
+    let (node_b, mut conn_b) = up(&rig, "node-b", 4, 0x22, 2);
+    let game_b = open_game(&rig, &node_b, 1);
+    rig.seed_soj(6, &[0, 2, 1]);
+    let flow = conn_b
+        .send(ControlFrame::SojPoll {
+            game_uid: u64::try_from(game_b).unwrap(),
+            since_seq: 2,
+        })
+        .0;
+    assert_eq!(flow, Flow::Close(Close::Lpro));
+}
+
+#[test]
+fn soj_frames_of_a_foreign_game_or_lease_are_violations() {
+    let rig = Rig::new();
+    rig.seed_soj(0, &[0, 1]);
+    let (node_y, _conn_y) = up(&rig, "node-y", 3, 0x11, 1);
+    let (_node_x, mut conn_x) = up(&rig, "node-x", 4, 0x22, 2);
+    let game = open_game(&rig, &node_y, 1);
+    let flow = conn_x
+        .send(ControlFrame::SojPoll {
+            game_uid: u64::try_from(game).unwrap(),
+            since_seq: 0,
+        })
+        .0;
+    assert_eq!(flow, Flow::Close(Close::Lpro));
+    let (_node_z, mut conn_z) = up(&rig, "node-z", 5, 0x33, 3);
+    let lease = seat(&rig, &node_y, game, "alice", "Iris", 1);
+    let flow = conn_z
+        .send(ControlFrame::SojEnroll {
+            lease_id: u64::try_from(lease.lease_id).unwrap(),
+            lease_epoch: u64::try_from(lease.lease_epoch).unwrap(),
+            game_uid: u64::try_from(game).unwrap(),
+            count: 0,
+        })
+        .0;
+    assert_eq!(flow, Flow::Close(Close::Lpro));
+}
+
 // ---- manifest ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn the_empty_manifest_digest_is_the_servers_canonical_vanilla_digest() {
+    let expected = "a9aedb6f03c2bf6ee884e7fea77623c3246e9234c28ea82783f15f87f14f8202";
+    let hex: String = empty_manifest_digest()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(hex, expected);
+}
 
 #[test]
 fn a_configured_manifest_refuses_a_hello_and_a_take_that_present_another() {
@@ -1037,7 +1135,7 @@ fn a_configured_manifest_refuses_a_hello_and_a_take_that_present_another() {
         ..HubConfig::default()
     });
     assert_eq!(rig.hub.manifest_digest(), [7; 32]);
-    assert_eq!(Rig::new().hub.manifest_digest(), [0; 32]);
+    assert_eq!(Rig::new().hub.manifest_digest(), empty_manifest_digest());
     rig.enroll("node-a", 3, 0x11);
     let node = Node::new("node-a", 0x11, 1);
     let mut wrong = node.open(&rig);
@@ -1676,7 +1774,7 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
 
 #[cfg(feature = "quic")]
 #[test]
-fn link_mode_needs_an_independent_mirror_and_the_realm_manifest() {
+fn link_mode_needs_an_independent_mirror_and_defaults_to_the_empty_manifest() {
     let base = |extra: &[&str]| {
         let mut args = vec!["--link-bind", "127.0.0.1:6114", "--link-journal-dir", "j"];
         args.extend_from_slice(extra);
@@ -1714,9 +1812,19 @@ fn link_mode_needs_an_independent_mirror_and_the_realm_manifest() {
         true,
     );
     assert!(aliased.is_err());
-    // C. Link mode never signs tickets with an unset manifest.
-    assert!(base(&["--link-journal-mirror", "m"]).is_err());
-    assert!(base(&["--link-journal-mirror", "m", "--manifest-sha256", "xyz"]).is_err());
+    // C. An omitted manifest is the canonical digest of an empty mod list, a malformed one is refused.
+    let vanilla = base(&["--link-journal-mirror", "m"]).unwrap().unwrap();
+    assert_eq!(vanilla.manifest, empty_manifest_digest());
+    assert_eq!(
+        vanilla.hub_config().expected_manifest,
+        Some(empty_manifest_digest())
+    );
+    for bad in ["xyz", &"5a".repeat(31), &"5A".repeat(33)] {
+        assert!(
+            base(&["--link-journal-mirror", "m", "--manifest-sha256", bad]).is_err(),
+            "{bad}"
+        );
+    }
     let serve = base(&["--link-journal-mirror", "m", "--manifest-sha256", MANIFEST])
         .unwrap()
         .unwrap();
