@@ -26,7 +26,7 @@ use std::{
 use super::store::Store;
 use crate::{
     host::StopHandle,
-    native::{LinkHandle, Namespace},
+    native::{LinkHandle, Namespace, StoreHandle},
     realm::link::LinkHub,
 };
 use d2_bnet::{
@@ -159,6 +159,7 @@ struct Gateway {
     characters: Option<Arc<characters::Provider>>,
     rotw_enabled: bool,
     store_addr: SocketAddr,
+    store_handle: Option<StoreHandle>,
     realm: String,
     // The TCP realm ticket's address; a placeholder when the lobby is QUIC only.
     mcp: SocketAddrV4,
@@ -246,7 +247,10 @@ impl Gateway {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_millis(250)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut store = Store::for_namespace(self.store_addr, self.namespace);
+        let mut store = match &self.store_handle {
+            Some(handle) => Store::in_process(handle.clone(), self.namespace),
+            None => Store::for_namespace(self.store_addr, self.namespace),
+        };
         let mut bncs = match &origin {
             Some(origin) => bncs::Session::quic(origin.clone()),
             None => bncs::Session::new(),
@@ -421,6 +425,15 @@ pub(crate) fn serve(config: Config, stop: StopHandle, identity: IdentityPolicy) 
     Serving::bind_with(config, stop, identity)?.run()
 }
 
+pub(crate) fn serve_with_store(
+    config: Config,
+    stop: StopHandle,
+    identity: IdentityPolicy,
+    store_handle: Option<StoreHandle>,
+) -> io::Result<()> {
+    Serving::bind_with_store(config, stop, identity, store_handle)?.run()
+}
+
 /// A gateway with its listeners bound and not yet accepting.
 pub(crate) struct Serving {
     shared: Arc<Gateway>,
@@ -438,6 +451,15 @@ impl Serving {
         config: Config,
         stop: StopHandle,
         identity: IdentityPolicy,
+    ) -> io::Result<Self> {
+        Self::bind_with_store(config, stop, identity, None)
+    }
+
+    pub(crate) fn bind_with_store(
+        config: Config,
+        stop: StopHandle,
+        identity: IdentityPolicy,
+        store_handle: Option<StoreHandle>,
     ) -> io::Result<Self> {
         config.validate()?;
         let tcp = if config.policy.allows_tcp() {
@@ -465,12 +487,14 @@ impl Serving {
                 address.set_ip(ip);
             }
         }
-        let mut games = games::Games::for_namespace(
-            config.store_addr,
-            config.game_port.get(),
-            config.namespace(),
-        );
+        let games_store = match &store_handle {
+            Some(handle) => Store::in_process(handle.clone(), config.namespace()),
+            None => Store::for_namespace(config.store_addr, config.namespace()),
+        };
+        let mut games =
+            games::Games::with_store(games_store, config.game_port.get(), config.namespace());
         games.set_policy(config.policy);
+        games.set_allow_local_nodes(games::is_local_dev_bind(config.bind.ip()));
         for ip in &config.advertise {
             games.allow_advertised(*ip);
         }
@@ -482,6 +506,7 @@ impl Serving {
             characters: config.characters,
             rotw_enabled: config.rotw_enabled,
             store_addr: config.store_addr,
+            store_handle,
             realm: config.realm,
             mcp: address,
             tickets: bncs::Tickets::new(config.claims)

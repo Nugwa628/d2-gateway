@@ -43,10 +43,17 @@ pub(super) enum SaveOutcome {
     Stale,
 }
 
+enum StoreTransport {
+    Tcp {
+        address: SocketAddr,
+        connection: Option<BufReader<Connection>>,
+    },
+    InProcess(crate::native::StoreHandle),
+}
+
 pub(super) struct Store {
     namespace: Namespace,
-    address: SocketAddr,
-    connection: Option<BufReader<Connection>>,
+    transport: StoreTransport,
 }
 
 impl Store {
@@ -58,8 +65,23 @@ impl Store {
     pub(super) fn for_namespace(address: SocketAddr, namespace: Namespace) -> Self {
         Self {
             namespace,
-            address,
-            connection: None,
+            transport: StoreTransport::Tcp {
+                address,
+                connection: None,
+            },
+        }
+    }
+
+    pub(super) fn in_process(handle: crate::native::StoreHandle, namespace: Namespace) -> Self {
+        Self {
+            namespace,
+            transport: StoreTransport::InProcess(handle),
+        }
+    }
+
+    fn reset_connection(&mut self) {
+        if let StoreTransport::Tcp { connection, .. } = &mut self.transport {
+            *connection = None;
         }
     }
 
@@ -77,7 +99,7 @@ impl Store {
             }
             BulkReply::Nil => Ok(None),
             BulkReply::Oversized => {
-                self.connection = None;
+                self.reset_connection();
                 Err(invalid_response())
             }
         }
@@ -158,7 +180,7 @@ impl Store {
             BulkReply::Nil => Ok(None),
             BulkReply::Oversized => {
                 // Redis already popped the item. Drop the socket and skip its unread body.
-                self.connection = None;
+                self.reset_connection();
                 Ok(None)
             }
         }
@@ -185,7 +207,7 @@ impl Store {
             CharacterReply::Unusable => Ok(None),
             CharacterReply::Oversized => {
                 // The body is still on this connection. The refusal uses a fresh one.
-                self.connection = None;
+                self.reset_connection();
                 Ok(None)
             }
         }
@@ -359,20 +381,32 @@ impl Store {
         commands: &[&[&[u8]]],
         decode: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut connection = match self.connection.take() {
-            Some(connection) => connection,
-            None => BufReader::new(Connection::connect(self.address)?),
-        };
-        connection.get_mut().deadline = Instant::now() + TIMEOUT;
-        let request: Vec<u8> = commands.iter().flat_map(|args| encode(args)).collect();
-        let result = connection.get_mut().write_all(&request).and_then(|()| {
-            connection.get_mut().deadline = Instant::now() + REPLY_HORIZON;
-            decode(&mut connection)
-        });
-        if result.is_ok() {
-            self.connection = Some(connection);
+        match &mut self.transport {
+            StoreTransport::InProcess(handle) => {
+                let reply = handle.execute(commands)?;
+                let mut reader = io::Cursor::new(reply);
+                decode(&mut reader)
+            }
+            StoreTransport::Tcp {
+                address,
+                connection,
+            } => {
+                let mut reader = match connection.take() {
+                    Some(reader) => reader,
+                    None => BufReader::new(Connection::connect(*address)?),
+                };
+                reader.get_mut().deadline = Instant::now() + TIMEOUT;
+                let request: Vec<u8> = commands.iter().flat_map(|args| encode(args)).collect();
+                let result = reader.get_mut().write_all(&request).and_then(|()| {
+                    reader.get_mut().deadline = Instant::now() + REPLY_HORIZON;
+                    decode(&mut reader)
+                });
+                if result.is_ok() {
+                    *connection = Some(reader);
+                }
+                result
+            }
         }
-        result
     }
 }
 
@@ -1013,5 +1047,28 @@ mod tests {
         assert!(read_flag(&mut b":0\r\n".as_slice()).is_ok());
         assert!(read_flag(&mut b":1\r\n".as_slice()).is_ok());
         assert!(read_flag(&mut b":2\r\n".as_slice()).is_err());
+    }
+
+    #[test]
+    fn in_process_store_round_trips_and_fails_cleanly_after_service_drop() {
+        let service = crate::native::test_in_process_service(Namespace::Native34);
+        assert_eq!(service.bound_address(), None);
+        let mut store = Store::in_process(service.store_handle(), Namespace::Native34);
+        assert_eq!(store.account_entitlements("Alice").unwrap(), None);
+        store.set_account_entitlements("Alice", 0b101).unwrap();
+        assert_eq!(store.account_entitlements("alice").unwrap(), Some(0b101));
+        assert!(
+            store
+                .change_roster("alice", "Hero", 8, &[0x42; 64], None)
+                .unwrap()
+        );
+        let roster = store.roster("alice", 8).unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].0, "Hero");
+        assert_eq!(roster[0].1.bytes, [0x42; 64]);
+
+        drop(service);
+        let err = store.account_entitlements("alice").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

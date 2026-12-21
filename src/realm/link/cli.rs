@@ -84,7 +84,44 @@ pub(crate) fn parse_dev_menu_accounts_list(raw: &str) -> std::result::Result<Vec
         .collect()
 }
 
+#[cfg(unix)]
+fn valid_unix_socket_dir(host: &str) -> bool {
+    const MAX_UNIX_SOCKET_DIR_LEN: usize = 4096;
+    if !host.starts_with('/')
+        || host.len() > MAX_UNIX_SOCKET_DIR_LEN
+        || host.contains("//")
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    // Check raw segments too because `Path::components` normalizes away interior `.`.
+    let trimmed = host.strip_suffix('/').unwrap_or(host);
+    if trimmed.is_empty()
+        || trimmed[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let mut components = Path::new(host).components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in components {
+        let Component::Normal(_) = component else {
+            return false;
+        };
+        has_normal = true;
+    }
+    has_normal
+}
+
 fn valid_host(host: &str) -> bool {
+    #[cfg(unix)]
+    if host.starts_with('/') {
+        return valid_unix_socket_dir(host);
+    }
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
@@ -175,7 +212,10 @@ impl DbArgs {
             "--db-host" => {
                 let name = value()?;
                 if !valid_host(&name) {
-                    return Err("--db-host requires a hostname or IP address".into());
+                    return Err(
+                        "--db-host requires a hostname, IP address, or Unix socket directory path"
+                            .into(),
+                    );
                 }
                 set_once(&mut self.host, name, flag)?;
             }
@@ -300,6 +340,7 @@ impl LinkArgs {
         postgres: bool,
         quic_identity: bool,
         rotw_enabled: bool,
+        mods_dir: Option<&Path>,
     ) -> Result<Option<LinkServe>> {
         let Some(bind) = self.bind else {
             if self.require_identity {
@@ -343,7 +384,13 @@ impl LinkArgs {
             .journal_mirror
             .ok_or("--link-bind requires --link-journal-mirror")?;
         check_independent(&journal_dir, &journal_mirror)?;
-        let manifest = self.manifest.unwrap_or_else(empty_manifest_digest);
+        let manifest = match (self.manifest, mods_dir) {
+            (Some(digest), _) => digest,
+            (None, Some(dir)) => {
+                crate::realm::gateway::characters::active_mod_manifest_digest(dir)?
+            }
+            (None, None) => empty_manifest_digest(),
+        };
         let editions = match (self.edition_mask, rotw_enabled) {
             (Some(mask), true) => mask,
             (Some(mask), false) if mask & !EDITIONS_NO_ROTW == 0 => mask,
@@ -483,6 +530,15 @@ impl LinkRuntime {
         eprintln!(
             "link endpoint listening {} {fingerprint}",
             endpoint.local_addr()?
+        );
+        eprintln!(
+            "link mod manifest sha256 {}{}",
+            d2_transport::format_fingerprint_hex(&link.manifest),
+            if link.manifest == empty_manifest_digest() {
+                " (empty)"
+            } else {
+                ""
+            },
         );
         let serving = {
             let (endpoint, stop) = (std::sync::Arc::clone(&endpoint), stop.clone());

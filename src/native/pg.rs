@@ -42,13 +42,97 @@ pub(crate) struct Pg {
 }
 
 // The hub session lock lives in the same two-int space as the transaction lock.
+const XACT_LOCK: (i32, i32) = (i32::from_be_bytes(*b"D2GW"), 1);
 const HUB_LOCK: (i32, i32) = (i32::from_be_bytes(*b"D2GW"), 2);
 
 // Server error details can contain a failing row, including a login verifier.
-fn storage_error(error: postgres::Error) -> io::Error {
+pub(super) fn storage_error(error: postgres::Error) -> io::Error {
     match error.code() {
         Some(code) => io::Error::other(format!("PostgreSQL store error ({})", code.code())),
         None => io::Error::other("PostgreSQL store connection or protocol error"),
+    }
+}
+
+pub(super) fn connect_client(config: &Config) -> io::Result<Client> {
+    let mut options = postgres::Config::new();
+    options
+        .host(&config.host)
+        .port(config.port)
+        .user(&config.user)
+        .dbname(&config.database);
+    if let Some(path) = &config.password_file {
+        let mut password = fs::read(path)?;
+        if password.last() == Some(&b'\n') {
+            password.pop();
+            if password.last() == Some(&b'\r') {
+                password.pop();
+            }
+        }
+        options.password(password);
+    }
+    options.connect(NoTls).map_err(storage_error)
+}
+
+pub(super) fn try_hub_lock(client: &mut Client) -> io::Result<bool> {
+    client
+        .query_one(
+            "SELECT pg_catalog.pg_try_advisory_lock($1, $2)",
+            &[&HUB_LOCK.0, &HUB_LOCK.1],
+        )
+        .map_err(storage_error)?
+        .try_get(0)
+        .map_err(storage_error)
+}
+
+pub(super) fn xact_lock(tx: &mut Transaction<'_>) -> io::Result<()> {
+    tx.query_one(
+        "SELECT pg_catalog.pg_advisory_xact_lock($1, $2)",
+        &[&XACT_LOCK.0, &XACT_LOCK.1],
+    )
+    .map_err(storage_error)?;
+    tx.batch_execute("SET LOCAL row_security = off")
+        .map_err(storage_error)?;
+    Ok(())
+}
+
+pub(super) fn read_existing_profile(tx: &mut Transaction<'_>) -> io::Result<Option<Namespace>> {
+    let guarded: bool = tx
+        .query_one(
+            "SELECT pg_catalog.to_regclass('public.d2_gateway_profile_v1') IS NOT NULL",
+            &[],
+        )
+        .map_err(storage_error)?
+        .try_get(0)
+        .map_err(storage_error)?;
+    if !guarded {
+        return Ok(None);
+    }
+    let rows = tx
+        .query(
+            "SELECT singleton, profile FROM public.d2_gateway_profile_v1",
+            &[],
+        )
+        .map_err(storage_error)?;
+    if rows.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid realm profile table",
+        ));
+    }
+    if !rows[0].try_get::<_, bool>(0).map_err(storage_error)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid realm profile row",
+        ));
+    }
+    let marker: &[u8] = rows[0].try_get(1).map_err(storage_error)?;
+    match marker {
+        b"legacy" => Ok(Some(Namespace::Legacy)),
+        b"native34" => Ok(Some(Namespace::Native34)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unknown realm profile marker",
+        )),
     }
 }
 
@@ -63,7 +147,7 @@ fn transaction(client: &mut Client) -> io::Result<Transaction<'_>> {
     // The two-int lock space is disjoint from the bigint account locks.
     tx.query_one(
         "SELECT pg_catalog.pg_advisory_xact_lock($1, $2)",
-        &[&i32::from_be_bytes(*b"D2GW"), &1i32],
+        &[&XACT_LOCK.0, &XACT_LOCK.1],
     )
     .map_err(storage_error)?;
     Ok(tx)
@@ -86,7 +170,7 @@ const CREATE_VALUES: &str = "CREATE TABLE IF NOT EXISTS public.d2_gateway_values
 // Run under the same database-wide transaction lock as all value mutations.
 // An existing marker table must contain exactly one valid row. Only a missing
 // table denotes a pre-profile store. Never repair, update or upsert a marker.
-fn bind_profile(tx: &mut Transaction<'_>, namespace: Namespace) -> io::Result<()> {
+pub(super) fn bind_profile(tx: &mut Transaction<'_>, namespace: Namespace) -> io::Result<()> {
     tx.batch_execute("SET LOCAL row_security = off")
         .map_err(storage_error)?;
     let guarded: bool = tx
@@ -178,23 +262,7 @@ impl Pg {
         namespace: Namespace,
         expected_save_version: u32,
     ) -> io::Result<Self> {
-        let mut options = postgres::Config::new();
-        options
-            .host(&config.host)
-            .port(config.port)
-            .user(&config.user)
-            .dbname(&config.database);
-        if let Some(path) = config.password_file {
-            let mut password = fs::read(path)?;
-            if password.last() == Some(&b'\n') {
-                password.pop();
-                if password.last() == Some(&b'\r') {
-                    password.pop();
-                }
-            }
-            options.password(password);
-        }
-        let mut client = options.connect(NoTls).map_err(storage_error)?;
+        let mut client = connect_client(&config)?;
         // Serialize first-time schema creation with all other gateways too.
         let mut tx = transaction(&mut client)?;
         bind_profile(&mut tx, namespace)?;
@@ -258,15 +326,7 @@ impl Pg {
         if self.hub.is_some() {
             return Err(io::Error::other("link mode is already running"));
         }
-        let acquired: bool = self
-            .client
-            .query_one(
-                "SELECT pg_catalog.pg_try_advisory_lock($1, $2)",
-                &[&HUB_LOCK.0, &HUB_LOCK.1],
-            )
-            .map_err(storage_error)?
-            .try_get(0)
-            .map_err(storage_error)?;
+        let acquired = try_hub_lock(&mut self.client)?;
         if !acquired {
             return Err(io::Error::other(
                 "another hub instance holds the session lock",
@@ -465,22 +525,25 @@ impl Backend for PgBackend<'_> {
 // Each test owns a newly created database. The maintenance connection is only
 // used for CREATE/DROP and never opens a realm in the administrator's database.
 #[cfg(test)]
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     admin: Client,
+    host: String,
     port: u16,
     name: String,
 }
 
 #[cfg(test)]
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        let host =
+            std::env::var("D2_GATEWAY_TEST_PG_HOST").unwrap_or_else(|_| "127.0.0.1".into());
         let port = std::env::var("D2_GATEWAY_TEST_PG_PORT")
             .expect("set D2_GATEWAY_TEST_PG_PORT to a disposable local PostgreSQL port")
             .parse::<std::num::NonZeroU16>()
             .unwrap()
             .get();
         let mut admin = postgres::Config::new()
-            .host("127.0.0.1")
+            .host(&host)
             .port(port)
             .user("postgres")
             .dbname("postgres")
@@ -493,12 +556,17 @@ impl Fixture {
         admin
             .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
             .unwrap();
-        Self { admin, port, name }
+        Self {
+            admin,
+            host,
+            port,
+            name,
+        }
     }
 
-    pub(super) fn config(&self) -> Config {
+    pub(crate) fn config(&self) -> Config {
         Config {
-            host: "127.0.0.1".into(),
+            host: self.host.clone(),
             port: self.port,
             user: "postgres".into(),
             database: self.name.clone(),
@@ -510,9 +578,9 @@ impl Fixture {
         Pg::open(self.config(), Namespace::Legacy).unwrap()
     }
 
-    fn raw(&self) -> Client {
+    pub(super) fn raw(&self) -> Client {
         postgres::Config::new()
-            .host("127.0.0.1")
+            .host(&self.host)
             .port(self.port)
             .user("postgres")
             .dbname(&self.name)

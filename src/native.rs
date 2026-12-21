@@ -2,11 +2,12 @@
 //! keys. A durable transaction must finish before any of its effects are visible.
 
 mod commands;
-mod disk;
+pub(crate) mod disk;
 mod dispatch;
 mod fence;
 pub(crate) mod link_pg;
 pub(crate) mod listener;
+pub(crate) mod migrate;
 mod pair;
 pub(crate) mod pg;
 mod resp;
@@ -25,6 +26,7 @@ use std::{
 
 use disk::Disk;
 pub(crate) use fence::{FenceToken, FencingMode, GatewayFence};
+pub(crate) use listener::StoreHandle;
 
 pub(crate) type Bytes = Vec<u8>;
 pub(crate) type Db = BTreeMap<Bytes, Value>;
@@ -190,10 +192,7 @@ pub(crate) fn start(
 }
 
 /// Start the store in `d2link` mode: hub lock, migration, journal recovery and the RESP fence.
-// The link hub lane starts the store in link mode.
-#[allow(dead_code)]
 pub(crate) fn start_link(
-    address: SocketAddr,
     config: pg::Config,
     namespace: Namespace,
     expected_save_version: u32,
@@ -202,7 +201,7 @@ pub(crate) fn start_link(
     let mut engine =
         Engine::open_with_save_version(Backend::Postgres(config), namespace, expected_save_version)?;
     engine.start_link(settings)?;
-    listener::Service::start(address, engine)
+    Ok(listener::Service::start_in_process(engine))
 }
 
 /// Open the realm database for an offline admin command: takes the hub session lock like `start_link`.
@@ -227,6 +226,12 @@ pub(crate) fn test_service() -> listener::Service {
 pub(crate) fn test_service_for(namespace: Namespace) -> listener::Service {
     let engine = Engine::new(Storage::Memory(Db::new()), namespace);
     listener::Service::start(([127, 0, 0, 1], 0).into(), engine).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_in_process_service(namespace: Namespace) -> listener::Service {
+    let engine = Engine::new(Storage::Memory(Db::new()), namespace);
+    listener::Service::start_in_process(engine)
 }
 
 const FAILED: &str = "native store persistence failed";

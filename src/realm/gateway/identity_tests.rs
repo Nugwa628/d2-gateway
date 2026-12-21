@@ -236,4 +236,262 @@ mod quic {
         );
         assert_eq!(gateway.binding("piped1"), None);
     }
+
+    #[test]
+    #[ignore = "requires a disposable local D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
+    fn migrated_redb_account_and_extended_character_serve_over_in_process_link_gateway() {
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::Arc,
+        };
+
+        use d2_save::{
+            d2r::{EXTENDED_VERSION, game_version},
+            layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+            save_header::{MAGIC, checksum},
+        };
+
+        use crate::native::{
+            Backend, Namespace, Value,
+            disk::Disk,
+            link_pg::{
+                clock::SystemClock,
+                hub::Settings,
+                journal::FsMirror,
+                tx::Policy,
+            },
+            migrate::{MigrateOptions, migrate_redb_to_pg},
+            pg, start, start_link,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let redb_path = dir.path().join("phase1.redb");
+
+        // 1. Create a real Phase 1 redb account via a Phase 1 Native34 gateway.
+        let p1_service = start(
+            "127.0.0.1:0".parse().unwrap(),
+            Backend::Local(redb_path.clone()),
+            Namespace::Native34,
+            EXTENDED_VERSION,
+        )
+        .unwrap();
+        let p1_stop = StopHandle::default();
+        let helper = dir.path().join("mock-inspect.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '{{\"version\":{},\"edition\":2,\"name\":\"River\",\"class\":1,\"level\":120,\"flags\":96,\"progression\":0,\"max_difficulty\":0,\"act\":0,\"appearance\":[0,0,0,0,0,0,0,0,0,0,0],\"colors\":[0,0,0,0,0,0,0,0,0,0,0]}}\\n'\n",
+                EXTENDED_VERSION,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let p1_provider = Arc::new(super::super::characters::Provider::with_mods_dir(
+            helper,
+            dir.path().join("unused-data"),
+            None,
+            EXTENDED_VERSION,
+        ));
+        let p1_config = Config {
+            characters: Some(p1_provider.clone()),
+            rotw_enabled: true,
+            policy: TransportPolicy::QuicOnly,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mcp_bind: "127.0.0.1:0".parse().unwrap(),
+            store_addr: p1_service.address(),
+            claims: p1_service.claims(),
+            link_hub: None,
+            game_port: NonZeroU16::new(4000).unwrap(),
+            realm: REALM.into(),
+            advertise: Vec::new(),
+            quic: Some(super::super::QuicConfig {
+                identity: d2_transport::quic::Identity::generate_self_signed(&[
+                    "gateway.test".into()
+                ])
+                .unwrap(),
+                threads: 1,
+                congestion: d2_transport::quic::CongestionControl::Cubic,
+            }),
+        };
+        let p1_serving =
+            Serving::bind_with(p1_config, p1_stop.clone(), IdentityPolicy::default()).unwrap();
+        let p1_quic = p1_serving.quic();
+        let p1_addr = p1_quic.local_addr().unwrap();
+        let p1_fp = p1_quic.fingerprint();
+        let p1_thread = thread::spawn(move || p1_serving.run());
+        {
+            let mut client_cfg = ClientConfig::new(p1_addr)
+                .with_policy(TransportPolicy::QuicOnly)
+                .with_trust(ServerTrust::Pinned { fingerprint: p1_fp });
+            client_cfg.timeout = TIMEOUT;
+            let mut bncs = BncsSession::connect(client_cfg).unwrap();
+            bncs.create_account("migrated1", "fixture-secret").unwrap();
+        }
+        p1_stop.request_stop();
+        p1_thread.join().unwrap().unwrap();
+        drop(p1_service);
+
+        // Add an EXTENDED_VERSION (0x5844_0069) character save + shared stash to Phase 1 redb.
+        let mut blank = vec![0u8; 403 + 298 + 80 + 52];
+        blank[..4].copy_from_slice(&MAGIC);
+        blank[4..8].copy_from_slice(&EXTENDED_VERSION.to_le_bytes());
+        blank[403..407].copy_from_slice(b"Woo!");
+        blank[701..703].copy_from_slice(b"WS");
+        blank[781..783].copy_from_slice(&[1, 119]);
+        let mut head = D2rHead::read(&mut Reader::new(&blank), &Params {}).unwrap();
+        let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
+            panic!("expected v104+ ladder header");
+        };
+        ladder.game_version = game_version::EXPANSION;
+        head.header.preview_name[..5].copy_from_slice(b"River");
+        head.header.class = 1;
+        head.header.status = 96;
+        head.header.level = 120;
+        head.trailing = b"gf\0".to_vec();
+        head.header.size = head.encode().len() as u32;
+        head.header.checksum = checksum(&head.encode());
+        let extended_save = head.encode();
+        {
+            let (mut disk, _db) = Disk::open(&redb_path, Namespace::Native34).unwrap();
+            let updates = BTreeMap::from([
+                (
+                    b"realmd:chars:migrated1".to_vec(),
+                    Value::Set(BTreeSet::from([b"River".to_vec()])),
+                ),
+                (
+                    b"realmd:charowner:river".to_vec(),
+                    Value::Blob(b"migrated1/River".to_vec()),
+                ),
+                (
+                    b"realmd:char:migrated1:River".to_vec(),
+                    Value::Blob(extended_save.clone()),
+                ),
+                (
+                    b"realmd:charver:migrated1/River".to_vec(),
+                    Value::Blob(b"1".to_vec()),
+                ),
+                (
+                    b"realmd:stash:migrated1:sc".to_vec(),
+                    Value::Blob(vec![0x5a; 128]),
+                ),
+                (
+                    b"realmd:stashver:migrated1:sc".to_vec(),
+                    Value::Blob(b"1".to_vec()),
+                ),
+            ]);
+            disk.commit(&updates, &[]).unwrap();
+        }
+
+        // 2. Migrate Phase 1 redb -> PostgreSQL (dry-run + commit).
+        let fixture = pg::Fixture::new();
+        let dry = migrate_redb_to_pg(&MigrateOptions {
+            database: redb_path.clone(),
+            postgres: fixture.config(),
+            dry_run: true,
+            overwrite: false,
+        })
+        .unwrap();
+        assert_eq!((dry.accounts, dry.characters, dry.shared_stashes), (1, 1, 1));
+        let committed = migrate_redb_to_pg(&MigrateOptions {
+            database: redb_path,
+            postgres: fixture.config(),
+            dry_run: false,
+            overwrite: false,
+        })
+        .unwrap();
+        assert_eq!(committed.inserted, dry.total_rows);
+        assert_eq!(committed.conflicts, 0);
+
+        // 3. Boot Phase 2 in-process link store (ZERO TCP listener) + QUIC gateway.
+        let journal = dir.path().join("journal");
+        let mirror = dir.path().join("mirror.log");
+        std::fs::create_dir_all(&journal).unwrap();
+        let settings = Settings {
+            dir: journal,
+            mirror: Box::new(FsMirror::new(mirror)),
+            clock: Box::new(SystemClock::new()),
+            policy: Policy::REMOTE,
+            restore_generation: None,
+        };
+        let p2_service = start_link(
+            fixture.config(),
+            Namespace::Native34,
+            EXTENDED_VERSION,
+            settings,
+        )
+        .unwrap();
+        assert!(
+            p2_service.bound_address().is_none(),
+            "link mode must not bind a TCP store listener"
+        );
+        let p2_stop = StopHandle::default();
+        let p2_config = Config {
+            characters: Some(p1_provider),
+            rotw_enabled: true,
+            policy: TransportPolicy::QuicOnly,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mcp_bind: "127.0.0.1:0".parse().unwrap(),
+            store_addr: "127.0.0.1:0".parse().unwrap(),
+            claims: p2_service.claims(),
+            link_hub: None,
+            game_port: NonZeroU16::new(4000).unwrap(),
+            realm: REALM.into(),
+            advertise: Vec::new(),
+            quic: Some(super::super::QuicConfig {
+                identity: d2_transport::quic::Identity::generate_self_signed(&[
+                    "gateway.test".into()
+                ])
+                .unwrap(),
+                threads: 1,
+                congestion: d2_transport::quic::CongestionControl::Cubic,
+            }),
+        };
+        let p2_serving = Serving::bind_with_store(
+            p2_config,
+            p2_stop.clone(),
+            IdentityPolicy::with_verifier(
+                IdentityVerifier::with_backend(fake::FakeVm),
+                p2_service.link(),
+            ),
+            Some(p2_service.store_handle()),
+        )
+        .unwrap();
+        let p2_quic = p2_serving.quic();
+        let p2_addr = p2_quic.local_addr().unwrap();
+        let p2_fp = p2_quic.fingerprint();
+        let p2_thread = thread::spawn(move || p2_serving.run());
+
+        // 4. Log in to migrated account over QUIC BNCS, complete 0xE6, and verify EXTENDED_VERSION character!
+        let mut client_cfg = ClientConfig::new(p2_addr)
+            .with_policy(TransportPolicy::QuicOnly)
+            .with_trust(ServerTrust::Pinned { fingerprint: p2_fp });
+        client_cfg.timeout = TIMEOUT;
+        let mut bncs = BncsSession::connect(client_cfg).unwrap();
+        bncs.logon("migrated1", "fixture-secret").unwrap();
+        let BncsServer::RealmIdentityProof(bs::RealmIdentityProof::Challenge { challenge }) = bncs
+            .wait_for("identity challenge", bs::REALM_IDENTITY_PROOF_ID, TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected 0xE6 challenge")
+        };
+        let proof = fake::present(&challenge, exporter(&bncs), USER, 5);
+        bncs.send(bc::BncsClient::RealmIdentityProof(proof))
+            .unwrap();
+        assert_eq!(verdict(&mut bncs), RealmIdentityResult::Ok);
+        let ticket = bncs.logon_realm(REALM).unwrap();
+        let mut mcp = McpSession::connect_via(&bncs, &ticket).unwrap();
+        let chars = mcp.char_list2(8).unwrap();
+        assert_eq!(chars.len(), 1, "expected migrated character in roster");
+        assert_eq!(chars[0].name, "River");
+
+        drop(mcp);
+        drop(bncs);
+        p2_stop.request_stop();
+        p2_thread.join().unwrap().unwrap();
+        drop(p2_service);
+    }
 }

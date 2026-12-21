@@ -30,6 +30,7 @@ use realm::{
 const HELP: &str = "\
 Usage: d2-gateway [serve-gateway] --database PATH [OPTIONS]
        d2-gateway [serve-gateway] --postgres --db-host HOST --db-user USER --db-name NAME [OPTIONS]
+       d2-gateway migrate-redb-to-pg --database PATH --postgres --db-host HOST --db-user USER --db-name NAME [--db-port PORT] [--db-password-file PATH] [--dry-run] [--overwrite]
 
 Host the account and realm lobby. Point serve-realm at the loopback store.
 
@@ -41,13 +42,14 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --no-rotw             Refuse Reign of the Warlock characters and games on a 3.4 realm
   --database PATH       Store accounts and saves in a local redb file
   --postgres            Store accounts and saves in PostgreSQL
-  --db-host HOST        PostgreSQL hostname or IP address (required with --postgres)
+  --db-host HOST        PostgreSQL hostname, IP address, or Unix socket directory path (required with --postgres)
   --db-port PORT        PostgreSQL port (default 5432)
   --db-user USER        PostgreSQL user (required with --postgres)
   --db-name NAME        PostgreSQL database (required with --postgres)
   --db-password-file PATH
                         Read the optional PostgreSQL password from a file
-  --store-bind ADDR     Native store loopback IP:PORT (default 127.0.0.1:6380)
+  --store-bind ADDR     Native store loopback IP:PORT (default 127.0.0.1:6380; unused in --link-bind mode,
+                        where the store runs in-process)
   --bind ADDR:PORT      Account listener (default 127.0.0.1:6112; [::]:6112 with --quic-only)
   --mcp-bind IPV4:PORT  Realm listener (default 127.0.0.1:6113; not with --quic-only)
   --realm NAME          Realm name, 1 to 31 printable ASCII characters (default Local)
@@ -71,8 +73,8 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
                         Directory of the journal's off-box copy, never the journal directory and
                         preferably on another filesystem (link mode; required)
   --manifest-sha256 HEX Realm mod manifest digest, 64 hex digits: nodes presenting another one are
-                        refused and join tickets carry it (link mode; default: the canonical digest of
-                        an empty mod list, as d2-server computes it for a vanilla realm)
+                        refused and join tickets carry it (link mode; default: auto-derived from
+                        --mods-dir when set, or the canonical digest of an empty mod list)
   --data-hash HEX       Realm data hash, 64 hex digits: nodes presenting another one are refused
                         (link mode)
   --edition-mask MASK   Editions the realm serves as 1 << (edition - 1), for example 0b011 or 3
@@ -115,6 +117,7 @@ enum Command {
     Help,
     Version,
     Admin(Box<AdminJob>),
+    Migrate(Box<native::migrate::MigrateOptions>),
     Serve {
         config: Box<Config>,
         stop: StopHandle,
@@ -195,10 +198,54 @@ impl QuicArgs {
     }
 }
 
+fn parse_migrate(mut args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>> {
+    let mut database = None;
+    let mut db = DbArgs::default();
+    let mut dry_run = false;
+    let mut overwrite = false;
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or("expected a UTF-8 option name")?;
+        let mut raw_value = || {
+            args.next()
+                .filter(|v| !v.is_empty() && v != "-h" && !v.as_encoded_bytes().starts_with(b"--"))
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--database" => set_once(&mut database, PathBuf::from(raw_value()?), flag)?,
+            "--postgres" | "--db-host" | "--db-port" | "--db-user" | "--db-name"
+            | "--db-password-file" => {
+                db.flag(flag, &mut raw_value)?;
+            }
+            "--dry-run" if dry_run => return Err("duplicate --dry-run".into()),
+            "--dry-run" => dry_run = true,
+            "--overwrite" if overwrite => return Err("duplicate --overwrite".into()),
+            "--overwrite" => overwrite = true,
+            // An unrecognized argument may contain an inline password.
+            _ => return Err("invalid d2-gateway option (see --help)".into()),
+        }
+    }
+    let database = database.ok_or("migrate-redb-to-pg requires --database PATH")?;
+    if !db.postgres {
+        return Err("migrate-redb-to-pg requires --postgres".into());
+    }
+    let postgres = db.into_config()?;
+    Ok(Command::Migrate(Box::new(native::migrate::MigrateOptions {
+        database,
+        postgres,
+        dry_run,
+        overwrite,
+    })))
+}
+
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>> {
     let mut args = args.peekable();
     if cli::is_admin(args.peek()) {
         return Ok(Command::Admin(Box::new(cli::parse_admin(args)?)));
+    }
+    if args.peek().and_then(|s| s.to_str()) == Some("migrate-redb-to-pg") {
+        args.next();
+        return parse_migrate(args);
     }
     args.next_if(|arg| arg == "serve-gateway");
 
@@ -312,6 +359,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         (None, true) => Backend::Postgres(db.into_config()?),
         _ => return Err("select exactly one of --database PATH or --postgres".into()),
     };
+    let link_mods_dir = mods_dir.clone();
     let characters = match profile.as_deref().unwrap_or("1.14d") {
         "1.14d" if server_exe.is_some() || data_dir.is_some() || mods_dir.is_some() => {
             return Err("--server-exe, --data-dir and --mods-dir require --profile 3.4".into());
@@ -355,7 +403,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         return Err("TCP gateway listeners must be IPv4".into());
     }
     let link = link
-        .finish(postgres, quic.only, rotw_enabled)?
+        .finish(postgres, quic.only, rotw_enabled, link_mods_dir.as_deref())?
         .map(Box::new);
     if link.is_some() && characters.is_none() {
         return Err("--link-bind requires --profile 3.4".into());
@@ -416,6 +464,17 @@ fn run() -> Result<(), Box<dyn Error>> {
         Command::Help => println!("{HELP}"),
         Command::Version => println!("d2-gateway {}", env!("CARGO_PKG_VERSION")),
         Command::Admin(job) => cli::run_admin(*job)?,
+        Command::Migrate(options) => {
+            let report = native::migrate::migrate_redb_to_pg(&options)?;
+            println!("{}", report.format_summary());
+            if report.dry_run && report.conflicts > 0 && !options.overwrite {
+                return Err(format!(
+                    "dry-run found {} conflicting key(s) in target PostgreSQL (re-run with --overwrite to replace)",
+                    report.conflicts
+                )
+                .into());
+            }
+        }
         Command::Serve {
             mut config,
             stop,
@@ -433,24 +492,31 @@ fn run() -> Result<(), Box<dyn Error>> {
                 stopping = true;
                 interrupted.request_stop();
             })?;
-            let service = match (&link, backend) {
-                (Some(link), Backend::Postgres(db)) => native::start_link(
-                    config.store_addr,
-                    db,
-                    config.namespace(),
-                    config.expected_save_version(),
-                    link.settings()?,
-                )?,
-                (_, backend) => native::start(
-                    config.store_addr,
-                    backend,
-                    config.namespace(),
-                    config.expected_save_version(),
-                )?,
+            let (service, store_handle) = match (&link, backend) {
+                (Some(link), Backend::Postgres(db)) => {
+                    let service = native::start_link(
+                        db,
+                        config.namespace(),
+                        config.expected_save_version(),
+                        link.settings()?,
+                    )?;
+                    let handle = service.store_handle();
+                    eprintln!("native store in-process (link mode)");
+                    (service, Some(handle))
+                }
+                (_, backend) => {
+                    let service = native::start(
+                        config.store_addr,
+                        backend,
+                        config.namespace(),
+                        config.expected_save_version(),
+                    )?;
+                    config.store_addr = service.address();
+                    eprintln!("native store listening {}", config.store_addr);
+                    (service, None)
+                }
             };
-            config.store_addr = service.address();
             config.claims = service.claims();
-            eprintln!("native store listening {}", config.store_addr);
             // Link mode makes the Battle.net identity proof mandatory and binds it in the d2link store.
             let identity = if link.is_some() {
                 IdentityPolicy::required(service.link())?
@@ -479,7 +545,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .name("gateway-stdin".into())
                     .spawn(move || stop_on_input_end(io::stdin().lock(), &on_eof))?;
             }
-            let served = gateway::serve(*config, stop, identity);
+            let served = match store_handle {
+                Some(handle) => gateway::serve_with_store(*config, stop, identity, Some(handle)),
+                None => gateway::serve(*config, stop, identity),
+            };
             #[cfg(feature = "quic")]
             if let Some(runtime) = link_runtime {
                 runtime.shutdown();
@@ -1081,7 +1150,13 @@ mod tests {
         for host in [
             "db:5432",
             "[::1]:5432",
-            "/tmp",
+            "/",
+            "/tmp/../etc",
+            "/tmp/./sock",
+            "/tmp//sock",
+            "/tmp\n",
+            "relative/path",
+            "",
             "user@db",
             "postgres://db",
             "db..example",
@@ -1110,6 +1185,119 @@ mod tests {
                 panic!("unexpectedly accepted {args:?}");
             };
             assert!(!error.to_string().contains("fixture"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn postgres_accepts_unix_socket_paths() {
+        for host in ["/run/postgresql", "/tmp", "/tmp/pgsock"] {
+            let mut args = POSTGRES.to_vec();
+            args[2] = host;
+            let Command::Serve {
+                backend: Backend::Postgres(pg),
+                ..
+            } = parse(&args).unwrap()
+            else {
+                panic!("expected PostgreSQL store");
+            };
+            assert_eq!(pg.host, host);
+            assert_eq!(pg.port, 5432);
+        }
+    }
+
+    #[test]
+    fn migrate_subcommand_parses_options_and_rejects_invalid_or_secret_flags() {
+        for flag in ["--help", "-h"] {
+            assert!(matches!(
+                parse(&["migrate-redb-to-pg", flag]),
+                Ok(Command::Help)
+            ));
+        }
+        let Command::Migrate(opts) = parse(&[
+            "migrate-redb-to-pg",
+            "--database",
+            "realm.redb",
+            "--postgres",
+            "--db-host",
+            "localhost",
+            "--db-user",
+            "gateway",
+            "--db-name",
+            "realm",
+        ])
+        .unwrap() else {
+            panic!("expected migrate command");
+        };
+        assert_eq!(opts.database, PathBuf::from("realm.redb"));
+        assert_eq!(opts.postgres.host, "localhost");
+        assert_eq!(opts.postgres.port, 5432);
+        assert_eq!(opts.postgres.user, "gateway");
+        assert_eq!(opts.postgres.database, "realm");
+        assert_eq!(opts.postgres.password_file, None);
+        assert!(!opts.dry_run);
+        assert!(!opts.overwrite);
+
+        let Command::Migrate(opts) = parse(&[
+            "migrate-redb-to-pg",
+            "--database",
+            "realm.redb",
+            "--postgres",
+            "--db-host",
+            "127.0.0.1",
+            "--db-port",
+            "6432",
+            "--db-user",
+            "gateway",
+            "--db-name",
+            "realm",
+            "--db-password-file",
+            "pg.pass",
+            "--dry-run",
+            "--overwrite",
+        ])
+        .unwrap() else {
+            panic!("expected migrate command");
+        };
+        assert_eq!(opts.postgres.port, 6432);
+        assert_eq!(opts.postgres.password_file, Some(PathBuf::from("pg.pass")));
+        assert!(opts.dry_run);
+        assert!(opts.overwrite);
+
+        #[cfg(unix)]
+        {
+            let Command::Migrate(opts) = parse(&[
+                "migrate-redb-to-pg",
+                "--database",
+                "realm.redb",
+                "--postgres",
+                "--db-host",
+                "/run/postgresql",
+                "--db-user",
+                "gateway",
+                "--db-name",
+                "realm",
+            ])
+            .unwrap() else {
+                panic!("expected migrate command");
+            };
+            assert_eq!(opts.postgres.host, "/run/postgresql");
+        }
+
+        for bad in [
+            &["migrate-redb-to-pg", "--postgres", "--db-host", "localhost", "--db-user", "u", "--db-name", "n"][..],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--db-host", "localhost", "--db-user", "u", "--db-name", "n"],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--postgres", "--db-user", "u", "--db-name", "n"],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--database", "b.redb", "--postgres", "--db-host", "localhost", "--db-user", "u", "--db-name", "n"],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--postgres", "--db-host", "localhost", "--db-user", "u", "--db-name", "n", "--dry-run", "--dry-run"],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--postgres", "--db-host", "localhost", "--db-user", "u", "--db-name", "n", "--overwrite", "--overwrite"],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--postgres", "--db-host", "localhost", "--db-user", "u", "--db-name", "n", "--unknown=fixture"],
+            &["migrate-redb-to-pg", "--database", "a.redb", "--postgres", "--db-host", "localhost", "--db-user", "u", "--db-name", "n", "--db-password=fixture"],
+        ] {
+            let Err(error) = parse(bad) else {
+                panic!("unexpectedly accepted {bad:?}");
+            };
+            assert!(!error.to_string().contains("fixture"), "{bad:?}: {error}");
         }
     }
 

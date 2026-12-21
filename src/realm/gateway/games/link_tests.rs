@@ -13,7 +13,7 @@ use d2_link::{
 use d2_tickets::{VerifyContext, verify_ticket};
 
 use super::{
-    link::{RESERVATION_TTL, pack_flags, unpack_flags},
+    link::{RESERVATION_TTL, pack_flags, unpack_flags, usable_candidates},
     *,
 };
 use crate::{
@@ -28,8 +28,11 @@ use crate::{
         VOUCH_LIFETIME,
         gateway::bncs::VerifiedIdentity,
         link::{
-            Outbound, empty_manifest_digest,
-            testkit::{Conn, Node, Rig, Sim, USER, image, lock, seed_character, stash_image, up},
+            Flow, Outbound, empty_manifest_digest,
+            testkit::{
+                Conn, Node, Rig, Sim, USER, frames, image, lock, seed_character, stash_image, up,
+                welcome,
+            },
         },
         wire::{self, Membership},
     },
@@ -1452,4 +1455,333 @@ fn a_revoked_account_mints_no_dev_menu_ticket() {
     w.rig.link(|l| l.dev_menu_grant("alice", None)).unwrap();
     assert!(w.rig.link(|l| l.dev_menu_revoke("alice")).unwrap());
     assert!(!joined_dev_menu(&w));
+}
+
+// ---- remote node endpoint candidate validation ----------------------------------------------------------------------
+
+fn endpoint_with(candidates: &[&str]) -> GsEndpoint {
+    GsEndpoint {
+        player_hosted: false,
+        candidates: candidates.iter().map(|s| s.parse().unwrap()).collect(),
+        node_cert_sha256: [0x11; 32],
+    }
+}
+
+fn up_with_candidates(
+    rig: &Rig,
+    id: &str,
+    gsid: i32,
+    fp: u8,
+    boot: u8,
+    candidates: Vec<SocketAddr>,
+) -> (Node, Conn) {
+    rig.enroll(id, gsid, fp);
+    let mut node = Node::new(id, fp, boot);
+    node.nonce = node.nonce.wrapping_add(1);
+    let mut conn = node.open(rig);
+    let ControlFrame::Hello(mut hello) = node.hello(node.generation, node.nonce, 1, Vec::new())
+    else {
+        panic!("expected Hello");
+    };
+    hello.endpoint.candidates = candidates;
+    assert_eq!(
+        conn.handler.on_frame(ControlFrame::Hello(hello)),
+        Flow::Continue
+    );
+    let w = welcome(&frames(conn.inbox.drain()));
+    node.generation = w.gen_;
+    node.incarnation = w.incarnation;
+    rig.secs(11);
+    (node, conn)
+}
+
+#[test]
+fn is_local_dev_bind_distinguishes_local_and_private_binds_from_unspecified_and_public() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    for ip in [
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(127, 255, 0, 1)),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(172, 31, 255, 254)),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
+        "fc00::1".parse().unwrap(),
+        "fd00::1".parse().unwrap(),
+        IpAddr::V6(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped()),
+        IpAddr::V6(Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped()),
+    ] {
+        assert!(is_local_dev_bind(ip), "expected local dev bind for {ip}");
+    }
+    for ip in [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255)),
+        IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+        "2001:db8::1".parse().unwrap(),
+        "fe80::1".parse().unwrap(),
+        IpAddr::V6(Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped()),
+    ] {
+        assert!(!is_local_dev_bind(ip), "expected non-local bind for {ip}");
+    }
+}
+
+#[test]
+fn usable_candidates_accepts_remote_public_ipv4_ipv6_and_dual_stack_without_advertise() {
+    use std::net::Ipv4Addr;
+
+    for addr in [
+        SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 4000)),
+        SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 4000)),
+        SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 4000)),
+    ] {
+        let ep = GsEndpoint {
+            candidates: vec![addr],
+            node_cert_sha256: [0x11; 32],
+            player_hosted: false,
+        };
+        assert_eq!(
+            usable_candidates(&ep, &[], false),
+            Some(ep.candidates.clone()),
+            "public IPv4 {addr} must be accepted without advertise or allow_local"
+        );
+    }
+    for addr in ["[2001:db8::42]:4000", "[240b:10::1]:4000"] {
+        let ep = endpoint_with(&[addr]);
+        assert_eq!(
+            usable_candidates(&ep, &[], false),
+            Some(ep.candidates.clone()),
+            "global IPv6 {addr} must be accepted without advertise or allow_local"
+        );
+    }
+    let dual = endpoint_with(&["198.51.100.10:4000", "[2001:db8::42]:4000"]);
+    assert_eq!(
+        usable_candidates(&dual, &[], false),
+        Some(dual.candidates.clone())
+    );
+}
+
+#[test]
+fn usable_candidates_gates_local_and_private_ranges_on_allow_local_or_advertised() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    for addr in [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 4000)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 4000)),
+        SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 4000)),
+        SocketAddr::from((Ipv4Addr::new(172, 16, 0, 5), 4000)),
+        SocketAddr::from((Ipv4Addr::new(192, 168, 1, 5), 4000)),
+        SocketAddr::from((Ipv4Addr::new(100, 64, 0, 1), 4000)),
+        "[fc00::1]:4000".parse().unwrap(),
+        "[fd00::1]:4000".parse().unwrap(),
+    ] {
+        let ep = GsEndpoint {
+            candidates: vec![addr],
+            node_cert_sha256: [0x11; 32],
+            player_hosted: false,
+        };
+        let ip = ep.candidates[0].ip();
+        assert_eq!(
+            usable_candidates(&ep, &[], false),
+            None,
+            "local/private {addr} must be rejected when allow_local=false and not advertised"
+        );
+        assert_eq!(
+            usable_candidates(&ep, &[], true),
+            Some(ep.candidates.clone()),
+            "local/private {addr} must be accepted when allow_local=true"
+        );
+        assert_eq!(
+            usable_candidates(&ep, &[ip], false),
+            Some(ep.candidates.clone()),
+            "local/private {addr} must be accepted when explicitly advertised"
+        );
+    }
+}
+
+#[test]
+fn usable_candidates_always_rejects_invalid_special_mapped_and_malformed_candidate_sets() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    for addr in [
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4000)),
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 4000)),
+        SocketAddr::from((Ipv4Addr::new(0, 1, 2, 3), 4000)),
+        SocketAddr::from((Ipv4Addr::new(224, 0, 0, 1), 4000)),
+        "[ff02::1]:4000".parse().unwrap(),
+        SocketAddr::from((Ipv4Addr::new(169, 254, 1, 1), 4000)),
+        "[fe80::1]:4000".parse().unwrap(),
+        SocketAddr::from((Ipv4Addr::BROADCAST, 4000)),
+        SocketAddr::from((Ipv4Addr::new(240, 0, 0, 1), 4000)),
+        SocketAddr::from((Ipv4Addr::new(192, 0, 0, 1), 4000)),
+        SocketAddr::from((Ipv4Addr::new(198, 18, 0, 1), 4000)),
+        SocketAddr::from((Ipv4Addr::new(198, 19, 255, 254), 4000)),
+        SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped(), 4000)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 4000)),
+        "[fec0::1]:4000".parse().unwrap(),
+        "[::2]:4000".parse().unwrap(),
+        "[100::1]:4000".parse().unwrap(),
+        "[1000::1]:4000".parse().unwrap(),
+        SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 0)),
+    ] {
+        let ep = GsEndpoint {
+            candidates: vec![addr],
+            node_cert_sha256: [0x11; 32],
+            player_hosted: false,
+        };
+        let ip = ep.candidates[0].ip();
+        assert_eq!(
+            usable_candidates(&ep, &[ip], true),
+            None,
+            "{addr} must always be rejected even with allow_local=true and advertised"
+        );
+    }
+
+    assert_eq!(usable_candidates(&endpoint_with(&[]), &[], true), None);
+
+    let too_many = endpoint_with(&[
+        "198.51.100.1:4000",
+        "198.51.100.2:4000",
+        "198.51.100.3:4000",
+        "198.51.100.4:4000",
+        "198.51.100.5:4000",
+    ]);
+    assert_eq!(usable_candidates(&too_many, &[], true), None);
+
+    let mixed_private = GsEndpoint {
+        candidates: vec![
+            SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 4000)),
+            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 4000)),
+        ],
+        node_cert_sha256: [0x11; 32],
+        player_hosted: false,
+    };
+    assert_eq!(usable_candidates(&mixed_private, &[], false), None);
+    assert_eq!(
+        usable_candidates(&mixed_private, &[], true),
+        Some(mixed_private.candidates.clone())
+    );
+
+    let mixed_invalid = GsEndpoint {
+        candidates: vec![
+            SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 4000)),
+            SocketAddr::from((Ipv4Addr::new(169, 254, 1, 1), 4000)),
+        ],
+        node_cert_sha256: [0x11; 32],
+        player_hosted: false,
+    };
+    assert_eq!(usable_candidates(&mixed_invalid, &[], true), None);
+}
+
+#[test]
+fn linked_gateway_offers_remote_public_dual_stack_node_and_excludes_unallowed_private_node() {
+    use std::net::Ipv4Addr;
+
+    let rig = Rig::new();
+    rig.hub
+        .link()
+        .with_mem(|_, backend| backend.state.namespace = Namespace::Native34)
+        .unwrap();
+    let key = rig.rotate_key();
+    seed_character(&rig, "alice", "Iris");
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+
+    let lan_candidates: Vec<SocketAddr> =
+        vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 4000))];
+    let (_lan_node, mut lan_conn) =
+        up_with_candidates(&rig, "node-lan", 10, 0x21, 1, lan_candidates.clone());
+    lan_conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let mut lan_sim = Sim::start(lan_conn);
+
+    // Gateway has empty `--advertise` and default `allow_local_nodes == false`.
+    let mut games = Games::for_namespace("127.0.0.1:1".parse().unwrap(), 4000, Namespace::Native34);
+    games.set_policy(TransportPolicy::QuicOnly);
+    games.attach_link(rig.hub.clone()).unwrap();
+    let games = Arc::new(Mutex::new(games));
+
+    assert!(lock(&games).reachable_nodes().unwrap().is_empty());
+    assert_eq!(
+        Access::Shared(&games)
+            .create(&hero(), &create_req("LanOnly", ""), None, true, true)
+            .unwrap()
+            .result,
+        DOWN
+    );
+    assert!(lock(&lan_sim.seen).creates.is_empty());
+
+    let pub_candidates: Vec<SocketAddr> = vec![
+        "198.51.100.10:4000".parse().unwrap(),
+        "[2001:db8::42]:4000".parse().unwrap(),
+    ];
+    let (_pub_node, mut pub_conn) =
+        up_with_candidates(&rig, "node-pub", 11, 0x22, 1, pub_candidates.clone());
+    pub_conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let mut pub_sim = Sim::start(pub_conn);
+
+    let reachable = lock(&games).reachable_nodes().unwrap();
+    assert!(reachable.contains("node-pub"));
+    assert!(!reachable.contains("node-lan"));
+
+    let created = Access::Shared(&games)
+        .create(&hero(), &create_req("RemotePub", ""), None, true, true)
+        .unwrap();
+    assert_eq!(created.result, result::OK);
+    assert!(lock(&lan_sim.seen).creates.is_empty());
+    assert_eq!(lock(&pub_sim.seen).creates.len(), 1);
+
+    let joined = Access::Shared(&games)
+        .join(&hero(), &join_req("RemotePub", ""), true, true, &seat(7))
+        .unwrap();
+    assert_eq!(joined.reply.result, result::OK);
+    assert_eq!(
+        joined.reply.game_server_ip,
+        Ipv4::from(Ipv4Addr::new(198, 51, 100, 10))
+    );
+    let endpoint = joined
+        .endpoint
+        .expect("0xE4 endpoint for remote public node");
+    assert_eq!(endpoint.candidates, pub_candidates);
+    assert_eq!(endpoint.node_cert_sha256, [0x22; 32]);
+
+    // Enabling dev-mode local nodes makes the RFC1918 node usable for create and join.
+    lock(&games).set_allow_local_nodes(true);
+    let reachable_with_local = lock(&games).reachable_nodes().unwrap();
+    assert!(reachable_with_local.contains("node-lan"));
+    assert!(reachable_with_local.contains("node-pub"));
+
+    let mut bob = hero();
+    bob.account = "bob".into();
+    bob.name = "Nova".into();
+    seed_character(&rig, "bob", "Nova");
+    rig.link(|l| l.bind("bob", [0xbb; 32])).unwrap();
+    let bob_seat = Seat {
+        identity: Some(VerifiedIdentity {
+            user_hash: [0xbb; 32],
+            entitlements: 7,
+        }),
+        conn: Some(8),
+    };
+    let lan_created = Access::Shared(&games)
+        .create(&bob, &create_req("LanGame", ""), None, true, true)
+        .unwrap();
+    assert_eq!(lan_created.result, result::OK);
+    assert_eq!(lock(&lan_sim.seen).creates.len(), 1);
+    let lan_joined = Access::Shared(&games)
+        .join(&bob, &join_req("LanGame", ""), true, true, &bob_seat)
+        .unwrap();
+    assert_eq!(lan_joined.reply.result, result::OK);
+    let lan_endpoint = lan_joined
+        .endpoint
+        .expect("0xE4 endpoint for dev-mode local node");
+    assert_eq!(lan_endpoint.candidates, lan_candidates);
+    assert_eq!(lan_endpoint.node_cert_sha256, [0x21; 32]);
+
+    let _ = pub_sim.finish();
+    let _ = lan_sim.finish();
 }

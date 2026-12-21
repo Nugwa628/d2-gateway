@@ -24,7 +24,7 @@ use d2_realm::GsEndpoint;
 
 use super::{
     convert::{self, uint},
-    hub::{LinkHub, LobbyEvent, OnlineNode},
+    hub::{HubConfig, LinkHub, LobbyEvent, OnlineNode},
 };
 use crate::native::link_pg::{
     TxError, TxResult,
@@ -65,6 +65,17 @@ impl Close {
             Self::Lrev => *b"LREV",
             Self::Lbye => *b"LBYE",
             Self::Lref => *b"LREF",
+        }
+    }
+
+    pub(crate) const fn tag_str(self) -> &'static str {
+        match self {
+            Self::Naut => "NAUT",
+            Self::Lpro => "LPRO",
+            Self::Lsup => "LSUP",
+            Self::Lrev => "LREV",
+            Self::Lbye => "LBYE",
+            Self::Lref => "LREF",
         }
     }
 
@@ -934,6 +945,66 @@ pub(crate) struct Handler {
     live: Option<Arc<LiveSession>>,
 }
 
+fn format_peer_fp(fingerprint: Option<[u8; 32]>) -> String {
+    match fingerprint {
+        Some(fp) => d2_transport::format_fingerprint_hex(&fp),
+        None => "none".to_owned(),
+    }
+}
+
+pub(super) fn format_non_hello_refusal(close: Close, fingerprint: Option<[u8; 32]>) -> String {
+    format!(
+        "link refused before hello: code={} reason=\"unexpected frame before hello\" peer={}",
+        close.tag_str(),
+        format_peer_fp(fingerprint),
+    )
+}
+
+pub(super) fn format_hello_refusal(
+    hello: &ctl::Hello,
+    close: Close,
+    why: &str,
+    fingerprint: Option<[u8; 32]>,
+    config: &HubConfig,
+) -> String {
+    let peer = format_peer_fp(fingerprint);
+    let code = close.tag_str();
+    let detail = match why {
+        "mod manifest mismatch" => config.expected_manifest.map(|expected| {
+            format!(
+                " expected={} got={}",
+                d2_transport::format_fingerprint_hex(&expected),
+                d2_transport::format_fingerprint_hex(&hello.manifest),
+            )
+        }),
+        "data hash mismatch" => config.expected_data_hash.map(|expected| {
+            format!(
+                " expected={} got={}",
+                d2_transport::format_fingerprint_hex(&expected),
+                d2_transport::format_fingerprint_hex(&hello.data_hash),
+            )
+        }),
+        "link protocol mismatch" => Some(format!(
+            " expected={} got={}",
+            config.expected_protocol, hello.protocol,
+        )),
+        "link version mismatch" => Some(format!(
+            " expected={} got={}",
+            d2_link::LINK_PROTOCOL_VERSION, hello.version,
+        )),
+        "no supported edition" => Some(format!(
+            " supported=0x{:x} got=0x{:x}",
+            config.supported_editions, hello.edition_mask,
+        )),
+        _ => None,
+    };
+    let detail = detail.as_deref().unwrap_or("");
+    format!(
+        "link hello refused: node={:?} code={code} reason={why:?} peer={peer}{detail}",
+        hello.node_id,
+    )
+}
+
 impl Handler {
     /// A handler whose `Hello` deadline starts now; `fingerprint` is the mTLS peer certificate's SHA-256 (`None`: no certificate).
     #[cfg(test)]
@@ -987,7 +1058,10 @@ impl Handler {
     pub(crate) fn on_frame(&mut self, frame: ControlFrame) -> Flow {
         match (&self.live, frame) {
             (None, ControlFrame::Hello(hello)) => self.hello(&hello),
-            (None, _) => self.refuse_unwelcomed(Close::Lpro),
+            (None, _) => {
+                eprintln!("{}", format_non_hello_refusal(Close::Lpro, self.fingerprint));
+                self.refuse_unwelcomed(Close::Lpro)
+            }
             (Some(live), frame) => live.on_frame(frame),
         }
     }
@@ -998,6 +1072,10 @@ impl Handler {
     }
 
     fn refuse(&self, hello: &ctl::Hello, close: Close, why: &str) -> Flow {
+        eprintln!(
+            "{}",
+            format_hello_refusal(hello, close, why, self.fingerprint, self.hub.config())
+        );
         self.outbox
             .push(Outbound::Frame(ControlFrame::Refused(ctl::Refused {
                 hello_nonce: hello.hello_nonce,

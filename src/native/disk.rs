@@ -8,11 +8,11 @@ use redb::{
 use super::{Bytes, Db, Namespace, Value, persistent};
 
 // The table version covers both the Value variant order and the bincode configuration.
-const VALUES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("d2-gateway.values.v1");
-const PROFILE: TableDefinition<u8, &[u8]> = TableDefinition::new("d2-gateway.profile.v1");
+pub(crate) const VALUES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("d2-gateway.values.v1");
+pub(crate) const PROFILE: TableDefinition<u8, &[u8]> = TableDefinition::new("d2-gateway.profile.v1");
 const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) struct Disk {
+pub(crate) struct Disk {
     database: Database,
 }
 
@@ -33,14 +33,14 @@ impl io::Write for Encoded {
     }
 }
 
-pub(super) fn encode(value: &Value) -> io::Result<Bytes> {
+pub(crate) fn encode(value: &Value) -> io::Result<Bytes> {
     let mut encoded = Encoded(Vec::new());
     bincode::encode_into_std_write(value, &mut encoded, bincode::config::standard())
         .map_err(io::Error::other)?;
     Ok(encoded.0)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> io::Result<Value> {
+pub(crate) fn decode(bytes: &[u8]) -> io::Result<Value> {
     if bytes.len() > MAX_VALUE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -68,7 +68,7 @@ fn initialize_profile(tx: &WriteTransaction, namespace: Namespace) -> io::Result
 }
 
 impl Disk {
-    pub(super) fn open(path: &Path, namespace: Namespace) -> io::Result<(Self, Db)> {
+    pub(crate) fn open(path: &Path, namespace: Namespace) -> io::Result<(Self, Db)> {
         // Only the creator may initialize the table. Opening a foreign database
         // or a truncated file must never silently start a new realm.
         let mut options = OpenOptions::new();
@@ -187,7 +187,7 @@ impl Disk {
         Ok((Self { database }, db))
     }
 
-    pub(super) fn commit(&mut self, changes: &Db, removed: &[Bytes]) -> io::Result<()> {
+    pub(crate) fn commit(&mut self, changes: &Db, removed: &[Bytes]) -> io::Result<()> {
         let mut tx = self.database.begin_write().map_err(io::Error::other)?;
         tx.set_durability(Durability::Immediate);
         {

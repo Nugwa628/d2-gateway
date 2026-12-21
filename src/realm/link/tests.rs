@@ -23,7 +23,7 @@ use super::{
     cli::{self, AdminCmd},
     empty_manifest_digest,
     keys::{self, Keys},
-    session::{HelloGate, PromoteError},
+    session::{HelloGate, PromoteError, format_hello_refusal, format_non_hello_refusal},
 };
 use crate::native::link_pg::{
     TxError,
@@ -1810,9 +1810,10 @@ fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
     assert!(!leaked.to_string().contains("fixture"));
 }
 
-fn parse_link(
+fn parse_link_with_mods(
     args: &[&str],
     rotw: bool,
+    mods_dir: Option<&std::path::Path>,
 ) -> Result<Option<cli::LinkServe>, Box<dyn std::error::Error>> {
     let mut link = cli::LinkArgs::default();
     let mut it = args.iter().map(OsString::from);
@@ -1821,7 +1822,14 @@ fn parse_link(
         let mut raw = || it.next().ok_or_else(|| "missing value".to_owned());
         assert!(link.flag(&name, &mut raw)?, "{name}");
     }
-    link.finish(true, true, rotw)
+    link.finish(true, true, rotw, mods_dir)
+}
+
+fn parse_link(
+    args: &[&str],
+    rotw: bool,
+) -> Result<Option<cli::LinkServe>, Box<dyn std::error::Error>> {
+    parse_link_with_mods(args, rotw, None)
 }
 
 const MANIFEST: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
@@ -2768,7 +2776,247 @@ fn close_codes_are_the_ascii_tags() {
     ] {
         assert_eq!(&close.tag(), tag);
         assert_eq!(close.code().to_be_bytes(), *tag);
+        assert_eq!(close.tag_str().as_bytes(), tag);
     }
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn link_manifest_auto_derives_from_mods_dir_unless_overridden() {
+    let base = [
+        "--link-bind",
+        "127.0.0.1:6114",
+        "--link-journal-dir",
+        "j",
+        "--link-journal-mirror",
+        "m",
+    ];
+    let omitted = parse_link_with_mods(&base, true, None).unwrap().unwrap();
+    assert_eq!(omitted.manifest, empty_manifest_digest());
+
+    let mods_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(mods_dir.path().join("mod-alpha")).unwrap();
+    std::fs::write(
+        mods_dir.path().join("mod-alpha/mod.toml"),
+        "id = \"mod-alpha\"\nname = \"Mod Alpha\"\nversion = \"1.0.0\"\nside = \"server\"\n",
+    )
+    .unwrap();
+    let expected =
+        crate::realm::gateway::characters::active_mod_manifest_digest(mods_dir.path()).unwrap();
+    assert_ne!(expected, empty_manifest_digest());
+
+    let derived = parse_link_with_mods(&base, true, Some(mods_dir.path()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(derived.manifest, expected);
+    assert_eq!(derived.hub_config().expected_manifest, Some(expected));
+
+    let mut overridden_args = base.to_vec();
+    overridden_args.extend_from_slice(&["--manifest-sha256", MANIFEST]);
+    let overridden = parse_link_with_mods(&overridden_args, true, Some(mods_dir.path()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(overridden.manifest, [0x5a; 32]);
+    assert_eq!(overridden.hub_config().expected_manifest, Some([0x5a; 32]));
+}
+
+#[cfg(unix)]
+#[test]
+fn db_host_accepts_unix_socket_dirs_and_rejects_bad_paths() {
+    let parse_host = |host: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let mut db = cli::DbArgs::default();
+        let mut items = vec![
+            OsString::from(host),
+            OsString::from("u"),
+            OsString::from("n"),
+        ]
+        .into_iter();
+        let mut next = || items.next().ok_or_else(|| "missing".to_owned());
+        db.flag("--postgres", &mut next)?;
+        db.flag("--db-host", &mut next)?;
+        db.flag("--db-user", &mut next)?;
+        db.flag("--db-name", &mut next)?;
+        Ok(db.into_config()?.host)
+    };
+    for good in [
+        "/run/postgresql",
+        "/tmp",
+        "/tmp/pgsock",
+        "/run/postgresql/",
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ] {
+        assert_eq!(parse_host(good).unwrap(), good, "{good}");
+    }
+    for bad in [
+        "/",
+        "/run/../etc",
+        "/run/./pg",
+        "/run/pg/.",
+        "/tmp//pg",
+        "/tmp/pg//",
+        "/tmp/bad\npath",
+        "/tmp/bad\0path",
+        "/tmp/with space",
+        "run/postgresql",
+    ] {
+        let err = parse_host(bad).unwrap_err();
+        assert!(
+            err.to_string().contains("Unix socket directory path"),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn hello_refusal_diagnostics_include_code_peer_and_mismatch_details() {
+    let node = Node::new("node-alpha", 0x11, 1);
+    let peer_hex = d2_transport::format_fingerprint_hex(&[0x11; 32]);
+    let config = HubConfig {
+        expected_manifest: Some([0xaa; 32]),
+        expected_data_hash: Some([0x22; 32]),
+        expected_protocol: 1,
+        supported_editions: 0b011,
+        ..HubConfig::default()
+    };
+
+    let manifest_hello = hello_of(&node, |h| h.manifest = [0xbb; 32]);
+    let manifest_line = format_hello_refusal(
+        &manifest_hello,
+        Close::Lref,
+        "mod manifest mismatch",
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(!manifest_line.contains('\n'), "{manifest_line}");
+    assert!(manifest_line.contains("node=\"node-alpha\""), "{manifest_line}");
+    assert!(manifest_line.contains("code=LREF"), "{manifest_line}");
+    assert!(
+        manifest_line.contains("mod manifest mismatch"),
+        "{manifest_line}"
+    );
+    assert!(
+        manifest_line.contains(&format!("peer={peer_hex}")),
+        "{manifest_line}"
+    );
+    assert!(
+        manifest_line.contains(&format!(
+            "expected={} got={}",
+            d2_transport::format_fingerprint_hex(&[0xaa; 32]),
+            d2_transport::format_fingerprint_hex(&[0xbb; 32]),
+        )),
+        "{manifest_line}"
+    );
+
+    let data_hello = hello_of(&node, |h| h.data_hash = [0x33; 32]);
+    let data_line = format_hello_refusal(
+        &data_hello,
+        Close::Lref,
+        "data hash mismatch",
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(
+        data_line.contains(&format!(
+            "expected={} got={}",
+            d2_transport::format_fingerprint_hex(&[0x22; 32]),
+            d2_transport::format_fingerprint_hex(&[0x33; 32]),
+        )),
+        "{data_line}"
+    );
+
+    let proto_hello = hello_of(&node, |h| h.protocol = 2);
+    let proto_line = format_hello_refusal(
+        &proto_hello,
+        Close::Lref,
+        "link protocol mismatch",
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(proto_line.contains("expected=1 got=2"), "{proto_line}");
+
+    let edition_hello = hello_of(&node, |h| h.edition_mask = 0b100);
+    let edition_line = format_hello_refusal(
+        &edition_hello,
+        Close::Lref,
+        "no supported edition",
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(
+        edition_line.contains("supported=0x3 got=0x4"),
+        "{edition_line}"
+    );
+
+    let unknown_line = format_hello_refusal(
+        &manifest_hello,
+        Close::Naut,
+        Close::Naut.reason(),
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(unknown_line.contains("code=NAUT"), "{unknown_line}");
+    assert!(
+        unknown_line.contains("not an enrolled node"),
+        "{unknown_line}"
+    );
+
+    let revoked_line = format_hello_refusal(
+        &manifest_hello,
+        Close::Lrev,
+        Close::Lrev.reason(),
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(revoked_line.contains("code=LREV"), "{revoked_line}");
+    assert!(revoked_line.contains("node revoked"), "{revoked_line}");
+
+    let missing_cert_line = format_hello_refusal(
+        &manifest_hello,
+        Close::Naut,
+        "no client certificate",
+        None,
+        &config,
+    );
+    assert!(missing_cert_line.contains("code=NAUT"), "{missing_cert_line}");
+    assert!(
+        missing_cert_line.contains("no client certificate"),
+        "{missing_cert_line}"
+    );
+    assert!(
+        missing_cert_line.contains("peer=none"),
+        "{missing_cert_line}"
+    );
+
+    let forged_hello = hello_of(&node, |h| h.node_id = "bad\nnode\rid".into());
+    let forged_line = format_hello_refusal(
+        &forged_hello,
+        Close::Naut,
+        Close::Naut.reason(),
+        Some([0x11; 32]),
+        &config,
+    );
+    assert!(
+        !forged_line.contains('\n') && !forged_line.contains('\r'),
+        "{forged_line}"
+    );
+    assert!(
+        forged_line.contains("node=\"bad\\nnode\\rid\""),
+        "{forged_line}"
+    );
+
+    let non_hello_with_fp = format_non_hello_refusal(Close::Lpro, Some([0x11; 32]));
+    assert!(
+        non_hello_with_fp.contains("code=LPRO")
+            && non_hello_with_fp.contains(&format!("peer={peer_hex}")),
+        "{non_hello_with_fp}"
+    );
+    let non_hello_no_fp = format_non_hello_refusal(Close::Lpro, None);
+    assert!(
+        non_hello_no_fp.contains("code=LPRO") && non_hello_no_fp.contains("peer=none"),
+        "{non_hello_no_fp}"
+    );
 }
 
 #[cfg(feature = "quic")]

@@ -1,10 +1,12 @@
 //! One gateway owns the in-memory lobby and consumes the realm event list. Backends
 //! must have disjoint game ID ranges because membership and close carry no GSID.
 
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, HashSet, btree_map::Entry},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     thread,
     time::{Duration, Instant},
 };
@@ -344,6 +346,20 @@ fn address_allowed(advertised: &[IpAddr], ip: IpAddr) -> bool {
     ip.is_loopback() || advertised.contains(&ip)
 }
 
+fn is_local_or_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+pub(super) fn is_local_dev_bind(ip: IpAddr) -> bool {
+    is_local_or_private(canonical_ip(ip))
+}
+
 /// The host's `gs-endpoint` record when it is present, strictly decoded, and every candidate is allowed.
 /// A malformed or oversized record counts as absent; only a store failure is an error.
 fn load_endpoint(
@@ -370,6 +386,7 @@ pub(super) struct Games {
     store: Store,
     port: u16,
     advertised: Vec<IpAddr>,
+    allow_local_nodes: bool,
     policy: TransportPolicy,
     games: BTreeMap<u16, Game>,
     grants: BTreeMap<String, Grant>,
@@ -383,16 +400,26 @@ impl Games {
         Self::for_namespace(store_addr, game_port, Namespace::Legacy)
     }
 
+    #[cfg(test)]
     pub(super) fn for_namespace(
         store_addr: SocketAddr,
         game_port: u16,
         namespace: Namespace,
     ) -> Self {
+        Self::with_store(
+            Store::for_namespace(store_addr, namespace),
+            game_port,
+            namespace,
+        )
+    }
+
+    pub(super) fn with_store(store: Store, game_port: u16, namespace: Namespace) -> Self {
         Self {
             namespace,
-            store: Store::for_namespace(store_addr, namespace),
+            store,
             port: game_port,
             advertised: Vec::new(),
+            allow_local_nodes: false,
             policy: TransportPolicy::Tcp,
             games: BTreeMap::new(),
             grants: BTreeMap::new(),
@@ -408,6 +435,10 @@ impl Games {
         if !self.advertised.contains(&ip) {
             self.advertised.push(ip);
         }
+    }
+
+    pub(super) fn set_allow_local_nodes(&mut self, allow: bool) {
+        self.allow_local_nodes = allow;
     }
 
     /// Under quic-only a host is offered only with a valid `gs-endpoint`; otherwise it serves TCP as before.

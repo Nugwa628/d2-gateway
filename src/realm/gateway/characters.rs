@@ -4,7 +4,7 @@
 
 use std::{
     collections::BTreeSet,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -43,41 +43,111 @@ pub(crate) fn max_level_for_save_version(expected_save_version: u32) -> u8 {
     }
 }
 
-/// Resolves the expected native 3.4 save version from the enabled server mods in `mods_dir`.
-/// Mirrors `d2-server`'s `ModManager` server-mode filtering and `runtime_profile` conflict checks.
-pub(crate) fn resolve_save_version(mods_dir: &Path) -> Result<u32, String> {
+fn load_enabled_server_manifests(mods_dir: &Path) -> io::Result<Vec<ModManifest>> {
     if !mods_dir.is_dir() {
-        return Err(format!(
-            "mods directory {} does not exist or is not a directory",
-            mods_dir.display()
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "mods directory {} does not exist or is not a directory",
+                mods_dir.display()
+            ),
         ));
     }
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(mods_dir)
-        .map_err(|error| format!("cannot read mods directory {}: {error}", mods_dir.display()))?
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read mods directory {}: {error}", mods_dir.display()),
+            )
+        })?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.is_dir() && path.join("mod.toml").is_file())
         .collect();
     dirs.sort();
 
     let mut seen_ids = BTreeSet::new();
-    let mut chosen: Option<(String, DataProfile)> = None;
+    let mut manifests = Vec::new();
     for dir in dirs {
         let manifest_path = dir.join("mod.toml");
-        let manifest = ModManifest::load_from_file(&manifest_path)
-            .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
+        let manifest = ModManifest::load_from_file(&manifest_path).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot read {}: {error}", manifest_path.display()),
+            )
+        })?;
         if manifest.is_client_only() || !manifest.has_server_content() {
             continue;
         }
         if !seen_ids.insert(manifest.id.clone()) {
-            return Err(format!(
-                "duplicate server mod id {:?} in {}",
-                manifest.id,
-                mods_dir.display()
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "duplicate server mod id {:?} in {}",
+                    manifest.id,
+                    mods_dir.display()
+                ),
             ));
         }
         if !manifest.enabled {
             continue;
         }
+        manifests.push(manifest);
+    }
+    Ok(manifests)
+}
+
+fn canonical_mod_manifest_digest(mut entries: Vec<(String, String)>) -> io::Result<[u8; 32]> {
+    let count = u16::try_from(entries.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "too many active server mods for manifest digest (max {})",
+                u16::MAX
+            ),
+        )
+    })?;
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = crate::native::sha256::Sha256::new();
+    hasher.update(b"d2-mod-manifest/v1\0");
+    hasher.update(&count.to_le_bytes());
+    for (id, min_version) in &entries {
+        let id_len = u16::try_from(id.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("mod id length exceeds {} bytes", u16::MAX),
+            )
+        })?;
+        let ver_len = u16::try_from(min_version.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("mod {:?} min_version length exceeds {} bytes", id, u16::MAX),
+            )
+        })?;
+        hasher.update(&id_len.to_le_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update(&ver_len.to_le_bytes());
+        hasher.update(min_version.as_bytes());
+    }
+    Ok(hasher.finalize())
+}
+
+pub(crate) fn active_mod_manifest_digest(mods_dir: &Path) -> io::Result<[u8; 32]> {
+    let entries = load_enabled_server_manifests(mods_dir)?
+        .into_iter()
+        .map(|manifest| {
+            let min_version = manifest.effective_min_version().to_owned();
+            (manifest.id, min_version)
+        })
+        .collect();
+    canonical_mod_manifest_digest(entries)
+}
+
+/// Resolves the expected native 3.4 save version from the enabled server mods in `mods_dir`.
+/// Mirrors `d2-server`'s `ModManager` server-mode filtering and `runtime_profile` conflict checks.
+pub(crate) fn resolve_save_version(mods_dir: &Path) -> Result<u32, String> {
+    let manifests = load_enabled_server_manifests(mods_dir).map_err(|error| error.to_string())?;
+    let mut chosen: Option<(String, DataProfile)> = None;
+    for manifest in manifests {
         let Some(profile) = manifest.data_profile else {
             continue;
         };
@@ -492,6 +562,100 @@ mod tests {
         .unwrap();
         let err = resolve_save_version(legacy_dir.path()).unwrap_err();
         assert!(err.contains("--profile 3.4 cannot be combined"), "{err}");
+    }
+
+    #[test]
+    fn active_mod_manifest_digest_matches_canonical_sha256_and_filters_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = active_mod_manifest_digest(dir.path()).unwrap();
+        assert_eq!(empty, crate::realm::link::empty_manifest_digest());
+        assert_eq!(
+            d2_transport::format_fingerprint_hex(&empty),
+            "a9aedb6f03c2bf6ee884e7fea77623c3246e9234c28ea82783f15f87f14f8202"
+        );
+        assert!(active_mod_manifest_digest(&dir.path().join("missing")).is_err());
+
+        std::fs::create_dir(dir.path().join("client-only-mod")).unwrap();
+        std::fs::write(
+            dir.path().join("client-only-mod/mod.toml"),
+            "id = \"client-only-mod\"\nname = \"Client Only\"\nversion = \"1.0.0\"\nside = \"client\"\ndata_profile = \"d2r34-extended\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("client-flag-mod")).unwrap();
+        std::fs::write(
+            dir.path().join("client-flag-mod/mod.toml"),
+            "id = \"client-flag-mod\"\nname = \"Client Flag\"\nversion = \"1.0.0\"\nclient_only = true\ndata_profile = \"d2r34-extended\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("visual-only-mod")).unwrap();
+        std::fs::write(
+            dir.path().join("visual-only-mod/mod.toml"),
+            "id = \"visual-only-mod\"\nname = \"Visual Only\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("disabled-mod")).unwrap();
+        std::fs::write(
+            dir.path().join("disabled-mod/mod.toml"),
+            "id = \"disabled-mod\"\nname = \"Disabled\"\nversion = \"1.0.0\"\nenabled = false\nside = \"server\"\n",
+        )
+        .unwrap();
+        assert_eq!(active_mod_manifest_digest(dir.path()).unwrap(), empty);
+
+        std::fs::create_dir(dir.path().join("01-second")).unwrap();
+        std::fs::write(
+            dir.path().join("01-second/mod.toml"),
+            "id = \"mod-beta\"\nname = \"Mod Beta\"\nversion = \"2.5.0\"\nmin_version = \"2.3.4\"\nside = \"server\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("99-first")).unwrap();
+        std::fs::write(
+            dir.path().join("99-first/mod.toml"),
+            "id = \"mod-alpha\"\nname = \"Mod Alpha\"\nversion = \"1.0.0\"\ndata_profile = \"d2r34-extended\"\n",
+        )
+        .unwrap();
+
+        let digest = active_mod_manifest_digest(dir.path()).unwrap();
+        assert_eq!(
+            d2_transport::format_fingerprint_hex(&digest),
+            "892b7641015df62da2fc9d85e2a306ffbf54e025a3aa10f463bb81fd54e6c42e"
+        );
+
+        let reversed = tempfile::tempdir().unwrap();
+        std::fs::create_dir(reversed.path().join("01-first")).unwrap();
+        std::fs::write(
+            reversed.path().join("01-first/mod.toml"),
+            "id = \"mod-alpha\"\nname = \"Mod Alpha\"\nversion = \"1.0.0\"\ndata_profile = \"d2r34-extended\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(reversed.path().join("99-second")).unwrap();
+        std::fs::write(
+            reversed.path().join("99-second/mod.toml"),
+            "id = \"mod-beta\"\nname = \"Mod Beta\"\nversion = \"2.5.0\"\nmin_version = \"2.3.4\"\nside = \"server\"\n",
+        )
+        .unwrap();
+        assert_eq!(active_mod_manifest_digest(reversed.path()).unwrap(), digest);
+
+        std::fs::create_dir(dir.path().join("dup-alpha")).unwrap();
+        std::fs::write(
+            dir.path().join("dup-alpha/mod.toml"),
+            "id = \"mod-alpha\"\nname = \"Dup Alpha\"\nversion = \"1.0.0\"\nside = \"server\"\n",
+        )
+        .unwrap();
+        let dup_err = active_mod_manifest_digest(dir.path()).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate server mod id"),
+            "{dup_err}"
+        );
+        std::fs::remove_dir_all(dir.path().join("dup-alpha")).unwrap();
+
+        std::fs::create_dir(dir.path().join("broken")).unwrap();
+        std::fs::write(dir.path().join("broken/mod.toml"), "not = [valid toml").unwrap();
+        assert!(active_mod_manifest_digest(dir.path()).is_err());
+
+        let oversized_id = "a".repeat(u16::MAX as usize + 1);
+        assert!(canonical_mod_manifest_digest(vec![(oversized_id, "1.0.0".into())]).is_err());
+        let oversized_ver = "1".repeat(u16::MAX as usize + 1);
+        assert!(canonical_mod_manifest_digest(vec![("mod-alpha".into(), oversized_ver)]).is_err());
     }
 
     #[cfg(windows)]

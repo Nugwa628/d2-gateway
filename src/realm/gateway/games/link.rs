@@ -30,8 +30,8 @@ use d2_transport::JoinReach;
 use subtle::ConstantTimeEq;
 
 use super::{
-    CONTROL_POLL, CONTROL_TIMEOUT, DOWN, Decision, Game, Games, Joined, Selected, address_allowed,
-    conflicts, create_request,
+    CONTROL_POLL, CONTROL_TIMEOUT, DOWN, Decision, Game, Games, Joined, Selected, conflicts,
+    create_request, is_local_or_private,
 };
 use crate::{
     native::{
@@ -97,14 +97,57 @@ fn stash_mode(edition: u8, character_flags: u16) -> String {
     }
 }
 
-/// A node's published endpoint when the operator allows every candidate; the same rule as a TCP host's.
-fn usable_candidates(endpoint: &GsEndpoint, advertised: &[IpAddr]) -> Option<Vec<SocketAddr>> {
+fn candidate_ip_allowed(ip: IpAddr, advertised: &[IpAddr], allow_local: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            if v4.is_unspecified()
+                || octets[0] == 0
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || octets[0] >= 240
+                || v4.is_link_local()
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+            {
+                return false;
+            }
+            if is_local_or_private(ip) {
+                allow_local || advertised.contains(&ip)
+            } else {
+                true
+            }
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if v6.to_ipv4_mapped().is_some()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+            {
+                return false;
+            }
+            if is_local_or_private(ip) {
+                allow_local || advertised.contains(&ip)
+            } else {
+                (segs[0] & 0xe000) == 0x2000
+            }
+        }
+    }
+}
+
+/// A node's published endpoint when every candidate is a valid public address or an allowed local/advertised address.
+pub(super) fn usable_candidates(
+    endpoint: &GsEndpoint,
+    advertised: &[IpAddr],
+    allow_local: bool,
+) -> Option<Vec<SocketAddr>> {
     (!endpoint.candidates.is_empty()
         && endpoint.candidates.len() <= MAX_ENDPOINT_CANDIDATES
-        && endpoint
-            .candidates
-            .iter()
-            .all(|addr| addr.port() != 0 && address_allowed(advertised, addr.ip())))
+        && endpoint.candidates.iter().all(|addr| {
+            addr.port() != 0 && candidate_ip_allowed(addr.ip(), advertised, allow_local)
+        }))
     .then(|| endpoint.candidates.clone())
 }
 
@@ -519,7 +562,10 @@ impl Games {
             link.hub
                 .online_nodes()
                 .into_iter()
-                .filter(|node| usable_candidates(&node.endpoint, &self.advertised).is_some())
+                .filter(|node| {
+                    usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
+                        .is_some()
+                })
                 .map(|node| node.node_id)
                 .collect(),
         )
@@ -556,7 +602,10 @@ impl Games {
             .online_nodes()
             .into_iter()
             .filter(|node| node.acked_key_ids.contains(&key_id))
-            .filter(|node| usable_candidates(&node.endpoint, &self.advertised).is_some())
+            .filter(|node| {
+                usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
+                    .is_some()
+            })
             .map(|node| (load.get(node.node_id.as_str()).copied().unwrap_or(0), node))
             .filter(|(used, node)| *used < usize::from(node.max_seats))
             .collect();
@@ -704,7 +753,9 @@ impl Games {
         if !node.acked_key_ids.contains(&key_id) {
             return Err(DOWN);
         }
-        let candidates = usable_candidates(&node.endpoint, &self.advertised).ok_or(DOWN)?;
+        let candidates =
+            usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
+                .ok_or(DOWN)?;
         let game_uid = link.game_uid;
         let local_id = link.local_id;
         let (edition, character_flags) = (game.edition, game.flags);

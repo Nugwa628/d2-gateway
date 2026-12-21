@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -20,16 +20,56 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Clone)]
+pub(crate) struct StoreHandle(Weak<Mutex<Engine>>);
+
+impl StoreHandle {
+    pub(crate) fn execute(&self, commands: &[&[&[u8]]]) -> io::Result<Vec<u8>> {
+        let engine = self
+            .0
+            .upgrade()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "native store stopped"))?;
+        let mut engine = engine
+            .lock()
+            .map_err(|_| io::Error::other("store unavailable"))?;
+        let mut out = Vec::new();
+        for command in commands {
+            let args: Vec<Vec<u8>> = command.iter().map(|arg| arg.to_vec()).collect();
+            match engine.execute(&args) {
+                Ok(reply) => resp::reply(&mut out, &reply)?,
+                Err(_) => out.write_all(b"-ERR command rejected\r\n")?,
+            }
+        }
+        Ok(out)
+    }
+}
+
 pub(crate) struct Service {
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     claims: Claims,
     #[allow(dead_code)] // handed out by `link()` to the link hub lane
     link: LinkHandle,
+    store: StoreHandle,
+    _engine: Option<Arc<Mutex<Engine>>>,
     stop: Arc<AtomicBool>,
-    worker: JoinHandle<()>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Service {
+    fn handles(engine: Engine) -> (Arc<Mutex<Engine>>, Claims, LinkHandle, StoreHandle) {
+        let postgres = matches!(engine.storage, Storage::Postgres(_));
+        let linking = engine.fencing == FencingMode::Required;
+        let engine = Arc::new(Mutex::new(engine));
+        let claims = Claims(postgres.then(|| Arc::downgrade(&engine)));
+        let link = if postgres && linking {
+            LinkHandle::Postgres(Arc::downgrade(&engine))
+        } else {
+            LinkHandle::None
+        };
+        let store = StoreHandle(Arc::downgrade(&engine));
+        (engine, claims, link, store)
+    }
+
     pub(super) fn start(address: SocketAddr, engine: Engine) -> io::Result<Self> {
         if !address.ip().is_loopback() {
             return Err(io::Error::new(
@@ -40,31 +80,43 @@ impl Service {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let postgres = matches!(engine.storage, Storage::Postgres(_));
-        let linking = engine.fencing == FencingMode::Required;
         let namespace = engine.namespace;
-        let engine = Arc::new(Mutex::new(engine));
-        let claims = Claims(postgres.then(|| Arc::downgrade(&engine)));
-        let link = if postgres && linking {
-            LinkHandle::Postgres(Arc::downgrade(&engine))
-        } else {
-            LinkHandle::None
-        };
+        let (engine, claims, link, store) = Self::handles(engine);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name("store-listener".into())
             .spawn(move || accept(listener, engine, namespace, stopping))?;
         Ok(Self {
-            address,
+            address: Some(address),
             claims,
             link,
+            store,
+            _engine: None,
             stop,
-            worker,
+            worker: Some(worker),
         })
     }
 
+    pub(super) fn start_in_process(engine: Engine) -> Self {
+        let (engine, claims, link, store) = Self::handles(engine);
+        Self {
+            address: None,
+            claims,
+            link,
+            store,
+            _engine: Some(engine),
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
     pub(crate) fn address(&self) -> SocketAddr {
+        self.address.expect("TCP store listener")
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bound_address(&self) -> Option<SocketAddr> {
         self.address
     }
 
@@ -76,16 +128,22 @@ impl Service {
     pub(crate) fn link(&self) -> LinkHandle {
         self.link.clone()
     }
+
+    pub(crate) fn store_handle(&self) -> StoreHandle {
+        self.store.clone()
+    }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.worker.thread().unpark();
-        // Give in-flight operations time to commit and send their replies. A
-        // stalled disk must not block gateway shutdown indefinitely.
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        worker.thread().unpark();
+        // Give in-flight operations time to commit without stalling shutdown indefinitely.
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while !self.worker.is_finished() && Instant::now() < deadline {
+        while !worker.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -340,5 +398,49 @@ mod tests {
         assert!(started.elapsed() < SHUTDOWN_TIMEOUT);
         assert_eq!(idle.read(&mut [0]).unwrap(), 0);
         assert_eq!(partial.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn in_process_service_binds_no_socket_matches_tcp_and_stops_on_drop() {
+        let in_process = Service::start_in_process(Engine::memory());
+        assert_eq!(in_process.bound_address(), None);
+        let tcp = test_service();
+        assert_eq!(tcp.bound_address(), Some(tcp.address()));
+
+        let handle = in_process.store_handle();
+        let mut peer = client(tcp.address());
+        let account = b"realmd:gateway:account:alice";
+        let roster = b"realmd:chars:alice";
+        let register = include_bytes!("../realm/scripts/register.lua");
+        let commands: &[&[&[u8]]] = &[
+            &[b"SET", b"realmd:x", b"\0\xff\r\n"],
+            &[b"AUTH", b"secret"],
+            &[b"GET", b"realmd:x"],
+            &[b"EVAL", register, b"2", account, roster, b"verifier"],
+            &[b"GET", account],
+        ];
+        let in_process_reply = handle.execute(commands).unwrap();
+
+        let mut encoded = Vec::new();
+        for cmd in commands {
+            write!(&mut encoded, "*{}\r\n", cmd.len()).unwrap();
+            for arg in *cmd {
+                write!(&mut encoded, "${}\r\n", arg.len()).unwrap();
+                encoded.extend_from_slice(arg);
+                encoded.extend_from_slice(b"\r\n");
+            }
+        }
+        peer.write_all(&encoded).unwrap();
+        let mut tcp_reply = vec![0; in_process_reply.len()];
+        peer.read_exact(&mut tcp_reply).unwrap();
+        assert_eq!(in_process_reply, tcp_reply);
+        assert_eq!(
+            in_process_reply,
+            b"+OK\r\n-ERR command rejected\r\n$4\r\n\0\xff\r\n\r\n:1\r\n$8\r\nverifier\r\n"
+        );
+
+        drop(in_process);
+        let err = handle.execute(&[&[b"GET", b"realmd:x"]]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }
