@@ -90,6 +90,9 @@ pub(crate) trait LinkStore {
     fn kv(&mut self, token: &FenceToken, cmd: &[Bytes]) -> TxResult<Result<Reply, &'static str>>;
     /// Read-only realm command (loads, revisions).
     fn kv_read(&mut self, cmd: &[Bytes]) -> TxResult<Result<Reply, &'static str>>;
+    /// Read the full Stone of Jordan ledger hash for `scope`, if present.
+    fn soj_ledger(&mut self, scope: u32)
+    -> TxResult<Option<std::collections::BTreeMap<Bytes, Bytes>>>;
 
     fn gc(&mut self, before_groups: Ts, before_terminal: Ts) -> TxResult<GcReport>;
 

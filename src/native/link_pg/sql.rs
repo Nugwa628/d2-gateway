@@ -1104,6 +1104,29 @@ impl LinkStore for PgStore<'_, '_> {
         self.run_kv(cmd)
     }
 
+    fn soj_ledger(
+        &mut self,
+        scope: u32,
+    ) -> TxResult<Option<std::collections::BTreeMap<Bytes, Bytes>>> {
+        let key = format!("realmd:soj:{scope}").into_bytes();
+        let keys = BTreeSet::from([&key]);
+        let mut ledger = None;
+        let outcome = run_keys(self.tx, &keys, |db: &mut Db| match db.get(&key) {
+            None => Ok(Reply::Ok),
+            Some(crate::native::Value::Hash(hash)) => {
+                ledger = Some(hash.clone());
+                Ok(Reply::Ok)
+            }
+            Some(_) => Err("invalid sale ledger"),
+        })
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => TxError::Invalid("stored realm value is invalid"),
+            _ => TxError::Store(error),
+        })?;
+        outcome.map_err(TxError::Invalid)?;
+        Ok(ledger)
+    }
+
     fn gc(&mut self, before_groups: Ts, before_terminal: Ts) -> TxResult<GcReport> {
         let groups = self.exec(
             "DELETE FROM d2link.save_groups WHERE committed_at < d2link.from_us($1::bigint)",

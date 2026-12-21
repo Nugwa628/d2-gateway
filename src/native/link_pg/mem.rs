@@ -618,6 +618,18 @@ impl LinkStore for MemStore<'_> {
         self.run_kv(cmd)
     }
 
+    fn soj_ledger(
+        &mut self,
+        scope: u32,
+    ) -> TxResult<Option<std::collections::BTreeMap<Bytes, Bytes>>> {
+        let key = format!("realmd:soj:{scope}").into_bytes();
+        match self.state.db.get(&key) {
+            None => Ok(None),
+            Some(crate::native::Value::Hash(hash)) => Ok(Some(hash.clone())),
+            Some(_) => Err(TxError::Invalid("invalid sale ledger")),
+        }
+    }
+
     fn gc(&mut self, before_groups: Ts, before_terminal: Ts) -> TxResult<GcReport> {
         let mut report = GcReport::default();
         let old: Vec<Id16> = self

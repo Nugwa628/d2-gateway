@@ -653,6 +653,67 @@ fn a_sale_commits_with_its_ledger_and_the_group<R: Rig>(rig: &mut R) {
     assert!(matches!(position(rig, 5, 1), Err(TxError::Invalid(_))));
 }
 
+fn damaged_soj_ledgers_are_rejected<R: Rig>(rig: &mut R) {
+    let seed_hash = |rig: &mut R, scope: u32, entries: &[(&[u8], &[u8])]| {
+        let map: std::collections::BTreeMap<Bytes, Bytes> = entries
+            .iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        rig.seed(
+            format!("realmd:soj:{scope}").as_bytes(),
+            crate::native::Value::Hash(map),
+        );
+    };
+    let check_rejected = |rig: &mut R, scope: u32| {
+        assert!(matches!(
+            rig.link(|l| l.read(|s| soj::t_soj_enroll(s, scope))),
+            Err(TxError::Invalid(_))
+        ));
+        assert!(matches!(
+            rig.link(|l| l.read(|s| soj::t_soj_poll(s, scope, 0))),
+            Err(TxError::Invalid(_))
+        ));
+    };
+
+    // Missing head with orphaned sale entries must not read as empty.
+    seed_hash(rig, 10, &[(b"1", b"0"), (b"cycle", b"0:0")]);
+    check_rejected(rig, 10);
+
+    // Syntactically valid head without cycle must be rejected.
+    seed_hash(rig, 11, &[(b"head", b"1:0"), (b"1", b"0")]);
+    check_rejected(rig, 11);
+
+    // Valid head + cycle with missing recorded head sale must be rejected.
+    seed_hash(rig, 12, &[(b"head", b"1:0"), (b"cycle", b"0:0")]);
+    check_rejected(rig, 12);
+
+    // Valid head + cycle with mismatched recorded head sale epoch must be rejected.
+    seed_hash(
+        rig,
+        13,
+        &[(b"head", b"1:1"), (b"cycle", b"0:0"), (b"1", b"0")],
+    );
+    check_rejected(rig, 13);
+
+    // Invalid cycle (progress == 0 && target != 0, or progress >= target) must be rejected.
+    seed_hash(
+        rig,
+        14,
+        &[(b"head", b"1:0"), (b"cycle", b"0:5"), (b"1", b"0")],
+    );
+    check_rejected(rig, 14);
+    seed_hash(
+        rig,
+        15,
+        &[(b"head", b"1:0"), (b"cycle", b"3:3"), (b"1", b"0")],
+    );
+    check_rejected(rig, 15);
+
+    // Non-hash value at ledger key must be rejected.
+    rig.seed(b"realmd:soj:16", crate::native::Value::Blob(b"1:0".to_vec()));
+    check_rejected(rig, 16);
+}
+
 fn character_only_seats_save_without_the_stash<R: Rig>(rig: &mut R) {
     let s = link_node(rig, "a", 1, 1, 1);
     let g = open_game(rig, &s, 1);
@@ -695,5 +756,6 @@ scenarios!(
     a_final_group_releases_without_a_hold,
     release_fences_touches_only_the_holder_and_sweep_only_live_rows,
     a_sale_commits_with_its_ledger_and_the_group,
+    damaged_soj_ledgers_are_rejected,
     character_only_seats_save_without_the_stash,
 );

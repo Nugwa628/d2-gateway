@@ -82,6 +82,25 @@ impl Head {
     }
 }
 
+/// Validate a sale ledger with the exact rules used by writers and return `(sold, epoch)`.
+pub(crate) fn validate_head(ledger: &Ledger) -> Result<(u32, u32)> {
+    let head = Head::read(ledger)?;
+    Ok((head.sold, head.epoch))
+}
+
+/// Return the walk epoch recorded for sale `since` (`0` is before the first sale).
+pub(crate) fn sale_epoch(ledger: &Ledger, sold: u32, epoch: u32, since: u32) -> Result<u32> {
+    match since {
+        0 => Ok(0),
+        _ if since == sold => Ok(epoch),
+        _ => ledger
+            .get(since.to_string().as_bytes())
+            .and_then(|bytes| counter(bytes))
+            .filter(|&then| then <= epoch)
+            .ok_or("invalid sale ledger"),
+    }
+}
+
 fn fingerprint(args: &[Bytes], receipt: &[u8]) -> Bytes {
     // Redis hashes the lowercase hex of each binary image, original first.
     let mut digest = Sha1::new();
