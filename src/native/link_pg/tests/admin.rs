@@ -210,10 +210,24 @@ fn bindings_are_journaled_once<R: Rig>(rig: &mut R) {
     );
 }
 
+fn account_keys_are_canonical_or_refused<R: Rig>(rig: &mut R) {
+    let start = journal_len(rig);
+    for key in ["Alice", "al ice", "", &"a".repeat(32)] {
+        invalid(rig.link(|l| l.bind(key, USER)));
+        invalid(rig.link(|l| l.unbind(key)));
+    }
+    assert_eq!(journal_len(rig), start);
+    assert_eq!(
+        rig.link(|l| l.bind("a-l_1", USER)).unwrap(),
+        BindOutcome::Bound
+    );
+}
+
 scenarios!(
     enrollment_is_validated_before_anything_is_journaled,
     rekey_accepts_both_keys_until_it_is_finished,
     revoking_a_node_ends_its_seats_and_its_hellos,
     the_key_lifecycle_only_moves_forward,
     bindings_are_journaled_once,
+    account_keys_are_canonical_or_refused,
 );

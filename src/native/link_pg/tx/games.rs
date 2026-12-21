@@ -9,7 +9,7 @@ use crate::native::link_pg::{model::*, store::LinkStore};
 pub(crate) struct ReserveReq {
     pub node_id: String,
     pub name: String,
-    pub password: Option<Bytes>,
+    pub password: Option<String>,
     pub difficulty: i16,
     pub game_flags: i32,
     pub creator_level: i16,
@@ -52,6 +52,7 @@ pub(crate) fn t_game_reserve(
         password_digest: req
             .password
             .as_deref()
+            .filter(|password| !password.is_empty())
             .map(|password| password_digest(game_uid, password).to_vec()),
         difficulty: req.difficulty,
         game_flags: req.game_flags,

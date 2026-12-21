@@ -162,6 +162,7 @@ impl Inbox {
     }
 
     /// Everything queued right now, without waiting.
+    #[cfg(test)]
     pub(crate) fn drain(&self) -> Vec<Outbound> {
         self.queue.try_iter().collect()
     }
@@ -278,7 +279,14 @@ impl LiveSession {
             ($value:expr) => {
                 match convert::int($value) {
                     Ok(value) => value,
-                    Err(_) => return self.close(Close::Lpro),
+                    Err(violation) => {
+                        eprintln!(
+                            "link node {} violated the protocol: {}",
+                            self.node_id(),
+                            violation.0
+                        );
+                        return self.close(Close::Lpro);
+                    }
                 }
             };
         }

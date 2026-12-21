@@ -45,6 +45,20 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
     Ok(())
 }
 
+/// The account key `d2link` stores: the logon's lowercase spelling of the name.
+fn canonical_account(name: &str) -> Result<String> {
+    let key = name.to_ascii_lowercase();
+    if (1..=31).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        Ok(key)
+    } else {
+        Err("invalid value for --account".into())
+    }
+}
+
 fn valid_host(host: &str) -> bool {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -185,9 +199,14 @@ impl LinkArgs {
     }
 
     /// Validates the combination. `postgres` and `quic_identity` say what the rest of the command line gave.
-    pub(crate) fn finish(self, postgres: bool, quic_identity: bool) -> Result<LinkOptions> {
-        let require_identity = self.require_identity;
+    pub(crate) fn finish(self, postgres: bool, quic_identity: bool) -> Result<Option<LinkServe>> {
         let Some(bind) = self.bind else {
+            if self.require_identity {
+                return Err(
+                    "--require-identity requires --link-bind (account bindings live in the d2link store)"
+                        .into(),
+                );
+            }
             if self.journal_dir.is_some()
                 || self.journal_mirror.is_some()
                 || self.restore_recovery
@@ -196,10 +215,7 @@ impl LinkArgs {
             {
                 return Err("the link options require --link-bind".into());
             }
-            return Ok(LinkOptions {
-                serve: None,
-                require_identity,
-            });
+            return Ok(None);
         };
         #[cfg(not(feature = "quic"))]
         {
@@ -226,36 +242,23 @@ impl LinkArgs {
                 return Err("--restore-generation requires --restore-recovery".into());
             }
         };
-        Ok(LinkOptions {
-            serve: Some(LinkServe {
-                bind,
-                journal_dir,
-                journal_mirror: self.journal_mirror,
-                restore_generation,
-                ticket_key_dir: self.ticket_key_dir,
-                // Link mode makes the realm identity proof mandatory.
-                require_identity: true,
-            }),
-            require_identity: true,
-        })
+        Ok(Some(LinkServe {
+            bind,
+            journal_dir,
+            journal_mirror: self.journal_mirror,
+            restore_generation,
+            ticket_key_dir: self.ticket_key_dir,
+        }))
     }
 }
 
-/// What the link flags amount to.
-pub(crate) struct LinkOptions {
-    pub serve: Option<LinkServe>,
-    /// `--require-identity`, or implied by link mode: the gateway lobby asks for it at logon.
-    pub require_identity: bool,
-}
-
-/// Link mode: the hub, its `:6114` endpoint and the journal.
+/// Link mode: the hub, its `:6114` endpoint and the journal. It makes the gateway identity proof mandatory.
 pub(crate) struct LinkServe {
     pub bind: SocketAddr,
     pub journal_dir: PathBuf,
     pub journal_mirror: Option<PathBuf>,
     pub restore_generation: Option<i64>,
     pub ticket_key_dir: Option<PathBuf>,
-    pub require_identity: bool,
 }
 
 /// No off-box copy: the mirror is the local journal itself, so it can never be behind.
@@ -560,7 +563,7 @@ pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<Ad
             key_id: key_id(&mut opts)?,
         },
         ("account", "unbind") => AdminCmd::AccountUnbind {
-            account: opts.required("--account")?,
+            account: canonical_account(&opts.required("--account")?)?,
         },
         _ => return Err("unknown subcommand (see --help)".into()),
     };

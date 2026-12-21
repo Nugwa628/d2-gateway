@@ -74,13 +74,18 @@ fn name_ok(text: &str, max: usize, lowercase: bool) -> bool {
         && (!lowercase || !text.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
+/// The one spelling of an account key in `d2link`: what the gateway logon canonicalizes to.
+pub(crate) fn account_key_ok(text: &str) -> bool {
+    name_ok(text, 31, true)
+}
+
 pub(crate) fn t_grant(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     req: &GrantReq,
 ) -> TxResult<GrantOutcome> {
     let now = ctx.now;
-    if !name_ok(&req.account, 31, true)
+    if !account_key_ok(&req.account)
         || !name_ok(&req.character, 15, false)
         || req.ticket_nonce_hash.len() != 32
         || req.stash_mode.is_empty()

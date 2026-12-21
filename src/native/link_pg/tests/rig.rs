@@ -329,11 +329,11 @@ pub(super) fn relink<R: Rig>(rig: &mut R, id: &str, fp: u8, boot: u8) -> Session
     }
 }
 
-pub(super) fn reserve<R: Rig>(rig: &mut R, node: &str, password: Option<&[u8]>) -> i64 {
+pub(super) fn reserve<R: Rig>(rig: &mut R, node: &str, password: Option<&str>) -> i64 {
     let req = ReserveReq {
         node_id: node.to_owned(),
         name: "game".into(),
-        password: password.map(<[u8]>::to_vec),
+        password: password.map(str::to_owned),
         difficulty: 2,
         game_flags: 0x20,
         creator_level: 30,

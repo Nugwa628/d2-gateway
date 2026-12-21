@@ -1,454 +1,29 @@
 //! The link hub over the in-memory `d2link` store: every frame handler, the isolation gates and the admin command line.
 
-use std::{ffi::OsString, sync::Arc, thread, time::Duration};
+use std::{ffi::OsString, thread, time::Duration};
 
-use d2_bnet::mcp_client::char_flags;
 use d2_link::{
     SaveGroup as WireGroup,
     control::{
-        self as ctl, ControlFrame, GameVerdictKind, HeartbeatVerdictKind, HeldLease,
-        LocalSeatState, SaveOutcome as WireOutcome, SaveRejectReason, SeatClaimVerdict,
-        SeatTakeVerdict, WelcomeVerdictKind,
+        self as ctl, ControlFrame, GameVerdictKind, HeartbeatVerdictKind, LocalSeatState,
+        SaveOutcome as WireOutcome, SaveRejectReason, SeatClaimVerdict, SeatTakeVerdict,
+        WelcomeVerdictKind,
     },
     streams::{SaveReason, SeatSave as WireSeat, StashImage},
 };
-use d2_realm::GsEndpoint;
-use d2_save::{
-    d2r::game_version,
-    layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
-    save_header::{MAGIC, checksum},
-};
+use d2_save::offline_import::sha256::sha256;
 
 use super::{
-    Close, Flow, Handler, HubConfig, Inbox, LinkHub, LobbyEvent, Outbound,
+    Close, Flow, Handler, HubConfig, LobbyEvent, Outbound,
     cli::{self, AdminCmd},
     keys::Keys,
 };
-use crate::native::{
-    LinkHandle, Namespace, Value,
-    link_pg::{
-        MemBackend, TxError,
-        clock::ManualClock,
-        hub::{Hub, Settings},
-        journal::MemMirror,
-        link::Link,
-        mem::MemState,
-        model::{GameState, Id16, Lease, LeaseState, Ts, ZERO_ID},
-        tx::{
-            Policy, Session,
-            admin::NodeSpec,
-            games::{OpenOutcome, ReserveOutcome, ReserveReq},
-            lease::{ClaimOutcome, GrantOutcome, GrantReq, TakeOutcome},
-        },
-    },
+use crate::native::link_pg::{
+    model::{GameState, Lease, LeaseState},
+    tx::lease::{GrantOutcome, GrantReq},
 };
-use d2_save::offline_import::sha256::sha256;
 
-const T0: Ts = Ts(1_700_000_000_000_000);
-const MODE: &str = "hcl";
-const USER: [u8; 32] = [0x77; 32];
-const ATTEMPT: [u8; 16] = [0xA7; 16];
-
-// ---- the rig -----------------------------------------------------------------------------------------------------
-
-struct Rig {
-    hub: LinkHub,
-    clock: ManualClock,
-    keys: tempfile::TempDir,
-    _journal: tempfile::TempDir,
-}
-
-impl Rig {
-    fn new() -> Self {
-        Self::with(HubConfig::default())
-    }
-
-    fn with(config: HubConfig) -> Self {
-        let journal = tempfile::tempdir().unwrap();
-        let keys = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            keys.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let clock = ManualClock::new(T0);
-        let mut backend = MemBackend {
-            state: MemState::new(Namespace::Native34, [9; 16]),
-        };
-        let hub = Hub::start(
-            &mut backend,
-            Settings {
-                dir: journal.path().to_owned(),
-                mirror: Box::new(MemMirror::default()),
-                clock: Box::new(clock.clone()),
-                policy: Policy::REMOTE,
-                restore_generation: None,
-            },
-        )
-        .unwrap();
-        let hub = LinkHub::new(
-            LinkHandle::in_memory(hub, backend),
-            Some(keys.path().to_owned()),
-            config,
-        )
-        .unwrap();
-        Self {
-            hub,
-            clock,
-            keys,
-            _journal: journal,
-        }
-    }
-
-    fn link<T>(&self, body: impl FnOnce(&mut Link<'_>) -> T) -> T {
-        self.hub.link().with(|l| Ok(body(l))).unwrap()
-    }
-
-    fn try_link<T>(
-        &self,
-        body: impl FnOnce(&mut Link<'_>) -> Result<T, TxError>,
-    ) -> Result<T, TxError> {
-        self.hub.link().with(body)
-    }
-
-    fn seed(&self, key: &str, value: Vec<u8>) {
-        self.hub
-            .link()
-            .with_mem(|_, backend| {
-                backend
-                    .state
-                    .db
-                    .insert(key.as_bytes().to_vec(), Value::Blob(value));
-            })
-            .unwrap();
-    }
-
-    fn enroll(&self, id: &str, gsid: i32, fp: u8) {
-        self.link(|l| {
-            l.node_add(&NodeSpec {
-                node_id: id.to_owned(),
-                gsid,
-                tier: 1,
-                max_seats: 64,
-                lease_ttl_ms: 30_000,
-                fingerprint: [fp; 32],
-            })
-        })
-        .unwrap();
-        self.hub.reload_certs().unwrap();
-    }
-
-    fn incarnation(&self) -> Id16 {
-        self.link(|l| l.read(|s| s.meta())).unwrap().incarnation
-    }
-
-    fn dump(&self) -> String {
-        self.link(|l| l.read(|s| s.dump())).unwrap()
-    }
-
-    fn lease(&self, id: i64) -> Lease {
-        self.link(|l| l.read(|s| s.lease(id))).unwrap().unwrap()
-    }
-
-    fn secs(&self, n: u64) {
-        self.clock.advance(Duration::from_secs(n));
-    }
-
-    /// Stage and activate a real signing key, reload the hub, and return its id.
-    fn rotate_key(&self) -> u8 {
-        let rows = self.link(|l| l.read(|s| s.ticket_keys())).unwrap();
-        let id = rows.iter().map(|k| k.key_id).max().unwrap_or(0) + 1;
-        let public = Keys::generate(self.keys.path(), u8::try_from(id).unwrap()).unwrap();
-        self.link(|l| l.key_stage(id, &public)).unwrap();
-        self.link(|l| l.key_activate(id)).unwrap();
-        self.hub.reload_keys().unwrap();
-        u8::try_from(id).unwrap()
-    }
-}
-
-fn endpoint(fp: u8) -> GsEndpoint {
-    GsEndpoint {
-        player_hosted: false,
-        candidates: vec!["203.0.113.7:4000".parse().unwrap()],
-        node_cert_sha256: [fp; 32],
-    }
-}
-
-fn held_lease(lease: &Lease, local: LocalSeatState, attached: u64, final_group: u8) -> HeldLease {
-    HeldLease {
-        lease_id: u64::try_from(lease.lease_id).unwrap(),
-        lease_epoch: u64::try_from(lease.lease_epoch).unwrap(),
-        last_acked_seq: 0,
-        local,
-        attached_mgen: attached,
-        final_group_id: if final_group == 0 {
-            [0; 16]
-        } else {
-            [final_group; 16]
-        },
-    }
-}
-
-/// One node process as the hub sees it: its boot, its last generation and its connections.
-struct Node {
-    id: String,
-    fp: u8,
-    boot: u8,
-    nonce: u8,
-    generation: u64,
-    incarnation: Id16,
-}
-
-struct Conn {
-    handler: Handler,
-    inbox: Inbox,
-}
-
-fn frames(out: Vec<Outbound>) -> Vec<ControlFrame> {
-    out.into_iter()
-        .filter_map(|o| match o {
-            Outbound::Frame(f) => Some(f),
-            Outbound::Offer { frame, .. } => Some(frame),
-            _ => None,
-        })
-        .collect()
-}
-
-fn welcome(frames: &[ControlFrame]) -> ctl::Welcome {
-    frames
-        .iter()
-        .find_map(|f| match f {
-            ControlFrame::Welcome(w) => Some(w.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no Welcome in {frames:?}"))
-}
-
-fn refused(frames: &[ControlFrame]) -> ctl::Refused {
-    frames
-        .iter()
-        .find_map(|f| match f {
-            ControlFrame::Refused(r) => Some(r.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no Refused in {frames:?}"))
-}
-
-fn code(close: Close) -> u32 {
-    close.code()
-}
-
-impl Node {
-    fn new(id: &str, fp: u8, boot: u8) -> Self {
-        Self {
-            id: id.to_owned(),
-            fp,
-            boot,
-            nonce: boot,
-            generation: 0,
-            incarnation: ZERO_ID,
-        }
-    }
-
-    fn hello(&self, resume: u64, nonce: u8, attempt: u32, held: Vec<HeldLease>) -> ControlFrame {
-        ControlFrame::Hello(ctl::Hello {
-            version: 1,
-            node_id: self.id.clone(),
-            build: "test".into(),
-            protocol: 1,
-            data_hash: [0; 32],
-            manifest: [0; 32],
-            edition_mask: 0,
-            boot_id: [self.boot; 16],
-            hello_nonce: [nonce; 16],
-            attempt_no: attempt,
-            incarnation: self.incarnation,
-            resume_gen: resume,
-            max_seats: 8,
-            endpoint: endpoint(self.fp),
-            held,
-        })
-    }
-
-    fn open(&self, rig: &Rig) -> Conn {
-        let (handler, inbox) = Handler::new(rig.hub.clone(), Some([self.fp; 32]));
-        Conn { handler, inbox }
-    }
-
-    /// A first connection of this boot (R2), or the resume of the last generation (R1).
-    fn connect(&mut self, rig: &Rig) -> (Conn, ctl::Welcome) {
-        self.nonce = self.nonce.wrapping_add(1);
-        let mut conn = self.open(rig);
-        let hello = self.hello(self.generation, self.nonce, 1, Vec::new());
-        assert_eq!(conn.handler.on_frame(hello), Flow::Continue);
-        let w = welcome(&frames(conn.inbox.drain()));
-        self.generation = w.gen_;
-        self.incarnation = w.incarnation;
-        (conn, w)
-    }
-
-    fn session(&self) -> Session {
-        Session {
-            node_id: self.id.clone(),
-            generation: i64::try_from(self.generation).unwrap(),
-            boot_id: vec![self.boot; 16],
-        }
-    }
-}
-
-impl Conn {
-    fn send(&mut self, frame: ControlFrame) -> (Flow, Vec<ControlFrame>) {
-        let flow = self.handler.on_frame(frame);
-        (flow, frames(self.inbox.drain()))
-    }
-
-    fn live(&self) -> Arc<super::session::LiveSession> {
-        self.handler.live().unwrap().clone()
-    }
-}
-
-/// An enrolled node that is up with its first boot.
-fn up(rig: &Rig, id: &str, gsid: i32, fp: u8, boot: u8) -> (Node, Conn) {
-    rig.enroll(id, gsid, fp);
-    let mut node = Node::new(id, fp, boot);
-    let (conn, _) = node.connect(rig);
-    // The rate limit separates two fresh boots of one node.
-    rig.secs(11);
-    (node, conn)
-}
-
-// ---- realm data ----------------------------------------------------------------------------------------------------
-
-fn image(name: &[u8], level: u8) -> Vec<u8> {
-    let mut blank = vec![0; 403 + 298 + 80 + 52];
-    blank[..4].copy_from_slice(&MAGIC);
-    blank[4..8].copy_from_slice(&105u32.to_le_bytes());
-    blank[403..407].copy_from_slice(b"Woo!");
-    blank[701..703].copy_from_slice(b"WS");
-    blank[781..783].copy_from_slice(&[1, 119]);
-    let mut head = D2rHead::read(&mut Reader::new(&blank), &Params {}).unwrap();
-    let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
-        panic!()
-    };
-    ladder.game_version = game_version::WARLOCK;
-    head.header.preview_name[..name.len()].copy_from_slice(name);
-    head.header.status = (char_flags::HARDCORE | char_flags::LADDER) as u8;
-    head.header.level = level;
-    head.trailing = b"gf\0".to_vec();
-    head.header.size = head.encode().len() as u32;
-    head.header.checksum = checksum(&head.encode());
-    head.encode()
-}
-
-fn stash_image(tag: u8) -> Vec<u8> {
-    vec![tag, 255, 1, 0]
-}
-
-fn seed_character(rig: &Rig, account: &str, name: &str) {
-    let (a, n) = (account, name);
-    rig.seed(&format!("realmd:char:{a}:{n}"), image(n.as_bytes(), 5));
-    rig.seed(&format!("realmd:charver:{a}/{n}"), b"37".to_vec());
-    rig.hub
-        .link()
-        .with_mem(|_, backend| {
-            backend.state.db.insert(
-                format!("realmd:chars:{a}").into_bytes(),
-                Value::Set([n.as_bytes().to_vec()].into()),
-            );
-        })
-        .unwrap();
-    rig.seed(&format!("realmd:stash:{a}:{MODE}"), stash_image(1));
-    rig.seed(&format!("realmd:stashver:{a}:{MODE}"), b"2".to_vec());
-}
-
-fn kv(rig: &Rig, key: &str) -> Option<Vec<u8>> {
-    let cmd = [b"GET".to_vec(), key.as_bytes().to_vec()];
-    match rig.link(|l| l.read(|s| s.kv_read(&cmd))).unwrap().unwrap() {
-        crate::native::Reply::Bulk(bytes) => Some(bytes),
-        _ => None,
-    }
-}
-
-fn reserve(rig: &Rig, node: &str) -> i64 {
-    let req = ReserveReq {
-        node_id: node.to_owned(),
-        name: "game".into(),
-        password: None,
-        difficulty: 2,
-        game_flags: 0x20,
-        creator_level: 30,
-        level_difference: 5,
-        max_players: 8,
-    };
-    match rig.link(|l| l.reserve_game(&req)).unwrap() {
-        ReserveOutcome::Reserved { game_uid, .. } => game_uid,
-        other => panic!("reserve failed: {other:?}"),
-    }
-}
-
-fn open_game(rig: &Rig, node: &Node, local_id: i32) -> i64 {
-    let uid = reserve(rig, &node.id);
-    let opened = rig
-        .link(|l| l.open_game(&node.session(), uid, local_id))
-        .unwrap();
-    assert_eq!(opened, OpenOutcome::Opened);
-    uid
-}
-
-/// An active key the node has acknowledged, then one granted, claimed and taken seat.
-fn seat(rig: &Rig, node: &Node, game_uid: i64, account: &str, name: &str, conn: i64) -> Lease {
-    seed_character(rig, account, name);
-    rig.link(|l| l.bind(account, USER)).unwrap();
-    let key = i16::from(if rig.hub.active_signing_key().is_some() {
-        rig.hub.active_signing_key().unwrap()
-    } else {
-        rig.rotate_key()
-    });
-    let session = node.session();
-    rig.link(|l| l.ack_key(&session, key)).unwrap();
-    let req = GrantReq {
-        node_id: node.id.clone(),
-        expected_link_epoch: session.generation,
-        key_id: key,
-        account: account.to_owned(),
-        character: name.to_owned(),
-        stash_mode: MODE.to_owned(),
-        requires_stash: true,
-        game_uid,
-        offer_conn: Some(conn),
-        ticket_nonce_hash: sha256(&[conn as u8; 16]).to_vec(),
-        identity_ref: crate::native::link_pg::tx::identity_ref(&USER),
-    };
-    let GrantOutcome::Granted { lease, .. } = rig.link(|l| l.grant(&req)).unwrap() else {
-        panic!("grant refused")
-    };
-    let claimed = rig
-        .link(|l| {
-            l.claim(
-                &session,
-                lease.lease_id,
-                lease.lease_epoch,
-                &[conn as u8; 16],
-                &ATTEMPT,
-            )
-        })
-        .unwrap();
-    assert_eq!(claimed, ClaimOutcome::Admitting);
-    let taken = rig
-        .link(|l| {
-            l.take(
-                &session,
-                lease.lease_id,
-                lease.lease_epoch,
-                &ATTEMPT,
-                &USER,
-                1,
-            )
-        })
-        .unwrap();
-    assert_eq!(taken, TakeOutcome::Active);
-    rig.lease(lease.lease_id)
-}
+use super::testkit::*;
 
 fn wire_seat(rig: &Rig, lease: &Lease, save_seq: u64, level: u8, is_final: bool) -> WireSeat {
     let (a, n) = (&lease.account_key, &lease.character_name);
@@ -1873,6 +1448,14 @@ fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
             account: "alice".into()
         }
     );
+    // The key is the logon's lowercase spelling, so a support command may type either case.
+    assert_eq!(
+        job_args(&["account", "unbind", "--account", "Alice"]).cmd,
+        AdminCmd::AccountUnbind {
+            account: "alice".into()
+        }
+    );
+    assert!(job(&["account", "unbind", "--account", "al ice"]).is_err());
     let fp_arg = "zz".repeat(32);
     for bad in [
         vec!["node", "add", "--id", "fi-1", "--gsid", "7"],
@@ -1960,7 +1543,7 @@ fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
 #[test]
 fn link_flags_need_link_mode_and_its_prerequisites() {
     use cli::LinkArgs;
-    let parse = |args: &[&str]| -> Result<cli::LinkOptions, Box<dyn std::error::Error>> {
+    let parse = |args: &[&str]| -> Result<Option<cli::LinkServe>, Box<dyn std::error::Error>> {
         let mut link = LinkArgs::default();
         let mut it = args.iter().map(OsString::from);
         while let Some(flag) = it.next() {
@@ -1970,8 +1553,9 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
         }
         link.finish(true, true)
     };
-    assert!(parse(&[]).unwrap().serve.is_none());
-    assert!(parse(&["--require-identity"]).unwrap().require_identity);
+    assert!(parse(&[]).unwrap().is_none());
+    // Account bindings live in the d2link store, which only link mode opens.
+    assert!(parse(&["--require-identity"]).is_err());
     for orphan in [
         &["--link-journal-dir", "j"][..],
         &["--ticket-key-dir", "k"],
@@ -1983,12 +1567,8 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
     #[cfg(feature = "quic")]
     {
         let ok = parse(&["--link-bind", "[::]:6114", "--link-journal-dir", "j"]).unwrap();
-        let serve = ok.serve.unwrap();
+        let serve = ok.unwrap();
         assert_eq!(serve.bind.to_string(), "[::]:6114");
-        assert!(
-            serve.require_identity && ok.require_identity,
-            "link mode forces the identity proof"
-        );
         assert_eq!(serve.restore_generation, None);
         let restore = parse(&[
             "--link-bind",
@@ -2004,7 +1584,6 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
             "4",
         ])
         .unwrap()
-        .serve
         .unwrap();
         assert_eq!(restore.restore_generation, Some(4));
         assert_eq!(restore.ticket_key_dir, Some("k".into()));

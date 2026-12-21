@@ -22,12 +22,12 @@ fn reservation_open_and_expiry_follow_the_atomic_update<R: Rig>(rig: &mut R) {
     let a = link_node(rig, "a", 1, 1, 1);
     let b = link_node(rig, "b", 2, 2, 2);
     // V-LOBBY-2: the hub reserves the uid and stores the digest; the node confirms.
-    let uid = reserve(rig, "a", Some(b"hunter2"));
+    let uid = reserve(rig, "a", Some("hunter2"));
     let reserved = game(rig, uid);
     assert_eq!(reserved.state, GameState::Reserved);
     assert_eq!(
         reserved.password_digest,
-        Some(password_digest(uid, b"hunter2").to_vec())
+        Some(password_digest(uid, "hunter2").to_vec())
     );
     assert_eq!(
         (

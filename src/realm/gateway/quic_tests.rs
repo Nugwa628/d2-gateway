@@ -60,6 +60,7 @@ impl Lobby {
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
             store_addr: store,
             claims: service.claims(),
+            link_hub: None,
             game_port: NonZeroU16::new(GAME_PORT).unwrap(),
             realm: REALM.into(),
             advertise,

@@ -24,7 +24,7 @@ use crate::{
         LinkHandle,
         link_pg::{
             TxError, TxResult,
-            model::{Game, Lease},
+            model::{Game, Id16, Lease},
             tx::{games::SnapshotEntry, hello::SweepReport},
         },
     },
@@ -32,7 +32,6 @@ use crate::{
 
 /// Why a swept or revoked lease is announced to its owner node (`LeaseRevoked.reason`).
 pub(crate) const REVOKE_EXPIRED: u8 = 0;
-pub(crate) const REVOKE_REVOKED: u8 = 1;
 
 const LOBBY_QUEUE_LIMIT: usize = 16_384;
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
@@ -340,6 +339,23 @@ impl LinkHub {
         lock(&self.0.live).values().map(|s| s.online()).collect()
     }
 
+    pub(crate) fn online_node(&self, node_id: &str) -> Option<OnlineNode> {
+        self.session(node_id).map(|live| live.online())
+    }
+
+    /// The realm's mod manifest digest, which join tickets carry (all zero when none is configured).
+    pub(crate) fn manifest_digest(&self) -> [u8; 32] {
+        self.0.config.expected_manifest.unwrap_or_default()
+    }
+
+    /// The realm incarnation: every node and ticket of this hub generation names it.
+    pub(crate) fn incarnation(&self) -> TxResult<Id16> {
+        self.0
+            .link
+            .with(|l| l.read(|s| s.meta()))
+            .map(|meta| meta.incarnation)
+    }
+
     pub(super) fn session(&self, node_id: &str) -> Option<Arc<LiveSession>> {
         lock(&self.0.live).get(node_id).cloned()
     }
@@ -420,12 +436,14 @@ impl LinkHub {
     }
 
     /// Re-read the recorded keys and files, then push the new public set to every connected node.
+    #[cfg(test)]
     pub(crate) fn reload_keys(&self) -> io::Result<()> {
         self.reload_keys_quiet()?;
         self.broadcast_keys_update();
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn broadcast_keys_update(&self) {
         let keys = self.public_keys();
         let sessions: Vec<_> = lock(&self.0.live).values().cloned().collect();

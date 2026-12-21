@@ -1,0 +1,854 @@
+//! Link-mode lobby over the in-memory `d2link` store: V-LOBBY-1/2/3, the split exchange and join-ticket minting.
+
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+use d2_link::control::{self as ctl, ControlFrame, LinkEvent};
+use d2_tickets::{VerifyContext, verify_ticket};
+
+use super::{
+    link::{pack_flags, unpack_flags},
+    *,
+};
+use crate::{
+    native::link_pg::{
+        model::{GameState, LeaseState},
+        tx::{
+            games::{OpenOutcome, ReserveOutcome, ReserveReq},
+            identity_ref,
+        },
+    },
+    realm::{
+        gateway::bncs::VerifiedIdentity,
+        link::testkit::{Conn, Node, Rig, Sim, USER, image, lock, seed_character, stash_image, up},
+        wire::{self, Membership},
+    },
+};
+use d2_save::d2r::game_version;
+
+const ADVERTISED: &str = "203.0.113.7";
+
+fn hero() -> Selected {
+    Selected {
+        account: "alice".into(),
+        name: "Iris".into(),
+        level: 5,
+        flags: flags::EXPANSION | flags::HARDCORE | flags::LADDER,
+        edition: d2_save::d2r::game_version::WARLOCK,
+        max_difficulty: 2,
+        revision: 37,
+        terror: None,
+    }
+}
+
+fn create_req(name: &str, password: &str) -> mc::CreateGame {
+    mc::CreateGame {
+        request_id: 41,
+        difficulty: difficulty::NORMAL,
+        unknown: 1,
+        level_difference: 5,
+        max_players: 8,
+        game_name: name.into(),
+        password: password.into(),
+        description: "arena".into(),
+    }
+}
+
+fn join_req(name: &str, password: &str) -> mc::JoinGame {
+    mc::JoinGame {
+        request_id: 52,
+        game_name: name.into(),
+        password: password.into(),
+    }
+}
+
+fn identity() -> VerifiedIdentity {
+    VerifiedIdentity {
+        user_hash: USER,
+        entitlements: 7,
+    }
+}
+
+fn seat(conn: u64) -> Seat {
+    Seat {
+        identity: Some(identity()),
+        conn: Some(conn),
+    }
+}
+
+fn linked_games(rig: &Rig) -> Games {
+    let mut games = Games::for_namespace("127.0.0.1:1".parse().unwrap(), 4000, Namespace::Native34);
+    games.set_policy(TransportPolicy::QuicOnly);
+    games.allow_advertised(ADVERTISED.parse().unwrap());
+    games.attach_link(rig.hub.clone()).unwrap();
+    games
+}
+
+struct World {
+    rig: Rig,
+    node: Node,
+    sim: Sim,
+    games: Arc<Mutex<Games>>,
+    key: u8,
+}
+
+/// One node up with its key acknowledged, one bound account with a seeded character, and a lobby following the hub.
+fn world() -> World {
+    let rig = Rig::new();
+    let (node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let key = rig.rotate_key();
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    seed_character(&rig, "alice", "Iris");
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    World {
+        rig,
+        node,
+        sim: Sim::start(conn),
+        games,
+        key,
+    }
+}
+
+impl World {
+    fn create(&self, name: &str, password: &str) -> ms::CreateGame {
+        Access::Shared(&self.games)
+            .create(&hero(), &create_req(name, password), None, true, true)
+            .unwrap()
+    }
+
+    fn join(&self, name: &str, password: &str, seat: &Seat) -> Joined {
+        Access::Shared(&self.games)
+            .join(&hero(), &join_req(name, password), true, true, seat)
+            .unwrap()
+    }
+
+    fn leases(&self) -> usize {
+        self.rig
+            .link(|l| l.read(|s| s.live_leases_for(&["alice".to_owned()], &["iris".to_owned()])))
+            .unwrap()
+            .len()
+    }
+}
+
+// ---- V-LOBBY-1 ------------------------------------------------------------------------------------------------------
+
+struct Spec {
+    name: String,
+    password: Option<&'static str>,
+    difficulty: i16,
+    flags: u32,
+    level: i16,
+    level_difference: i16,
+    max_players: i16,
+}
+
+fn specs(node: &str) -> Vec<Spec> {
+    let mixes: [(u16, u8); 5] = [
+        (flags::EXPANSION, game_version::WARLOCK),
+        (flags::EXPANSION | flags::HARDCORE, game_version::WARLOCK),
+        (flags::EXPANSION | flags::LADDER, game_version::EXPANSION),
+        (flags::LADDER | flags::HARDCORE, game_version::CLASSIC),
+        (
+            flags::EXPANSION | flags::HARDCORE | flags::LADDER,
+            game_version::WARLOCK,
+        ),
+    ];
+    mixes
+        .iter()
+        .enumerate()
+        .map(|(i, &(character_flags, edition))| Spec {
+            name: format!("{node}-g{i}"),
+            password: (i % 2 == 0).then_some(["alpha", "bravo", "charlie"][i / 2]),
+            difficulty: i16::try_from(i % 3).unwrap(),
+            flags: pack_flags(character_flags, edition, false),
+            level: 10 + i16::try_from(i).unwrap() * 7,
+            level_difference: 3 + i16::try_from(i).unwrap(),
+            max_players: 2 + i16::try_from(i).unwrap(),
+        })
+        .collect()
+}
+
+/// The gateway's `T-GAME-RESERVE` for `spec` on `node_id`.
+fn reserve_for(rig: &Rig, node_id: &str, spec: &Spec) -> i64 {
+    let reserved = rig
+        .link(|l| {
+            l.reserve_game(&ReserveReq {
+                node_id: node_id.to_owned(),
+                name: spec.name.clone(),
+                password: spec.password.map(str::to_owned),
+                difficulty: spec.difficulty,
+                game_flags: i32::try_from(spec.flags).unwrap(),
+                creator_level: spec.level,
+                level_difference: spec.level_difference,
+                max_players: spec.max_players,
+            })
+        })
+        .unwrap();
+    let ReserveOutcome::Reserved { game_uid, .. } = reserved else {
+        panic!("{reserved:?}")
+    };
+    game_uid
+}
+
+/// The node's `GameOpen` for a reserved `spec`.
+fn open_frame(spec: &Spec, game_uid: i64, local_id: u16) -> ControlFrame {
+    ControlFrame::GameOpen(ctl::GameOpen {
+        game_uid: u64::try_from(game_uid).unwrap(),
+        local_id,
+        mgen: 0,
+        name: spec.name.clone(),
+        difficulty: u8::try_from(spec.difficulty).unwrap(),
+        game_flags: spec.flags,
+        creator_level: u8::try_from(spec.level).unwrap(),
+        level_difference: u8::try_from(spec.level_difference).unwrap(),
+        max_players: u8::try_from(spec.max_players).unwrap(),
+    })
+}
+
+/// Reserve and open `spec` on `node` straight in the store, as a gateway and its node would have.
+fn open_spec(rig: &Rig, node: &Node, spec: &Spec, local_id: i32) -> i64 {
+    let game_uid = reserve_for(rig, &node.id, spec);
+    let opened = rig
+        .link(|l| l.open_game(&node.session(), game_uid, local_id))
+        .unwrap();
+    assert_eq!(opened, OpenOutcome::Opened);
+    game_uid
+}
+
+fn lobby_names(games: &Games) -> Vec<String> {
+    let mut names: Vec<String> = games
+        .games
+        .values()
+        .map(|game| game.settings.game_name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_restarted_gateway_rebuilds_three_nodes_of_games_and_checks_passwords_by_digest() {
+    let rig = Rig::new();
+    let mut nodes: Vec<(Node, Conn)> = [
+        ("node-a", 1, 0x11),
+        ("node-b", 2, 0x12),
+        ("node-c", 3, 0x13),
+    ]
+    .into_iter()
+    .map(|(id, gsid, fp)| up(&rig, id, gsid, fp, 1))
+    .collect();
+    let mut expected = Vec::new();
+    for (node, _) in &nodes {
+        for (i, spec) in specs(&node.id).into_iter().enumerate() {
+            let uid = open_spec(&rig, node, &spec, i32::try_from(i).unwrap() + 1);
+            expected.push((uid, node.id.clone(), i32::try_from(i).unwrap() + 1, spec));
+        }
+    }
+    let games = linked_games(&rig);
+    assert_eq!(games.games.len(), 15);
+    for (uid, node_id, local_id, spec) in &expected {
+        let handle = games
+            .handle_of(*uid)
+            .expect("every open game is in the lobby");
+        let game = &games.games[&handle];
+        let link = game.link.as_ref().unwrap();
+        assert_eq!(
+            (link.node_id.as_str(), i32::from(link.local_id)),
+            (node_id.as_str(), *local_id)
+        );
+        assert_eq!(game.settings.game_name, spec.name);
+        assert_eq!(
+            (
+                i16::from(game.difficulty),
+                i16::from(game.level),
+                i16::from(game.settings.level_difference),
+                i16::from(game.settings.max_players)
+            ),
+            (
+                spec.difficulty,
+                spec.level,
+                spec.level_difference,
+                spec.max_players
+            )
+        );
+        let (character_flags, edition) = unpack_flags(i32::try_from(spec.flags).unwrap());
+        assert_eq!((game.flags, game.edition), (character_flags, edition));
+        // The password is the stored digest, never the text.
+        assert_eq!(game.passworded(), spec.password.is_some());
+        assert!(game.settings.password.is_empty());
+        if let Some(password) = spec.password {
+            let stored = rig
+                .link(|l| l.read(|s| s.game(*uid)))
+                .unwrap()
+                .unwrap()
+                .password_digest;
+            assert_eq!(
+                stored.as_deref(),
+                Some(&d2_link::game_password_digest(u64::try_from(*uid).unwrap(), password)[..])
+            );
+            assert!(link.password_matches(password));
+            assert!(!link.password_matches("wrong"));
+            assert!(!link.password_matches(""));
+        } else {
+            assert!(link.password_matches(""));
+            assert!(!link.password_matches("anything"));
+        }
+    }
+    // Joining checks the password against the digest before the mode.
+    let mut mate = hero();
+    mate.flags = flags::EXPANSION;
+    mate.level = 10;
+    let protected = games.find("node-a-g0").unwrap();
+    assert_eq!(games.games[&protected].authorize(&mate, "alpha"), Ok(()));
+    assert_eq!(
+        games.games[&protected].authorize(&mate, "wrong"),
+        Err(result::JOIN_WRONG_PASSWORD)
+    );
+    assert_eq!(
+        games.games[&protected].authorize(&mate, ""),
+        Err(result::JOIN_WRONG_PASSWORD)
+    );
+    let mut games = games;
+    // Only unprotected games a joiner may enter are listed.
+    let mut hardcore = hero();
+    hardcore.flags = flags::EXPANSION | flags::HARDCORE;
+    hardcore.level = 17;
+    let listed = games.list(
+        &hardcore,
+        &mc::GameList {
+            request_id: 1,
+            filter: difficulty::NIGHTMARE,
+            search: String::new(),
+            ..Default::default()
+        },
+    );
+    let mut names: Vec<_> = listed.iter().filter_map(|e| e.game_name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["node-a-g1", "node-b-g1", "node-c-g1"]);
+
+    // The gateway restarts: the same rows rebuild the same lobby.
+    let before = lobby_names(&games);
+    let mut again = linked_games(&rig);
+    assert_eq!(lobby_names(&again), before);
+
+    // R2: node-a restarts with a new boot, so its old games retire and their local ids are free again.
+    let (_, old_conn) = nodes.remove(0);
+    drop(old_conn);
+    rig.secs(11);
+    let mut reborn = Node::new("node-a", 0x11, 2);
+    let (mut conn, _) = reborn.connect(&rig);
+    let (_, verdict) = conn.send(ControlFrame::GamesSnapshot { games: Vec::new() });
+    assert!(matches!(&verdict[..], [ControlFrame::GamesVerdict { entries }] if entries.is_empty()));
+    let fresh = Spec {
+        name: "node-a-reborn".into(),
+        password: Some("delta"),
+        ..specs("node-a").remove(0)
+    };
+    let uid = reserve_for(&rig, &reborn.id, &fresh);
+    conn.send(open_frame(&fresh, uid, 1));
+    again.tick().unwrap();
+    let names = lobby_names(&again);
+    assert_eq!(names.len(), 11, "{names:?}");
+    assert!(names.contains(&"node-a-reborn".to_owned()));
+    assert!(names.iter().all(|name| !name.starts_with("node-a-g")));
+    let handle = again.handle_of(uid).unwrap();
+    assert_eq!(again.games[&handle].link.as_ref().unwrap().local_id, 1);
+    assert!(again.games[&handle].passworded());
+    // The other nodes' games are untouched.
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("node-b-g")).count(),
+        5
+    );
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("node-c-g")).count(),
+        5
+    );
+}
+
+#[test]
+fn a_snapshot_replaces_one_nodes_games_and_keeps_the_population_of_those_that_persist() {
+    let rig = Rig::new();
+    let (node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let first = specs("node-a").remove(1);
+    let uid = open_spec(&rig, &node, &first, 1);
+    let mut games = linked_games(&rig);
+    let handle = games.handle_of(uid).unwrap();
+    // A node's population report reaches the game it numbers.
+    let enter = wire::encode_game_info(1, 1, Membership::Enter, 1, "Iris", "alice", 5, 1);
+    conn.send(ControlFrame::Events {
+        events: vec![LinkEvent {
+            kind: 3,
+            payload: enter,
+        }],
+    });
+    games.tick().unwrap();
+    assert_eq!(games.games[&handle].players, 1);
+    assert_eq!(games.games[&handle].details().players, ["Iris"]);
+    // A reconnect snapshot keeps that population and drops what the hub no longer keeps.
+    let snapshot = |uid: i64, local: u16| ctl::SnapshotGame {
+        game_uid: u64::try_from(uid).unwrap(),
+        local_id: local,
+        mgen: 1,
+        name: first.name.clone(),
+        password_digest: [0; 32],
+        difficulty: u8::try_from(first.difficulty).unwrap(),
+        game_flags: first.flags,
+        creator_level: u8::try_from(first.level).unwrap(),
+        level_difference: u8::try_from(first.level_difference).unwrap(),
+        max_players: u8::try_from(first.max_players).unwrap(),
+        seats: Vec::new(),
+    };
+    let (_, out) = conn.send(ControlFrame::GamesSnapshot {
+        games: vec![snapshot(uid, 1), snapshot(9_999, 2)],
+    });
+    assert_eq!(out.len(), 1);
+    games.tick().unwrap();
+    assert_eq!(games.games.len(), 1);
+    assert_eq!(games.games[&handle].players, 1);
+    // The hub refused the unknown game, so the snapshot event never carried it.
+    assert!(games.handle_of(9_999).is_none());
+    // A close from the node removes it.
+    conn.send(ControlFrame::GameClosed {
+        game_uid: u64::try_from(uid).unwrap(),
+    });
+    games.tick().unwrap();
+    assert!(games.games.is_empty());
+}
+
+// ---- V-LOBBY-2 and V-LOBBY-3 ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_digest() {
+    let w = world();
+    let created = w.create("Arena", "swordfish");
+    assert_eq!((created.result, created.request_id), (result::OK, 41));
+    let request = {
+        let seen = lock(&w.sim.seen);
+        assert_eq!(seen.creates.len(), 1);
+        seen.creates[0].clone()
+    };
+    assert!(
+        request.password_present,
+        "the node learns only that a password exists"
+    );
+    let uid = i64::try_from(request.game_uid).unwrap();
+    let row = w.rig.link(|l| l.read(|s| s.game(uid))).unwrap().unwrap();
+    assert_eq!(row.state, GameState::Open);
+    assert_eq!(row.local_id, Some(i32::from(created.game_token)));
+    assert_eq!(
+        row.password_digest.as_deref(),
+        Some(&d2_link::game_password_digest(request.game_uid, "swordfish")[..])
+    );
+    // The lobby holds the game the node opened, without the password text.
+    let games = lock(&w.games);
+    let handle = games.find("arena").unwrap();
+    assert_eq!(games.games[&handle].settings.description, "arena");
+    assert!(games.games[&handle].passworded());
+    drop(games);
+    // Join checks the digest: the wrong password is refused before any seat or grant exists.
+    let refused = w.join("Arena", "swordfish ", &seat(7));
+    assert_eq!(refused.reply.result, result::JOIN_WRONG_PASSWORD);
+    assert!(refused.endpoint.is_none());
+    assert_eq!(w.leases(), 0);
+    let joined = w.join("Arena", "swordfish", &seat(7));
+    assert_eq!(joined.reply.result, result::OK);
+    // A second create of the same name is refused while the first exists.
+    assert_eq!(w.create("ARENA", "").result, result::GAME_EXISTS);
+}
+
+#[test]
+fn an_unopened_reservation_expires_and_a_late_or_second_open_is_refused() {
+    let rig = Rig::new();
+    let (node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let spec = &specs("node-a")[0];
+    let reserve = || reserve_for(&rig, "node-a", spec);
+    let open_frame = |uid, local_id| open_frame(spec, uid, local_id);
+    let state = |uid: i64| {
+        rig.link(|l| l.read(|s| s.game(uid)))
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    // The unopened reservation lapses at the sweep and becomes aborted.
+    let lapsed = reserve();
+    assert_eq!(state(lapsed), GameState::Reserved);
+    rig.secs(60);
+    rig.hub.sweep().unwrap();
+    assert_eq!(state(lapsed), GameState::Aborted);
+    // A late GameOpen is refused with an abort verdict, and the lobby never hears of it.
+    let (_, out) = conn.send(open_frame(lapsed, 4));
+    assert!(matches!(&out[..], [ControlFrame::GamesVerdict { entries }]
+        if entries[0].verdict == ctl::GameVerdictKind::Abort));
+    assert!(rig.hub.drain_lobby_events().is_empty());
+    // A second GameOpen for the same reservation is refused too, and the first stays open.
+    let live = reserve();
+    let (_, out) = conn.send(open_frame(live, 5));
+    assert!(matches!(&out[..], [ControlFrame::GameOpened { .. }]));
+    let (_, out) = conn.send(open_frame(live, 6));
+    assert!(matches!(&out[..], [ControlFrame::GamesVerdict { entries }]
+        if entries[0].verdict == ctl::GameVerdictKind::Abort));
+    let row = rig.link(|l| l.read(|s| s.game(live))).unwrap().unwrap();
+    assert_eq!((row.state, row.local_id), (GameState::Open, Some(5)));
+    // The lobby follows: one game, opened once.
+    let mut games = linked_games(&rig);
+    assert_eq!(games.games.len(), 1);
+    games.tick().unwrap();
+    assert_eq!(games.games.len(), 1);
+    let _ = node;
+}
+
+#[test]
+fn a_create_the_node_never_confirms_fails_and_leaves_an_expiring_reservation() {
+    let w = world();
+    lock(&w.sim.script).open = false;
+    let started = std::time::Instant::now();
+    let created = w.create("Ghost", "");
+    assert_eq!(created.result, DOWN);
+    assert!(started.elapsed() >= CONTROL_TIMEOUT);
+    let uid = i64::try_from(lock(&w.sim.seen).creates[0].game_uid).unwrap();
+    let state = |uid: i64| {
+        w.rig
+            .link(|l| l.read(|s| s.game(uid)))
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(uid), GameState::Reserved);
+    // Nothing of the failed create stays in the lobby, and its name and owner are free again.
+    assert!(lock(&w.games).games.is_empty());
+    assert!(lock(&w.games).link_creating().next().is_none());
+    w.rig.secs(60);
+    w.rig.hub.sweep().unwrap();
+    assert_eq!(state(uid), GameState::Aborted);
+    lock(&w.sim.script).open = true;
+    assert_eq!(w.create("Ghost", "").result, result::OK);
+}
+
+// ---- the split exchange --------------------------------------------------------------------------------------------
+
+#[test]
+fn a_create_in_flight_never_holds_the_lobby_lock() {
+    let w = world();
+    let (arrived_tx, arrived) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    {
+        let mut script = lock(&w.sim.script);
+        script.arrived = Some(arrived_tx);
+        script.gate = Some(gate);
+    }
+    let games = w.games.clone();
+    let creating = thread::spawn(move || {
+        Access::Shared(&games)
+            .create(&hero(), &create_req("Arena", ""), None, true, true)
+            .unwrap()
+    });
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(10)), Ok("create"));
+    // The node holds its answer; the lobby is free to everyone else, and the name is already claimed.
+    {
+        let mut guard = w
+            .games
+            .try_lock()
+            .expect("the lobby lock is free while the node works");
+        assert!(guard.tick().is_ok());
+        assert_eq!(guard.link_creating().count(), 1);
+        assert!(guard.account_busy("alice").unwrap());
+    }
+    let other = {
+        let mut rival = hero();
+        rival.account = "bob".into();
+        rival.name = "Rival".into();
+        Access::Shared(&w.games)
+            .create(&rival, &create_req("arena", ""), None, true, true)
+            .unwrap()
+    };
+    assert_eq!(other.result, result::GAME_EXISTS);
+    release.send(()).unwrap();
+    assert_eq!(creating.join().unwrap().result, result::OK);
+    assert!(lock(&w.games).link_creating().next().is_none());
+}
+
+#[test]
+fn a_seat_offer_in_flight_never_holds_the_lobby_lock_and_the_seat_counts_meanwhile() {
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    let (arrived_tx, arrived) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    {
+        let mut script = lock(&w.sim.script);
+        script.arrived = Some(arrived_tx);
+        script.gate = Some(gate);
+    }
+    let games = w.games.clone();
+    let joining = thread::spawn(move || {
+        Access::Shared(&games)
+            .join(&hero(), &join_req("Arena", ""), true, true, &seat(7))
+            .unwrap()
+    });
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(10)), Ok("offer"));
+    {
+        let mut guard = w
+            .games
+            .try_lock()
+            .expect("the lobby lock is free while the offer is out");
+        assert!(guard.tick().is_ok());
+        // The seat is reserved for the joiner while the node has not answered.
+        assert!(guard.account_busy("alice").unwrap());
+        let handle = guard.find("arena").unwrap();
+        assert_eq!(guard.games[&handle].pending.len(), 1);
+    }
+    release.send(()).unwrap();
+    assert_eq!(joining.join().unwrap().reply.result, result::OK);
+    // The ticket's seat stays reserved until the vouch lifetime ends.
+    let guard = lock(&w.games);
+    let handle = guard.find("arena").unwrap();
+    assert_eq!(guard.games[&handle].pending.len(), 1);
+}
+
+// ---- tickets --------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_join_mints_a_ticket_the_node_verifies_with_the_lease_it_was_granted() {
+    let w = world();
+    assert_eq!(w.create("Arena", "swordfish").result, result::OK);
+    let joined = w.join("Arena", "swordfish", &seat(7));
+    assert_eq!(joined.reply.result, result::OK);
+    let endpoint = joined.endpoint.expect("the 0xE4 precedes the answer");
+    assert_eq!(endpoint.request_id, 52);
+    assert_eq!(joined.reply.request_id, 52);
+    assert_eq!(
+        endpoint.candidates,
+        vec![
+            format!("{ADVERTISED}:4000")
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+        ]
+    );
+    assert_eq!(endpoint.node_cert_sha256, [0x11; 32]);
+    assert_eq!(endpoint.reach, JoinReach::Direct);
+    assert_eq!(joined.reply.game_token, 1);
+    assert_eq!(endpoint.ticket.len(), 280);
+
+    // The node checks the signature and every binding of its own.
+    let incarnation = w.rig.incarnation();
+    let now = w.rig.hub.hub_unix_ms();
+    let context = VerifyContext::new(
+        d2_tickets::encode_node_id("node-a").unwrap(),
+        [0x11; 32],
+        3,
+        incarnation,
+        now,
+    );
+    let ticket = verify_ticket(&endpoint.ticket, &w.rig.verifier(), &context).unwrap();
+    assert_eq!(ticket.key_id(), w.key);
+    let body = ticket.body();
+    let lease = w.rig.lease(i64::try_from(body.lease_id).unwrap());
+    assert_eq!(body.lease_epoch, u64::try_from(lease.lease_epoch).unwrap());
+    assert_eq!(
+        (lease.state, lease.offer_conn),
+        (LeaseState::Offered, Some(7))
+    );
+    assert_eq!(
+        (
+            lease.account_key.as_str(),
+            lease.character_name.as_str(),
+            lease.owner_node.as_str()
+        ),
+        ("alice", "Iris", "node-a")
+    );
+    assert!(lease.requires_stash);
+    assert_eq!(lease.game_uid, i64::try_from(body.game_uid).unwrap());
+    // The account is spelled one way in the binding, the lease and the ticket.
+    assert!(
+        w.rig
+            .link(|l| l.read(|s| s.binding("alice")))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        body.account_ref,
+        d2_tickets::account_ref_from_key(&lease.account_key)
+    );
+    assert_eq!(body.identity_ref, identity_ref(&USER));
+    assert_eq!(
+        body.identity_ref,
+        d2_tickets::identity_ref_from_user_hash(&USER)
+    );
+    assert_eq!(lease.identity_ref, body.identity_ref.to_vec());
+    assert_eq!(lease.ticket_nonce_hash, body.nonce_hash().to_vec());
+    assert_eq!(body.character_name().unwrap(), "Iris");
+    assert_eq!(body.request_id, 52);
+    assert_eq!((body.hardcore, body.ladder, body.edition), (true, true, 3));
+    assert_eq!(body.incarnation, incarnation);
+    assert_eq!(body.mod_manifest_sha256, [0; 32]);
+    assert_eq!(body.ttl_ms, d2_tickets::TICKET_TTL_MS);
+
+    // The node was offered the same seat with the character and stash it will load.
+    let seen = lock(&w.sim.seen);
+    let [(offer, record)] = &seen.offers[..] else {
+        panic!("one seat offer")
+    };
+    assert_eq!(
+        (
+            offer.lease_id,
+            offer.lease_epoch,
+            offer.game_uid,
+            offer.request_id
+        ),
+        (body.lease_id, body.lease_epoch, body.game_uid, 52)
+    );
+    assert_eq!(
+        (offer.account.as_str(), offer.character.as_str()),
+        ("alice", "Iris")
+    );
+    assert_eq!(offer.ticket_nonce_hash, body.nonce_hash());
+    assert_eq!(
+        (offer.account_ref, offer.identity_ref),
+        (body.account_ref, body.identity_ref)
+    );
+    assert!(offer.requires_stash);
+    assert_eq!(offer.edition, 3);
+    assert_eq!(
+        offer.mode_flags,
+        d2_tickets::FLAG_HARDCORE | d2_tickets::FLAG_LADDER
+    );
+    assert_eq!(record.char_rev, 37);
+    assert_eq!(record.char_image, image(b"Iris", 5));
+    assert_eq!(
+        record.char_sha256,
+        crate::native::sha256::sha256(&record.char_image)
+    );
+    let stash = record.stash.as_ref().unwrap();
+    assert_eq!(stash.0, 2);
+    assert_eq!(stash.2, stash_image(1));
+    assert_eq!(stash.1, crate::native::sha256::sha256(&stash.2));
+    assert!(offer.offer_expires_hub_ms > now);
+}
+
+#[test]
+fn a_retry_on_the_same_connection_replaces_its_unclaimed_offer() {
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    // Past the startup window, where a revoked offer would hold its scopes (R5.2).
+    w.rig.secs(130);
+    lock(&w.sim.script).ack = false;
+    let refused = w.join("Arena", "", &seat(7));
+    assert_eq!(refused.reply.result, DOWN);
+    assert!(refused.endpoint.is_none());
+    // The seat reservation is rolled back; the unacknowledged lease stays only until a retry or its expiry.
+    assert!(!lock(&w.games).account_busy("alice").unwrap());
+    let first = lock(&w.sim.seen).offers[0].0.lease_id;
+    lock(&w.sim.script).ack = true;
+    let joined = w.join("Arena", "", &seat(7));
+    assert_eq!(joined.reply.result, result::OK);
+    assert_eq!(
+        w.rig.lease(i64::try_from(first).unwrap()).state,
+        LeaseState::Revoked
+    );
+}
+
+#[test]
+fn tickets_are_refused_without_an_identity_an_acknowledged_key_or_a_live_node() {
+    // No verified identity on the connection: nothing is granted.
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    let anonymous = Seat {
+        identity: None,
+        conn: Some(7),
+    };
+    let refused = w.join("Arena", "", &anonymous);
+    assert_eq!(refused.reply.result, result::LOGON_FAILED);
+    assert!(refused.endpoint.is_none());
+    assert_eq!(w.leases(), 0);
+    assert!(lock(&w.sim.seen).offers.is_empty());
+    assert!(
+        lock(&w.games)
+            .games
+            .values()
+            .all(|game| game.pending.is_empty())
+    );
+
+    // A newly active key the node has not acknowledged cannot sign for it.
+    let next = w.rig.rotate_key();
+    assert_ne!(next, w.key);
+    let refused = w.join("Arena", "", &seat(7));
+    assert_eq!(refused.reply.result, DOWN);
+    assert_eq!(w.leases(), 0);
+    // Nor can a game be created there.
+    assert_eq!(w.create("Second", "").result, DOWN);
+
+    // A node that is gone offers nothing, and a join of its game fails without a grant.
+    let mut w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    let conn = w.sim.finish();
+    drop(conn);
+    let refused = Access::Shared(&w.games)
+        .join(&hero(), &join_req("Arena", ""), true, true, &seat(7))
+        .unwrap();
+    assert_eq!(refused.reply.result, DOWN);
+    assert_eq!(w.leases(), 0);
+    let listed = Access::Shared(&w.games)
+        .list(
+            &hero(),
+            &mc::GameList {
+                request_id: 3,
+                filter: difficulty::NORMAL,
+                search: String::new(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "only the list terminator remains: {listed:?}"
+    );
+    let _ = w.node;
+}
+
+#[test]
+fn a_join_needs_a_quic_lobby_a_known_game_and_a_character_nobody_holds() {
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    // A TCP lobby cannot receive a ticket.
+    let plain = Access::Shared(&w.games)
+        .join(&hero(), &join_req("Arena", ""), true, false, &seat(7))
+        .unwrap();
+    assert_eq!(plain.reply.result, DOWN);
+    // An unknown game name is simply absent.
+    assert_eq!(
+        w.join("Nowhere", "", &seat(7)).reply.result,
+        result::JOIN_NO_SUCH_GAME
+    );
+    // The same owner joining twice from two connections is a conflict, not a second lease.
+    assert_eq!(w.join("Arena", "", &seat(7)).reply.result, result::OK);
+    assert_eq!(
+        w.join("Arena", "", &seat(8)).reply.result,
+        result::LOGON_FAILED,
+        "another connection cannot take the seat the first one holds"
+    );
+    let mut alias = hero();
+    alias.account = "other".into();
+    let clash = Access::Shared(&w.games)
+        .join(&alias, &join_req("Arena", ""), true, true, &seat(9))
+        .unwrap();
+    assert_eq!(
+        clash.reply.result,
+        result::LOGON_FAILED,
+        "the character name is held"
+    );
+}
+
+#[test]
+fn tickets_carry_the_hub_manifest_digest_and_incarnation() {
+    let rig = Rig::with(crate::realm::link::HubConfig {
+        expected_manifest: Some([0x5a; 32]),
+        ..Default::default()
+    });
+    assert_eq!(rig.hub.manifest_digest(), [0x5a; 32]);
+    assert_eq!(Rig::new().hub.manifest_digest(), [0; 32]);
+    assert_eq!(rig.hub.incarnation().unwrap(), rig.incarnation());
+}

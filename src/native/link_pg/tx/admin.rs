@@ -181,6 +181,14 @@ pub(crate) enum BindOutcome {
     BoundToAnother,
 }
 
+fn canonical_key(account_key: &str) -> TxResult<()> {
+    if super::lease::account_key_ok(account_key) {
+        Ok(())
+    } else {
+        Err(TxError::Invalid("account key is not canonical"))
+    }
+}
+
 /// T-BIND at an authenticated gateway login (D13-A).
 pub(crate) fn t_bind(
     s: &mut dyn LinkStore,
@@ -188,6 +196,7 @@ pub(crate) fn t_bind(
     account_key: &str,
     user_hash: [u8; 32],
 ) -> TxResult<BindOutcome> {
+    canonical_key(account_key)?;
     match s.binding(account_key)? {
         Some(b) if b.user_hash == user_hash => Ok(BindOutcome::AlreadyBound),
         Some(_) => Ok(BindOutcome::BoundToAnother),
@@ -212,6 +221,7 @@ pub(crate) fn t_unbind(
     ctx: &mut Ctx<'_>,
     account_key: &str,
 ) -> TxResult<bool> {
+    canonical_key(account_key)?;
     if s.binding(account_key)?.is_none() {
         return Ok(false);
     }

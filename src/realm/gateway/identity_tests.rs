@@ -45,6 +45,7 @@ impl Gateway {
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
             store_addr: service.address(),
             claims: service.claims(),
+            link_hub: None,
             game_port: NonZeroU16::new(4000).unwrap(),
             realm: REALM.into(),
             advertise: Vec::new(),

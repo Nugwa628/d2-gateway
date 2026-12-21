@@ -150,16 +150,9 @@ pub(crate) fn identity_ref(user_hash: &[u8; 32]) -> Id16 {
     digest[..16].try_into().unwrap()
 }
 
-/// `SHA-256("d2link/gpw\0" || game_uid || password)`: the stored lobby password check.
-pub(crate) fn password_digest(game_uid: i64, password: &[u8]) -> [u8; 32] {
-    sha256(
-        &[
-            b"d2link/gpw\0".as_slice(),
-            &game_uid.to_be_bytes(),
-            password,
-        ]
-        .concat(),
-    )
+/// The stored lobby password check: one definition with the gateway's join check, `d2_link::game_password_digest`.
+pub(crate) fn password_digest(game_uid: i64, password: &str) -> [u8; 32] {
+    d2_link::game_password_digest(u64::try_from(game_uid).unwrap_or_default(), password)
 }
 
 /// End a lease and free its fences in one step. `state` is the terminal lease state.
@@ -225,12 +218,16 @@ mod tests {
         let a = identity_ref(&[1; 32]);
         let b = identity_ref(&[2; 32]);
         assert_ne!(a, b);
-        assert_ne!(password_digest(1, b"pw"), password_digest(2, b"pw"));
-        assert_ne!(password_digest(1, b"pw"), password_digest(1, b"pw2"));
+        assert_ne!(password_digest(1, "pw"), password_digest(2, "pw"));
+        assert_ne!(password_digest(1, "pw"), password_digest(1, "pw2"));
         // The u64 game id keeps adjacent id/password splits apart.
         assert_ne!(
-            password_digest(0x0102, b"\x03pw"),
-            password_digest(0x0001_0203, b"pw")
+            password_digest(0x0102, "\x03pw"),
+            password_digest(0x0001_0203, "pw")
+        );
+        assert_eq!(
+            password_digest(7, "pw"),
+            d2_link::game_password_digest(7, "pw")
         );
     }
 

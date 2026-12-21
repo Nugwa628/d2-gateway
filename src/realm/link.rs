@@ -1,6 +1,6 @@
 //! The multi-node link hub: the `d2-node/1` session protocol over the `d2link` transactions, keys and admin commands.
-// P2-L5 connects the gateway lobby and the grant path to the hub.
-#![allow(dead_code, unused_imports)]
+// The node endpoint is the hub's only caller outside the gateway lobby, and it is a quic feature.
+#![cfg_attr(not(feature = "quic"), allow(dead_code))]
 
 pub(crate) mod cli;
 mod convert;
@@ -10,8 +10,12 @@ mod hub;
 mod keys;
 mod session;
 #[cfg(test)]
+pub(crate) mod testkit;
+#[cfg(test)]
 mod tests;
 
-pub(crate) use hub::{HubConfig, LinkHub, LobbyEvent, OnlineNode, SojTerms};
-pub(crate) use keys::Keys;
+#[cfg(any(test, feature = "quic"))]
+pub(crate) use hub::HubConfig;
+pub(crate) use hub::{LinkHub, LobbyEvent, OnlineNode};
+#[cfg(test)]
 pub(crate) use session::{Close, Flow, Handler, Inbox, Outbound};

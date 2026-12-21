@@ -1,0 +1,1055 @@
+//! Link mode: the lobby is rebuilt from `d2link.games` and the node reports, a game is created by reserving
+//! its `game_uid` first, and a join is a `T-GRANT`, a `SeatOffer` and a signed ticket. Nothing that waits
+//! on a node holds the `Games` mutex: each exchange locks to plan, runs unlocked, then locks to commit.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Mutex,
+    thread,
+    time::Instant,
+};
+
+use d2_bnet::{
+    mcp_client::{self as mc, char_flags as flags, difficulty},
+    mcp_server::{self as ms, result},
+    wire::Ipv4,
+};
+use d2_link::{
+    SeatRecord,
+    control::{CreateGameRequest, LinkEvent, SeatOffer},
+};
+use d2_realm::control::{GsControl, GsEndpoint};
+use d2_save::d2r::game_version;
+use d2_tickets::{
+    FLAG_HARDCORE, FLAG_LADDER, TICKET_TTL_MS, TicketBody, account_ref_from_key,
+    encode_character_name, encode_node_id, generate_nonce, identity_ref_from_user_hash, nonce_hash,
+};
+use d2_transport::JoinReach;
+use subtle::ConstantTimeEq;
+
+use super::{
+    CONTROL_POLL, CONTROL_TIMEOUT, DOWN, Decision, Game, Games, Joined, Selected, address_allowed,
+    conflicts, create_request,
+};
+use crate::{
+    native::{
+        Reply,
+        link_pg::{
+            model::{self, GameState, Lease},
+            tx::{
+                games::{ReserveOutcome, ReserveReq, SnapshotEntry},
+                lease::{GrantOutcome, GrantReq, Unavailable},
+            },
+        },
+        sha256::sha256,
+    },
+    realm::{
+        RealmIdentity, VOUCH_LIFETIME,
+        gateway::{bncs::VerifiedIdentity, lock_games},
+        link::{LinkHub, LobbyEvent, OnlineNode},
+    },
+};
+
+/// The lobby flags a node echoes: the character flags that decide who may join, then the edition.
+const FLAG_MASK: u16 = flags::HARDCORE | flags::LADDER | flags::EXPANSION;
+const EDITION_SHIFT: u32 = 16;
+/// Set when the creator asked for terror zones (a Native34 `0xE3` create).
+const GAME_FLAG_TERROR: u32 = 1 << 24;
+const MAX_ENDPOINT_CANDIDATES: usize = 4;
+const MAX_HANDLE: u16 = u16::MAX - 1;
+
+pub(super) fn pack_flags(character_flags: u16, edition: u8, terror: bool) -> u32 {
+    u32::from(character_flags & FLAG_MASK)
+        | u32::from(edition) << EDITION_SHIFT
+        | if terror { GAME_FLAG_TERROR } else { 0 }
+}
+
+pub(super) fn unpack_flags(game_flags: i32) -> (u16, u8) {
+    let bits = u32::try_from(game_flags).unwrap_or_default();
+    (
+        u16::try_from(bits & u32::from(FLAG_MASK)).unwrap_or_default(),
+        u8::try_from((bits >> EDITION_SHIFT) & 0xff).unwrap_or_default(),
+    )
+}
+
+fn uid(game_uid: i64) -> u64 {
+    u64::try_from(game_uid).unwrap_or_default()
+}
+
+/// The stash suffix the realm keys use for a character's edition and mode (`e1:hcl`, `e2:sc`, `scl`, ...).
+fn stash_mode(edition: u8, character_flags: u16) -> String {
+    let hardcore = character_flags & flags::HARDCORE != 0;
+    let ladder = character_flags & flags::LADDER != 0;
+    let mode = match (hardcore, ladder) {
+        (false, false) => "sc",
+        (true, false) => "hc",
+        (false, true) => "scl",
+        (true, true) => "hcl",
+    };
+    match edition {
+        game_version::CLASSIC => format!("e1:{mode}"),
+        game_version::EXPANSION => format!("e2:{mode}"),
+        _ => mode.to_owned(),
+    }
+}
+
+/// A node's published endpoint when the operator allows every candidate; the same rule as a TCP host's.
+fn usable_candidates(endpoint: &GsEndpoint, advertised: &[IpAddr]) -> Option<Vec<SocketAddr>> {
+    (!endpoint.candidates.is_empty()
+        && endpoint.candidates.len() <= MAX_ENDPOINT_CANDIDATES
+        && endpoint
+            .candidates
+            .iter()
+            .all(|addr| addr.port() != 0 && address_allowed(advertised, addr.ip())))
+    .then(|| endpoint.candidates.clone())
+}
+
+/// What the lobby remembers of a link-mode game besides its settings.
+pub(super) struct LinkGame {
+    game_uid: i64,
+    pub(super) node_id: String,
+    pub(super) local_id: u16,
+    digest: Option<[u8; 32]>,
+}
+
+impl LinkGame {
+    pub(super) fn passworded(&self) -> bool {
+        self.digest.is_some()
+    }
+
+    /// The join password is checked by recomputing the stored digest; a game without one takes none.
+    pub(super) fn password_matches(&self, password: &str) -> bool {
+        match &self.digest {
+            None => password.is_empty(),
+            Some(stored) => {
+                let given = d2_link::game_password_digest(uid(self.game_uid), password);
+                stored.ct_eq(&given).into()
+            }
+        }
+    }
+}
+
+struct Creating {
+    name: String,
+    owner: RealmIdentity,
+}
+
+/// The hub the lobby follows, and what the lobby has in flight toward it.
+pub(super) struct LinkState {
+    hub: LinkHub,
+    loaded: bool,
+    next_request: u16,
+    creating: Vec<Creating>,
+}
+
+impl LinkState {
+    fn new(hub: LinkHub) -> Self {
+        Self {
+            hub,
+            loaded: false,
+            next_request: 0,
+            creating: Vec::new(),
+        }
+    }
+
+    fn request_id(&mut self) -> u16 {
+        self.next_request = self.next_request.wrapping_add(1).max(1);
+        self.next_request
+    }
+}
+
+/// One game as `d2link.games` and a node's snapshot describe it.
+struct Meta {
+    game_uid: i64,
+    node_id: String,
+    local_id: u16,
+    name: String,
+    digest: Option<[u8; 32]>,
+    difficulty: u8,
+    game_flags: i32,
+    creator_level: u8,
+    level_difference: u8,
+    max_players: u8,
+}
+
+impl Meta {
+    fn of_row(row: &model::Game) -> Option<Self> {
+        Some(Self {
+            game_uid: row.game_uid,
+            node_id: row.node_id.clone(),
+            local_id: u16::try_from(row.local_id?).ok()?,
+            name: row.name.clone(),
+            digest: digest(row.password_digest.as_deref())?,
+            difficulty: u8::try_from(row.difficulty).ok()?,
+            game_flags: row.game_flags,
+            creator_level: u8::try_from(row.creator_level).ok()?,
+            level_difference: u8::try_from(row.level_difference).ok()?,
+            max_players: u8::try_from(row.max_players).ok()?,
+        })
+    }
+
+    fn of_entry(node_id: &str, entry: &SnapshotEntry) -> Option<Self> {
+        Some(Self {
+            game_uid: entry.game_uid,
+            node_id: node_id.to_owned(),
+            local_id: u16::try_from(entry.local_id).ok()?,
+            name: entry.name.clone(),
+            digest: digest(entry.password_digest.as_deref())?,
+            difficulty: u8::try_from(entry.difficulty).ok()?,
+            game_flags: entry.game_flags,
+            creator_level: u8::try_from(entry.creator_level).ok()?,
+            level_difference: u8::try_from(entry.level_difference).ok()?,
+            max_players: u8::try_from(entry.max_players).ok()?,
+        })
+    }
+
+    fn lobby_game(self, description: String) -> Option<Game> {
+        let (character_flags, edition) = unpack_flags(self.game_flags);
+        let wire_difficulty = match self.difficulty {
+            0 => difficulty::NORMAL,
+            1 => difficulty::NIGHTMARE,
+            2 => difficulty::HELL,
+            _ => return None,
+        };
+        Some(Game {
+            gsid: 0,
+            ip: Ipv4Addr::UNSPECIFIED,
+            settings: mc::CreateGame {
+                request_id: 0,
+                difficulty: wire_difficulty,
+                unknown: 1,
+                level_difference: self.level_difference,
+                max_players: self.max_players,
+                game_name: self.name,
+                password: String::new(),
+                description,
+            },
+            flags: character_flags,
+            edition,
+            difficulty: self.difficulty,
+            level: self.creator_level,
+            created: Instant::now(),
+            players: 0,
+            members: Vec::new(),
+            pending: Vec::new(),
+            last_event: 0,
+            link: Some(LinkGame {
+                game_uid: self.game_uid,
+                node_id: self.node_id,
+                local_id: self.local_id,
+                digest: self.digest,
+            }),
+        })
+    }
+}
+
+/// `None` is a malformed digest; `Some(None)` is a game without a password.
+fn digest(stored: Option<&[u8]>) -> Option<Option<[u8; 32]>> {
+    match stored {
+        None => Some(None),
+        Some(bytes) => Some(Some(bytes.try_into().ok()?)),
+    }
+}
+
+fn other(error: impl ToString) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+impl Games {
+    /// Follow `hub`: the lobby is rebuilt from `d2link.games` now and kept current from the node reports.
+    pub(in crate::realm::gateway) fn attach_link(&mut self, hub: LinkHub) -> io::Result<()> {
+        self.link = Some(LinkState::new(hub));
+        self.link_tick()
+    }
+
+    pub(in crate::realm::gateway) fn is_linked(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn hub(&self) -> Option<LinkHub> {
+        self.link.as_ref().map(|link| link.hub.clone())
+    }
+
+    /// Resync after a failed read, apply the nodes' reports in order, and drop expired seat reservations.
+    pub(super) fn link_tick(&mut self) -> io::Result<()> {
+        let Some(hub) = self.hub() else {
+            return Ok(());
+        };
+        if self.link.as_ref().is_some_and(|link| !link.loaded) {
+            self.rebuild(&hub)?;
+        }
+        for event in hub.drain_lobby_events() {
+            self.apply(&hub, event);
+        }
+        let now = Instant::now();
+        for game in self.games.values_mut() {
+            game.pending
+                .retain(|(_, expires)| expires.is_none_or(|expires| now < expires));
+        }
+        Ok(())
+    }
+
+    /// The lobby is exactly the open games of `d2link.games`, each node's population kept where the game persists.
+    fn rebuild(&mut self, hub: &LinkHub) -> io::Result<()> {
+        let rows = hub.open_games().map_err(other)?;
+        let mut by_node: BTreeMap<String, Vec<Meta>> = self
+            .games
+            .values()
+            .filter_map(|game| game.link.as_ref())
+            .map(|link| (link.node_id.clone(), Vec::new()))
+            .collect();
+        for meta in rows.iter().filter_map(Meta::of_row) {
+            by_node.entry(meta.node_id.clone()).or_default().push(meta);
+        }
+        for (node_id, metas) in by_node {
+            self.replace_node(&node_id, metas);
+        }
+        if let Some(link) = self.link.as_mut() {
+            link.loaded = true;
+        }
+        Ok(())
+    }
+
+    /// Make `metas` the whole of `node_id`'s lobby: games that persist keep their population and handle, the rest retire.
+    fn replace_node(&mut self, node_id: &str, metas: Vec<Meta>) {
+        let mut old: BTreeMap<i64, (u16, Game)> = BTreeMap::new();
+        let handles: Vec<u16> = self
+            .games
+            .iter()
+            .filter(|(_, game)| game.link.as_ref().is_some_and(|l| l.node_id == node_id))
+            .map(|(&handle, _)| handle)
+            .collect();
+        for handle in handles {
+            if let Some(game) = self.games.remove(&handle)
+                && let Some(link) = &game.link
+            {
+                old.insert(link.game_uid, (handle, game));
+            }
+        }
+        let mut fresh = Vec::new();
+        for meta in metas {
+            match old.remove(&meta.game_uid) {
+                Some((handle, kept)) => {
+                    let description = kept.settings.description.clone();
+                    if let Some(mut game) = meta.lobby_game(description) {
+                        game.created = kept.created;
+                        game.players = kept.players;
+                        game.members = kept.members;
+                        game.pending = kept.pending;
+                        game.last_event = kept.last_event;
+                        self.games.insert(handle, game);
+                    }
+                }
+                None => fresh.push(meta),
+            }
+        }
+        for meta in fresh {
+            self.insert_new(meta, String::new());
+        }
+    }
+
+    pub(super) fn handle_of(&self, game_uid: i64) -> Option<u16> {
+        self.games.iter().find_map(|(&handle, game)| {
+            game.link
+                .as_ref()
+                .is_some_and(|link| link.game_uid == game_uid)
+                .then_some(handle)
+        })
+    }
+
+    fn handle_at(&self, node_id: &str, local_id: u16) -> Option<u16> {
+        self.games.iter().find_map(|(&handle, game)| {
+            game.link
+                .as_ref()
+                .is_some_and(|link| link.node_id == node_id && link.local_id == local_id)
+                .then_some(handle)
+        })
+    }
+
+    /// A node's own game id when it is free in the lobby, otherwise the lowest free one.
+    fn free_handle(&self, local_id: u16) -> Option<u16> {
+        let free = |handle: &u16| !self.games.contains_key(handle);
+        Some(local_id)
+            .filter(|handle| (1..=MAX_HANDLE).contains(handle) && free(handle))
+            .or_else(|| (1..=MAX_HANDLE).find(free))
+    }
+
+    fn insert_new(&mut self, meta: Meta, description: String) -> Option<u16> {
+        if let Some(handle) = self.handle_of(meta.game_uid) {
+            return Some(handle);
+        }
+        let handle = self.free_handle(meta.local_id)?;
+        let game = meta.lobby_game(description)?;
+        self.games.insert(handle, game);
+        Some(handle)
+    }
+
+    /// The game row `game_uid` as `d2link.games` holds it open.
+    fn open_row(hub: &LinkHub, game_uid: i64) -> io::Result<Option<Meta>> {
+        Ok(hub
+            .open_games()
+            .map_err(other)?
+            .iter()
+            .filter(|row| row.game_uid == game_uid && row.state == GameState::Open)
+            .find_map(Meta::of_row))
+    }
+
+    fn apply(&mut self, hub: &LinkHub, event: LobbyEvent) {
+        match event {
+            LobbyEvent::Snapshot { node_id, games, .. } => {
+                let metas = games
+                    .iter()
+                    .filter_map(|entry| Meta::of_entry(&node_id, entry))
+                    .collect();
+                self.replace_node(&node_id, metas);
+            }
+            LobbyEvent::GameOpened { game_uid, .. } => {
+                if self.handle_of(game_uid).is_none() {
+                    match Self::open_row(hub, game_uid) {
+                        Ok(Some(meta)) => {
+                            self.insert_new(meta, String::new());
+                        }
+                        Ok(None) => {}
+                        // The next tick rebuilds from the store, which is the whole truth.
+                        Err(_) => self.mark_unloaded(),
+                    }
+                }
+            }
+            LobbyEvent::GameClosed { game_uid, .. } | LobbyEvent::GameAborted { game_uid, .. } => {
+                if let Some(handle) = self.handle_of(game_uid) {
+                    self.games.remove(&handle);
+                }
+            }
+            LobbyEvent::NodeDisconnected { .. } => {}
+            LobbyEvent::RawEvents {
+                node_id, events, ..
+            } => {
+                for LinkEvent { payload, .. } in events {
+                    self.node_event(&node_id, &payload);
+                }
+            }
+        }
+    }
+
+    fn mark_unloaded(&mut self) {
+        if let Some(link) = self.link.as_mut() {
+            link.loaded = false;
+        }
+    }
+
+    /// A population update or close from a node, for the game that node numbers `gameid`.
+    fn node_event(&mut self, node_id: &str, frame: &[u8]) {
+        let Some((packet, id)) = self.game_event(frame) else {
+            return;
+        };
+        let Some(handle) = self.handle_at(node_id, id) else {
+            return;
+        };
+        let Some(game) = self.games.get_mut(&handle) else {
+            return;
+        };
+        if packet.seqno <= game.last_event {
+            return;
+        }
+        if matches!(packet.body, GsControl::CloseGame { .. }) {
+            self.games.remove(&handle);
+        } else if game.update(packet.body) {
+            game.last_event = packet.seqno;
+        }
+    }
+
+    /// The nodes whose games the lobby may offer: online, with an endpoint the operator allows.
+    pub(super) fn reachable_nodes(&self) -> Option<BTreeSet<String>> {
+        let link = self.link.as_ref()?;
+        Some(
+            link.hub
+                .online_nodes()
+                .into_iter()
+                .filter(|node| usable_candidates(&node.endpoint, &self.advertised).is_some())
+                .map(|node| node.node_id)
+                .collect(),
+        )
+    }
+
+    pub(super) fn offered(game: &Game, reachable: Option<&BTreeSet<String>>) -> bool {
+        match (&game.link, reachable) {
+            (Some(link), Some(nodes)) => nodes.contains(&link.node_id),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    pub(super) fn link_creating(&self) -> impl Iterator<Item = &RealmIdentity> {
+        self.link
+            .iter()
+            .flat_map(|link| link.creating.iter().map(|creating| &creating.owner))
+    }
+
+    // ---- create ----------------------------------------------------------------------------------------------------
+
+    /// Nodes that can take a new game, least loaded first: online, with the active key acknowledged and room for a seat.
+    fn create_targets(&self, hub: &LinkHub) -> Vec<OnlineNode> {
+        let Some(key_id) = hub.active_signing_key() else {
+            return Vec::new();
+        };
+        let mut load: BTreeMap<&str, usize> = BTreeMap::new();
+        for game in self.games.values() {
+            if let Some(link) = &game.link {
+                *load.entry(&link.node_id).or_default() +=
+                    usize::from(game.players) + game.pending.len();
+            }
+        }
+        let mut nodes: Vec<(usize, OnlineNode)> = hub
+            .online_nodes()
+            .into_iter()
+            .filter(|node| node.acked_key_ids.contains(&key_id))
+            .filter(|node| usable_candidates(&node.endpoint, &self.advertised).is_some())
+            .map(|node| (load.get(node.node_id.as_str()).copied().unwrap_or(0), node))
+            .filter(|(used, node)| *used < usize::from(node.max_seats))
+            .collect();
+        nodes.sort_by(|a, b| (a.0, &a.1.node_id).cmp(&(b.0, &b.1.node_id)));
+        nodes.into_iter().map(|(_, node)| node).collect()
+    }
+
+    fn create_begin(
+        &mut self,
+        selected: &Selected,
+        request: &mc::CreateGame,
+        choice: Option<bool>,
+        rotw_allowed: bool,
+    ) -> Decision<CreatePlan> {
+        let (difficulty, _) =
+            create_request(self.namespace, selected, request, choice, rotw_allowed)?;
+        self.tick().map_err(|_| DOWN)?;
+        let hub = self.hub().ok_or(DOWN)?;
+        let name_key = request.game_name.to_ascii_lowercase();
+        let creating = self
+            .link
+            .as_ref()
+            .is_some_and(|link| link.creating.iter().any(|c| c.name == name_key));
+        if creating || self.find(&request.game_name).is_some() {
+            return Err(result::GAME_EXISTS);
+        }
+        let owner = selected.identity();
+        if self.owners().any(|who| conflicts(who, &owner)) {
+            return Err(result::LOGON_FAILED);
+        }
+        let nodes = self.create_targets(&hub);
+        if nodes.is_empty() {
+            return Err(DOWN);
+        }
+        let link = self.link.as_mut().ok_or(DOWN)?;
+        let request_id = link.request_id();
+        link.creating.push(Creating {
+            name: name_key.clone(),
+            owner,
+        });
+        let password = (!request.password.is_empty()).then(|| request.password.clone());
+        Ok(CreatePlan {
+            hub,
+            name_key,
+            description: request.description.clone(),
+            request_id,
+            nodes,
+            reserve: ReserveReq {
+                node_id: String::new(),
+                name: request.game_name.clone(),
+                password,
+                difficulty: i16::from(difficulty),
+                game_flags: i32::try_from(pack_flags(
+                    selected.flags,
+                    selected.edition,
+                    choice == Some(true),
+                ))
+                .unwrap_or_default(),
+                creator_level: i16::from(selected.level),
+                level_difference: i16::from(request.level_difference),
+                max_players: i16::from(request.max_players),
+            },
+        })
+    }
+
+    /// The reserved game is in the lobby once the node confirmed it; the in-flight name and owner are released either way.
+    fn create_commit(&mut self, plan: &CreatePlan, ran: Decision<i64>) -> Decision<u16> {
+        if let Some(link) = self.link.as_mut() {
+            link.creating.retain(|c| c.name != plan.name_key);
+        }
+        let game_uid = ran?;
+        self.tick().map_err(|_| DOWN)?;
+        let handle = match self.handle_of(game_uid) {
+            Some(handle) => handle,
+            None => {
+                let meta = Self::open_row(&plan.hub, game_uid)
+                    .map_err(|_| DOWN)?
+                    .ok_or(DOWN)?;
+                self.insert_new(meta, plan.description.clone())
+                    .ok_or(DOWN)?
+            }
+        };
+        let game = self.games.get_mut(&handle).ok_or(DOWN)?;
+        game.settings.description.clone_from(&plan.description);
+        game.link.as_ref().map(|link| link.local_id).ok_or(DOWN)
+    }
+
+    // ---- join ------------------------------------------------------------------------------------------------------
+
+    fn check_link_seat(&self, id: u16, owner: &RealmIdentity) -> Decision<()> {
+        let mut refresh = false;
+        for (&other, game) in &self.games {
+            if game
+                .members
+                .iter()
+                .any(|member| conflicts(&member.owner, owner))
+            {
+                return Err(result::LOGON_FAILED);
+            }
+            for (who, _) in &game.pending {
+                if conflicts(who, owner) {
+                    // Only the exact owner may renew its own unanswered offer to the same game.
+                    if other != id || who != owner {
+                        return Err(result::LOGON_FAILED);
+                    }
+                    refresh = true;
+                }
+            }
+        }
+        if self.link_creating().any(|who| conflicts(who, owner)) {
+            return Err(result::LOGON_FAILED);
+        }
+        if !refresh && self.games[&id].full() {
+            return Err(result::JOIN_GAME_FULL);
+        }
+        Ok(())
+    }
+
+    fn join_begin(
+        &mut self,
+        selected: &Selected,
+        request: &mc::JoinGame,
+        rotw_allowed: bool,
+        seat: &Seat,
+    ) -> Decision<JoinPlan> {
+        self.tick().map_err(|_| DOWN)?;
+        let hub = self.hub().ok_or(DOWN)?;
+        let handle = self
+            .find(&request.game_name)
+            .ok_or(result::JOIN_NO_SUCH_GAME)?;
+        let game = &self.games[&handle];
+        let link = game.link.as_ref().ok_or(result::JOIN_NO_SUCH_GAME)?;
+        if !rotw_allowed
+            && (selected.edition == game_version::WARLOCK || game.edition == game_version::WARLOCK)
+        {
+            return Err(result::LOGON_FAILED);
+        }
+        game.authorize(selected, &request.password)?;
+        let owner = selected.identity();
+        self.check_link_seat(handle, &owner)?;
+        // A ticket names the verified Battle.net identity of this very connection.
+        let identity = seat.identity.ok_or(result::LOGON_FAILED)?;
+        let key_id = hub.active_signing_key().ok_or(DOWN)?;
+        let node = hub.online_node(&link.node_id).ok_or(DOWN)?;
+        if !node.acked_key_ids.contains(&key_id) {
+            return Err(DOWN);
+        }
+        let candidates = usable_candidates(&node.endpoint, &self.advertised).ok_or(DOWN)?;
+        let plan = JoinPlan {
+            hub,
+            request_id: request.request_id,
+            handle,
+            owner: owner.clone(),
+            game_uid: link.game_uid,
+            local_id: link.local_id,
+            edition: game.edition,
+            character_flags: game.flags,
+            key_id,
+            node,
+            candidates,
+            identity,
+        };
+        // The seat counts against the game while the offer is in flight.
+        self.games
+            .get_mut(&handle)
+            .ok_or(result::JOIN_NO_SUCH_GAME)?
+            .reserve(owner, Some(Instant::now() + VOUCH_LIFETIME));
+        Ok(plan)
+    }
+
+    fn join_commit(&mut self, plan: &JoinPlan, ticket: Decision<Vec<u8>>) -> Decision<Joined> {
+        let outcome = ticket.and_then(|ticket| {
+            self.tick().map_err(|_| DOWN)?;
+            self.games
+                .contains_key(&plan.handle)
+                .then_some(ticket)
+                .ok_or(result::JOIN_NO_SUCH_GAME)
+        });
+        if outcome.is_err()
+            && let Some(game) = self.games.get_mut(&plan.handle)
+        {
+            game.pending.retain(|(who, _)| *who != plan.owner);
+        }
+        outcome.map(|ticket| plan.answer(ticket))
+    }
+}
+
+struct CreatePlan {
+    hub: LinkHub,
+    name_key: String,
+    description: String,
+    request_id: u16,
+    nodes: Vec<OnlineNode>,
+    reserve: ReserveReq,
+}
+
+impl CreatePlan {
+    /// Reserve the `game_uid`, ask the node to create it, and wait for the node's `GameOpen` to commit; no lock is held.
+    fn run(&self) -> Decision<i64> {
+        for node in &self.nodes {
+            let reserved = self.hub.link().with(|l| {
+                l.reserve_game(&ReserveReq {
+                    node_id: node.node_id.clone(),
+                    ..self.reserve.clone()
+                })
+            });
+            let game_uid = match reserved {
+                Ok(ReserveOutcome::Reserved { game_uid, .. }) => game_uid,
+                Ok(ReserveOutcome::NodeUnavailable) => continue,
+                Err(_) => return Err(DOWN),
+            };
+            let payload = CreateGameRequest {
+                game_uid: uid(game_uid),
+                name: self.reserve.name.clone(),
+                difficulty: u8::try_from(self.reserve.difficulty).map_err(|_| DOWN)?,
+                game_flags: u32::try_from(self.reserve.game_flags).map_err(|_| DOWN)?,
+                creator_level: u8::try_from(self.reserve.creator_level).map_err(|_| DOWN)?,
+                level_difference: u8::try_from(self.reserve.level_difference).map_err(|_| DOWN)?,
+                max_players: u8::try_from(self.reserve.max_players).map_err(|_| DOWN)?,
+                password_present: self.reserve.password.is_some(),
+            }
+            .encode_payload()
+            .map_err(|_| DOWN)?;
+            match self
+                .hub
+                .send_request(&node.node_id, self.request_id, payload, CONTROL_TIMEOUT)
+            {
+                Ok(reply) => match refusal(&reply) {
+                    Some(0) | None => {}
+                    Some(2) => return Err(result::GAME_EXISTS),
+                    // A definite capacity refusal: another node may take it.
+                    Some(3) => continue,
+                    Some(_) => return Err(DOWN),
+                },
+                // Nothing reached the node, so another one may be asked.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                // A timed-out create may still have opened a game: never retry elsewhere.
+                Err(_) => return Err(DOWN),
+            }
+            return self.await_open(game_uid);
+        }
+        Err(DOWN)
+    }
+
+    /// The reservation is open once `T-GAME-OPEN` committed; one that is aborted or never confirmed fails the create.
+    fn await_open(&self, game_uid: i64) -> Decision<i64> {
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        loop {
+            match self.hub.link().with(|l| l.read(|s| s.game(game_uid))) {
+                Ok(Some(row)) if row.state == GameState::Open => return Ok(game_uid),
+                Ok(Some(row)) if row.state != GameState::Reserved => return Err(DOWN),
+                Ok(_) => {}
+                Err(_) => return Err(DOWN),
+            }
+            if Instant::now() >= deadline {
+                return Err(DOWN);
+            }
+            thread::sleep(CONTROL_POLL);
+        }
+    }
+}
+
+/// The result code of a node's reply when it is a realm `GameReply`; any other payload is only an acknowledgement.
+fn refusal(reply: &[u8]) -> Option<u32> {
+    use d2_realm::control::{Dialect, decode_gs_control};
+    match decode_gs_control(reply, false, Dialect::Realmd).ok()?.body {
+        GsControl::GameReply { result, .. } => Some(result),
+        _ => None,
+    }
+}
+
+/// What a join needs from the connection that asks, besides the character.
+pub(in crate::realm::gateway) struct Seat {
+    /// The Battle.net identity verified on this connection.
+    pub identity: Option<VerifiedIdentity>,
+    /// The connection's id: a retry on the same connection supersedes its own unclaimed offer.
+    pub conn: Option<u64>,
+}
+
+struct JoinPlan {
+    hub: LinkHub,
+    request_id: u16,
+    handle: u16,
+    owner: RealmIdentity,
+    game_uid: i64,
+    local_id: u16,
+    edition: u8,
+    character_flags: u16,
+    key_id: u8,
+    node: OnlineNode,
+    candidates: Vec<SocketAddr>,
+    identity: VerifiedIdentity,
+}
+
+impl JoinPlan {
+    /// `T-GRANT`, the `SeatOffer` with its `D2SR`, then the signed ticket; no lock is held.
+    fn mint(&self, hero: &Selected, request_id: u16, conn: Option<u64>) -> Decision<Vec<u8>> {
+        let hub = &self.hub;
+        // The generation and the acknowledged key are re-read: the link may have turned over since the plan.
+        let node = hub.online_node(&self.node.node_id).ok_or(DOWN)?;
+        if hub.active_signing_key() != Some(self.key_id)
+            || !node.acked_key_ids.contains(&self.key_id)
+        {
+            return Err(DOWN);
+        }
+        let nonce = generate_nonce().map_err(|_| DOWN)?;
+        let identity_ref = identity_ref_from_user_hash(&self.identity.user_hash);
+        let request = GrantReq {
+            node_id: node.node_id.clone(),
+            expected_link_epoch: node.generation,
+            key_id: i16::from(self.key_id),
+            account: hero.account.clone(),
+            character: hero.name.clone(),
+            stash_mode: stash_mode(self.edition, self.character_flags),
+            requires_stash: true,
+            game_uid: self.game_uid,
+            offer_conn: conn.and_then(|conn| i64::try_from(conn).ok()),
+            ticket_nonce_hash: nonce_hash(&nonce).to_vec(),
+            identity_ref,
+        };
+        let (lease, load) = match hub.link().with(|l| l.grant(&request)) {
+            Ok(GrantOutcome::Granted { lease, load }) => (lease, load),
+            Ok(GrantOutcome::Busy(_)) => return Err(result::LOGON_FAILED),
+            Ok(GrantOutcome::Unavailable(Unavailable::Game)) => {
+                return Err(result::JOIN_NO_SUCH_GAME);
+            }
+            Ok(GrantOutcome::Unavailable(Unavailable::Request)) => {
+                return Err(result::CHAR_NOT_FOUND);
+            }
+            Ok(GrantOutcome::Unavailable(_)) | Err(_) => return Err(DOWN),
+        };
+        let record = seat_record(&lease, &load).ok_or(result::CHAR_NOT_FOUND)?;
+        let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
+        let mode_flags = u8::from(self.character_flags & flags::HARDCORE != 0) * FLAG_HARDCORE
+            | u8::from(self.character_flags & flags::LADDER != 0) * FLAG_LADDER;
+        let account_ref = account_ref_from_key(&hero.account);
+        let offer = SeatOffer {
+            lease_id,
+            lease_epoch,
+            game_uid: uid(self.game_uid),
+            request_id,
+            offer_expires_hub_ms: u64::try_from(lease.expires_at.0 / 1000).unwrap_or_default(),
+            account_ref,
+            identity_ref,
+            account: hero.account.clone(),
+            character: hero.name.clone(),
+            edition: self.edition,
+            mode_flags,
+            requires_stash: true,
+            ticket_nonce_hash: nonce_hash(&nonce),
+        };
+        if !matches!(
+            hub.send_seat_offer(&node.node_id, offer, record, CONTROL_TIMEOUT),
+            Ok(true)
+        ) {
+            return Err(DOWN);
+        }
+        let body = TicketBody {
+            hardcore: mode_flags & FLAG_HARDCORE != 0,
+            ladder: mode_flags & FLAG_LADDER != 0,
+            edition: self.edition,
+            issued_ms: hub.hub_unix_ms(),
+            ttl_ms: TICKET_TTL_MS,
+            nonce,
+            lease_id,
+            lease_epoch,
+            node_id: encode_node_id(&node.node_id).map_err(|_| DOWN)?,
+            node_cert_sha256: node.cert_sha256,
+            gsid: u32::try_from(node.gsid).map_err(|_| DOWN)?,
+            game_uid: uid(self.game_uid),
+            request_id,
+            account_ref,
+            character: encode_character_name(&hero.name).map_err(|_| DOWN)?,
+            mod_manifest_sha256: hub.manifest_digest(),
+            incarnation: hub.incarnation().map_err(|_| DOWN)?,
+            identity_ref,
+        };
+        hub.sign_ticket(self.key_id, &body)
+            .map(|ticket| ticket.to_vec())
+            .map_err(|_| DOWN)
+    }
+
+    /// The join answer, with the node's endpoint and the ticket that precede it on the lobby stream.
+    fn answer(&self, ticket: Vec<u8>) -> Joined {
+        let request_id = self.request_id;
+        let first_v4 = self.candidates.iter().find_map(|addr| match addr {
+            SocketAddr::V4(addr) => Some(*addr.ip()),
+            SocketAddr::V6(_) => None,
+        });
+        let mut endpoint = ms::JoinGameEndpoint::new(
+            request_id,
+            self.candidates.clone(),
+            self.node.cert_sha256,
+            JoinReach::Direct,
+        );
+        endpoint.player_hosted = self.node.endpoint.player_hosted;
+        endpoint.ticket = ticket;
+        Joined {
+            reply: ms::JoinGame {
+                request_id,
+                game_token: self.local_id,
+                unknown: 0,
+                game_server_ip: Ipv4::from(first_v4.unwrap_or(Ipv4Addr::UNSPECIFIED)),
+                game_hash: 0,
+                result: result::OK,
+            },
+            endpoint: Some(endpoint),
+        }
+    }
+}
+
+/// `D2SR` from the grant's `D2PAIR.LOAD1` reply: `[character revision, image, stash revision, stash image]`.
+fn seat_record(lease: &Lease, load: &Reply) -> Option<SeatRecord> {
+    let Reply::Array(items) = load else {
+        return None;
+    };
+    let [version, image, stamp, data] = items.as_slice() else {
+        return None;
+    };
+    let revision = |reply: &Reply| match reply {
+        Reply::Bulk(bytes) => std::str::from_utf8(bytes).ok()?.parse::<u64>().ok(),
+        Reply::Nil => Some(0),
+        _ => None,
+    };
+    let Reply::Bulk(image) = image else {
+        return None;
+    };
+    // An account without a stash yet starts one from revision zero.
+    let stash = match (stamp, data) {
+        (Reply::Bulk(_), Reply::Bulk(data)) => (revision(stamp)?, sha256(data), data.clone()),
+        _ => (0, [0; 32], Vec::new()),
+    };
+    Some(SeatRecord {
+        lease_id: uid(lease.lease_id),
+        lease_epoch: uid(lease.lease_epoch),
+        game_uid: uid(lease.game_uid),
+        char_rev: revision(version)?,
+        char_sha256: sha256(image),
+        char_image: image.clone(),
+        stash: Some(stash),
+    })
+}
+
+/// The lobby as one request sees it: held for the whole call (local backends), or locked per step (link mode).
+pub(in crate::realm::gateway) enum Access<'a> {
+    Held(&'a mut Games),
+    Shared(&'a Mutex<Games>),
+}
+
+impl Access<'_> {
+    pub(in crate::realm::gateway) fn list(
+        &mut self,
+        hero: &Selected,
+        request: &mc::GameList,
+        quic: bool,
+    ) -> io::Result<Vec<ms::GameList>> {
+        Ok(match self {
+            Self::Held(games) => games.list_ex(hero, request, quic),
+            Self::Shared(games) => lock_games(games)?.list_ex(hero, request, quic),
+        })
+    }
+
+    pub(in crate::realm::gateway) fn info(
+        &mut self,
+        hero: &Selected,
+        request: &mc::GameInfo,
+        quic: bool,
+    ) -> io::Result<ms::GameInfo> {
+        Ok(match self {
+            Self::Held(games) => games.info_ex(hero, request, quic),
+            Self::Shared(games) => lock_games(games)?.info_ex(hero, request, quic),
+        })
+    }
+
+    pub(in crate::realm::gateway) fn create(
+        &mut self,
+        hero: &Selected,
+        request: &mc::CreateGame,
+        choice: Option<bool>,
+        rotw_allowed: bool,
+        quic: bool,
+    ) -> io::Result<ms::CreateGame> {
+        let games = match self {
+            Self::Held(games) => {
+                return Ok(games.create_ex(hero, request, choice, rotw_allowed, quic));
+            }
+            Self::Shared(games) => games,
+        };
+        let reply = |result, game_token| ms::CreateGame {
+            request_id: request.request_id,
+            game_token,
+            unknown: 0,
+            result,
+        };
+        let planned = lock_games(games)?.create_begin(hero, request, choice, rotw_allowed);
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(code) => return Ok(reply(code, 0)),
+        };
+        let ran = plan.run();
+        let committed = lock_games(games)?.create_commit(&plan, ran);
+        Ok(match committed {
+            Ok(local_id) => reply(result::OK, local_id),
+            Err(code) => reply(code, 0),
+        })
+    }
+
+    pub(in crate::realm::gateway) fn join(
+        &mut self,
+        hero: &Selected,
+        request: &mc::JoinGame,
+        rotw_allowed: bool,
+        quic: bool,
+        seat: &Seat,
+    ) -> io::Result<Joined> {
+        let games = match self {
+            Self::Held(games) => return Ok(games.join_ex(hero, request, rotw_allowed, quic)),
+            Self::Shared(games) => games,
+        };
+        let refused = |code| {
+            Joined::refused(ms::JoinGame {
+                request_id: request.request_id,
+                result: code,
+                ..Default::default()
+            })
+        };
+        // A ticket travels in the QUIC lobby's `0xE4`; there is no other way to hand it over.
+        if !quic {
+            return Ok(refused(DOWN));
+        }
+        let planned = lock_games(games)?.join_begin(hero, request, rotw_allowed, seat);
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(code) => return Ok(refused(code)),
+        };
+        let minted = plan.mint(hero, plan.request_id, seat.conn);
+        let committed = lock_games(games)?.join_commit(&plan, minted);
+        Ok(committed.unwrap_or_else(refused))
+    }
+}

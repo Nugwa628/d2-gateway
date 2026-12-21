@@ -23,6 +23,13 @@ use d2_transport::{JoinReach, TransportPolicy, udp::canonical_ip};
 use crate::native::Namespace;
 use crate::realm::{CONTROL_POLL, MAX_REALM_SEATS, RealmIdentity, Store, VOUCH_LIFETIME, wire};
 
+mod link;
+#[cfg(test)]
+mod link_tests;
+
+pub(super) use link::{Access, Seat};
+use link::{LinkGame, LinkState};
+
 const CREATE: u16 = 0x20;
 const JOIN: u16 = 0x21;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -138,6 +145,8 @@ struct Game {
     members: Vec<Member>,
     pending: Vec<(RealmIdentity, Option<Instant>)>,
     last_event: u32,
+    // Set on a link-mode game: the node holds it, and its password is a stored digest.
+    link: Option<LinkGame>,
 }
 
 impl Game {
@@ -161,6 +170,7 @@ impl Game {
             members: Vec::new(),
             pending: Vec::new(),
             last_event: 0,
+            link: None,
         }
     }
 
@@ -194,11 +204,22 @@ impl Game {
     }
 
     fn visible(&self, selected: &Selected) -> bool {
-        self.settings.password.is_empty() && self.eligible(selected).is_ok()
+        !self.passworded() && self.eligible(selected).is_ok()
+    }
+
+    fn passworded(&self) -> bool {
+        match &self.link {
+            Some(link) => link.passworded(),
+            None => !self.settings.password.is_empty(),
+        }
     }
 
     fn authorize(&self, selected: &Selected, password: &str) -> Decision<()> {
-        if password != self.settings.password {
+        let right = match &self.link {
+            Some(link) => link.password_matches(password),
+            None => password == self.settings.password,
+        };
+        if !right {
             return Err(result::JOIN_WRONG_PASSWORD);
         }
         self.eligible(selected)
@@ -341,6 +362,7 @@ pub(super) struct Games {
     games: BTreeMap<u16, Game>,
     grants: BTreeMap<String, Grant>,
     loaded: bool,
+    link: Option<LinkState>,
 }
 
 impl Games {
@@ -363,6 +385,7 @@ impl Games {
             games: BTreeMap::new(),
             grants: BTreeMap::new(),
             loaded: false,
+            link: None,
         }
     }
 
@@ -402,6 +425,9 @@ impl Games {
     }
 
     pub(super) fn tick(&mut self) -> io::Result<()> {
+        if self.link.is_some() {
+            return self.link_tick();
+        }
         if !self.loaded {
             let mut grants = BTreeMap::new();
             for record in self.store.gateway_grants()? {
@@ -503,6 +529,7 @@ impl Games {
                     .map(|member| &member.owner)
                     .chain(game.pending.iter().map(|(owner, _)| owner))
             }))
+            .chain(self.link_creating())
     }
 
     // Called with the registry still locked after a successful periodic tick.
@@ -527,10 +554,9 @@ impl Games {
             .any(|owner| owner.character.eq_ignore_ascii_case(name)))
     }
 
-    fn event(&mut self, frame: &[u8]) {
-        let Ok(packet) = decode_gs_control(frame, false, Dialect::Realmd) else {
-            return;
-        };
+    /// A realm event frame about one game: decoded, with a population update's class already checked.
+    fn game_event(&self, frame: &[u8]) -> Option<(ControlPacket<GsControl>, u16)> {
+        let packet = decode_gs_control(frame, false, Dialect::Realmd).ok()?;
         // Validate membership before either updating a game or retiring a
         // recovered grant. Population-only notifications carry no class.
         let max_class = match self.namespace {
@@ -540,15 +566,20 @@ impl Games {
         let gameid = match &packet.body {
             GsControl::UpdateGameInfo {
                 flag, charclass, ..
-            } if *flag != 0 && *charclass > max_class => return,
+            } if *flag != 0 && *charclass > max_class => return None,
             GsControl::UpdateGameInfo { gameid, .. }
             | GsControl::CloseGame {
                 reserved: Some(0),
                 gameid,
             } => *gameid,
-            _ => return,
+            _ => return None,
         };
-        let Ok(id) = u16::try_from(gameid) else {
+        let id = u16::try_from(gameid).ok()?;
+        Some((packet, id))
+    }
+
+    fn event(&mut self, frame: &[u8]) {
+        let Some((packet, id)) = self.game_event(frame) else {
             return;
         };
         let game = self.games.get_mut(&id);
@@ -970,8 +1001,10 @@ impl Games {
             let search = request.search.to_ascii_lowercase();
             let mut quic_hosts: BTreeMap<u32, bool> = BTreeMap::new();
             let check_endpoint = quic && !self.policy.require_quic();
+            let reachable = self.reachable_nodes();
             for (&id, game) in &self.games {
-                if game.visible(selected)
+                if Self::offered(game, reachable.as_ref())
+                    && game.visible(selected)
                     && !game.full()
                     && request.filter == game.settings.difficulty
                     && game
@@ -980,7 +1013,7 @@ impl Games {
                         .to_ascii_lowercase()
                         .contains(&search)
                 {
-                    if check_endpoint {
+                    if check_endpoint && game.link.is_none() {
                         let ok = *quic_hosts.entry(game.gsid).or_insert_with(|| {
                             load_endpoint(&mut self.store, &self.advertised, game.gsid)
                                 .ok()
@@ -1023,6 +1056,7 @@ impl Games {
     ) -> ms::GameInfo {
         if self.tick().is_ok()
             && let Some(id) = self.find(&request.game_name)
+            && Self::offered(&self.games[&id], self.reachable_nodes().as_ref())
             && self.games[&id].visible(selected)
             && (!quic
                 || self.policy.require_quic()

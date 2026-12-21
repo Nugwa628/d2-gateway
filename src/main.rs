@@ -23,8 +23,8 @@ use d2_transport::{
 use host::StopHandle;
 use native::Backend;
 use realm::{
-    gateway::{self, Config},
-    link::cli::{self, AdminJob, DbArgs, LinkArgs, LinkOptions},
+    gateway::{self, Config, IdentityPolicy},
+    link::cli::{self, AdminJob, DbArgs, LinkArgs, LinkServe},
 };
 
 const HELP: &str = "\
@@ -62,7 +62,7 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --link-bind ADDR:PORT Serve nodes over d2-node/1 (mTLS) on this UDP port (link mode; implies
                         --require-identity; needs --postgres, --link-journal-dir, a QUIC identity
                         and a build with the quic feature)
-  --require-identity    Require a Battle.net identity proof at logon
+  --require-identity    Require a Battle.net identity proof at logon (link mode only; --link-bind implies it)
   --link-journal-dir PATH
                         Write-ahead authority journal of the link (link mode)
   --link-journal-mirror PATH
@@ -103,7 +103,7 @@ enum Command {
         stop: StopHandle,
         backend: Backend,
         exit_on_input_end: bool,
-        link: LinkOptions,
+        link: Option<LinkServe>,
     },
 }
 
@@ -322,7 +322,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         return Err("TCP gateway listeners must be IPv4".into());
     }
     let link = link.finish(postgres, quic.only)?;
-    if link.serve.is_some() && characters.is_none() {
+    if link.is_some() && characters.is_none() {
         return Err("--link-bind requires --profile 3.4".into());
     }
     let config = Config {
@@ -333,6 +333,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         mcp_bind,
         store_addr: store_bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 6380))),
         claims: Default::default(),
+        link_hub: None,
         game_port,
         realm,
         advertise,
@@ -376,7 +377,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 stopping = true;
                 interrupted.request_stop();
             })?;
-            let service = match (&link.serve, backend) {
+            let service = match (&link, backend) {
                 (Some(link), Backend::Postgres(db)) => {
                     native::start_link(config.store_addr, db, config.namespace(), link.settings())?
                 }
@@ -385,8 +386,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             config.store_addr = service.address();
             config.claims = service.claims();
             eprintln!("native store listening {}", config.store_addr);
+            // Link mode makes the Battle.net identity proof mandatory and binds it in the d2link store.
+            let identity = if link.is_some() {
+                IdentityPolicy::required(service.link())?
+            } else {
+                IdentityPolicy::default()
+            };
             #[cfg(feature = "quic")]
-            let link_runtime = match (&link.serve, &config.quic) {
+            let link_runtime = match (&link, &config.quic) {
                 (Some(serve), Some(quic)) => Some(cli::LinkRuntime::start(
                     serve,
                     service.link(),
@@ -396,6 +403,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 )?),
                 _ => None,
             };
+            #[cfg(feature = "quic")]
+            {
+                config.link_hub = link_runtime.as_ref().map(|runtime| runtime.hub.clone());
+            }
             if exit_on_input_end {
                 let on_eof = stop.clone();
                 // A signal or deadline must still be able to stop us while stdin is open.
@@ -403,7 +414,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .name("gateway-stdin".into())
                     .spawn(move || stop_on_input_end(io::stdin().lock(), &on_eof))?;
             }
-            let served = gateway::serve(*config, stop);
+            let served = gateway::serve(*config, stop, identity);
             #[cfg(feature = "quic")]
             if let Some(runtime) = link_runtime {
                 runtime.shutdown();

@@ -27,6 +27,7 @@ use super::store::Store;
 use crate::{
     host::StopHandle,
     native::{LinkHandle, Namespace},
+    realm::link::LinkHub,
 };
 use d2_bnet::{
     bncs_client::BncsClient,
@@ -58,6 +59,8 @@ pub struct Config {
     pub mcp_bind: SocketAddr,
     pub store_addr: SocketAddr,
     pub claims: crate::native::Claims,
+    /// Link mode: the hub whose nodes host the games. Without it the games live on the RESP-registered hosts.
+    pub(crate) link_hub: Option<LinkHub>,
     pub game_port: NonZeroU16,
     pub realm: String,
     /// The operator's allow-list of game host addresses (loopback is always allowed).
@@ -172,7 +175,6 @@ pub(crate) struct IdentityPolicy {
 
 impl IdentityPolicy {
     /// Every logon must prove a Battle.net identity with the bundled `bnet-crypt-vm`, and the proof binds in `link`.
-    #[allow(dead_code)] // the gateway configuration lane wires this
     pub(crate) fn required(link: LinkHandle) -> io::Result<Self> {
         Ok(Self {
             verifier: Some(Arc::new(bncs::IdentityVerifier::embedded()?)),
@@ -407,8 +409,8 @@ fn run_quic(_: &Arc<Gateway>, server: &QuicServer) -> io::Result<()> {
     match *server {}
 }
 
-pub fn serve(config: Config, stop: StopHandle) -> io::Result<()> {
-    Serving::bind(config, stop)?.run()
+pub(crate) fn serve(config: Config, stop: StopHandle, identity: IdentityPolicy) -> io::Result<()> {
+    Serving::bind_with(config, stop, identity)?.run()
 }
 
 /// A gateway with its listeners bound and not yet accepting.
@@ -419,6 +421,7 @@ pub(crate) struct Serving {
 }
 
 impl Serving {
+    #[cfg(all(test, feature = "quic"))]
     pub(crate) fn bind(config: Config, stop: StopHandle) -> io::Result<Self> {
         Self::bind_with(config, stop, IdentityPolicy::default())
     }
@@ -462,6 +465,9 @@ impl Serving {
         games.set_policy(config.policy);
         for ip in &config.advertise {
             games.allow_advertised(*ip);
+        }
+        if let Some(hub) = &config.link_hub {
+            games.attach_link(hub.clone())?;
         }
         let shared = Arc::new(Gateway {
             namespace: config.namespace(),

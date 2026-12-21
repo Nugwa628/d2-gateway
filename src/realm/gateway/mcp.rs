@@ -227,6 +227,10 @@ impl<'a> Session<'a> {
         }
 
         let lobby = self.lobby.as_mut().ok_or_else(invalid_request)?;
+        let seat = games::Seat {
+            identity: lobby.identity(),
+            conn: self.origin.as_ref().map(|origin| origin.conn.0),
+        };
         let profile = self.profile;
         let rotw_enabled = self.rotw_enabled;
         let account = &lobby.account;
@@ -251,14 +255,26 @@ impl<'a> Session<'a> {
                 }
                 let rotw_allowed =
                     Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
-                let mut games = lock_games(games)?;
-                Server::TerrorZones(lobby.terror_request(
-                    request,
-                    store,
-                    &mut games,
-                    profile,
-                    rotw_allowed,
-                )?)
+                let mut held = lock_games(games)?;
+                Server::TerrorZones(if held.is_linked() {
+                    // Link mode never holds the lobby across a node round trip.
+                    drop(held);
+                    lobby.terror_request(
+                        request,
+                        store,
+                        games::Access::Shared(games),
+                        profile,
+                        rotw_allowed,
+                    )?
+                } else {
+                    lobby.terror_request(
+                        request,
+                        store,
+                        games::Access::Held(&mut held),
+                        profile,
+                        rotw_allowed,
+                    )?
+                })
             }
             Client::CharacterActs(request)
                 if lobby.listed && request.version == mc::CHARACTER_ACTS_VERSION =>
@@ -338,8 +354,27 @@ impl<'a> Session<'a> {
                 // backend request, including requests from other connections.
                 let rotw_allowed =
                     Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
-                let mut games = lock_games(games)?;
-                return lobby.game(message, store, &mut games, profile, rotw_allowed);
+                let mut held = lock_games(games)?;
+                if held.is_linked() {
+                    // Link mode never holds the lobby across a node round trip.
+                    drop(held);
+                    return lobby.game(
+                        message,
+                        store,
+                        games::Access::Shared(games),
+                        profile,
+                        rotw_allowed,
+                        &seat,
+                    );
+                }
+                return lobby.game(
+                    message,
+                    store,
+                    games::Access::Held(&mut held),
+                    profile,
+                    rotw_allowed,
+                    &seat,
+                );
             }
             Client::CharUpgrade(_) => ms::CharUpgrade {
                 result: result::CHAR_NOT_FOUND,
@@ -361,7 +396,6 @@ impl<'a> Session<'a> {
 
 impl Lobby {
     /// The Battle.net identity verified on this lobby's connection; the game-join ticket binds to it.
-    #[allow(dead_code)] // read when game-join tickets are minted
     fn identity(&self) -> Option<bncs::VerifiedIdentity> {
         self.identity
     }
@@ -370,7 +404,7 @@ impl Lobby {
         &mut self,
         request: mc::TerrorZones,
         store: &mut Store,
-        games: &mut games::Games,
+        mut games: games::Access<'_>,
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
     ) -> io::Result<ms::TerrorZones> {
@@ -416,13 +450,13 @@ impl Lobby {
                         });
                     }
                     match self.refresh(store, profile)? {
-                        Ok(hero) if self.terror.matches(&hero) => games.create_ex(
+                        Ok(hero) if self.terror.matches(&hero) => games.create(
                             &hero,
                             &game,
                             Some(enabled),
                             rotw_allowed,
                             self.quic.is_some(),
-                        ),
+                        )?,
                         Ok(_) => refused(result::LOGON_FAILED),
                         Err(error) => refused(error),
                     }
@@ -477,9 +511,10 @@ impl Lobby {
         &mut self,
         message: Client,
         store: &mut Store,
-        games: &mut games::Games,
+        mut games: games::Access<'_>,
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
+        seat: &games::Seat,
     ) -> io::Result<Vec<Server>> {
         match &message {
             Client::CreateGame(request) if self.limited(Limits::create_game) => {
@@ -508,7 +543,7 @@ impl Lobby {
         let reply: Server = match message {
             Client::GameList(request) => {
                 let list = match selected {
-                    Ok(hero) => games.list_ex(&hero, &request, self.quic.is_some()),
+                    Ok(hero) => games.list(&hero, &request, self.quic.is_some())?,
                     Err(_) => vec![ms::GameList {
                         request_id: request.request_id,
                         status: ms::GAME_LIST_END,
@@ -518,7 +553,7 @@ impl Lobby {
                 return Ok(list.into_iter().map(Server::from).collect());
             }
             Client::GameInfo(request) => match selected {
-                Ok(hero) => games.info_ex(&hero, &request, self.quic.is_some()),
+                Ok(hero) => games.info(&hero, &request, self.quic.is_some())?,
                 Err(_) => ms::GameInfo {
                     request_id: request.request_id,
                     status: ms::GAME_INFO_NONE,
@@ -529,7 +564,7 @@ impl Lobby {
             .into(),
             Client::CreateGame(request) => match selected {
                 Ok(hero) => {
-                    games.create_ex(&hero, &request, None, rotw_allowed, self.quic.is_some())
+                    games.create(&hero, &request, None, rotw_allowed, self.quic.is_some())?
                 }
                 Err(result) => ms::CreateGame {
                     request_id: request.request_id,
@@ -542,7 +577,7 @@ impl Lobby {
                 let joined = match selected {
                     Ok(hero) => {
                         let joined =
-                            games.join_ex(&hero, &request, rotw_allowed, self.quic.is_some());
+                            games.join(&hero, &request, rotw_allowed, self.quic.is_some(), seat)?;
                         if joined.reply.result == result::OK {
                             self.selection
                                 .as_mut()
@@ -584,6 +619,8 @@ mod tests {
         save_sections::{SKILL_COUNT, initialize_empty_v96_save},
     };
     use std::net::SocketAddr;
+
+    mod link;
 
     struct Peer {
         session: Session<'static>,

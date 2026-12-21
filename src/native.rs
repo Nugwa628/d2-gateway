@@ -11,7 +11,7 @@ mod pair;
 pub(crate) mod pg;
 mod resp;
 mod roster;
-mod sha256;
+pub(crate) mod sha256;
 mod soj;
 
 use std::{
