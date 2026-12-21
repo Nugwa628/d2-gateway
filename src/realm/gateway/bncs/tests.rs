@@ -217,7 +217,13 @@ fn independent_lobbies_cannot_share_a_case_variant_character() {
         let mut lobby = mcp::Session::new(crate::realm::gateway::roster::Profile::Legacy);
         let mut send = move |request: McpClient| {
             let [reply]: [McpServer; 1] = lobby
-                .handle(request, &mut peer.store, &peer.tickets, &peer.games)
+                .handle(
+                    request,
+                    &mut peer.store,
+                    &peer.tickets,
+                    &peer.games,
+                    &chat::ChatHub::default(),
+                )
                 .unwrap()
                 .try_into()
                 .unwrap();
@@ -291,13 +297,17 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
     let service = crate::native::test_service();
     let mut peer = Peer::new(service.address());
     let server = 0x1010;
+    let account = peer.tickets.reserve("local".into()).unwrap().unwrap();
+    let (seat, outbox) = peer.session.chat.register(&account);
     peer.session.phase = Phase::SignedIn {
         tokens: Tokens {
             client: CLIENT,
             server,
         },
-        account: peer.tickets.reserve("local".into()).unwrap().unwrap(),
+        account,
         chat: None,
+        seat,
+        outbox,
         identity: None,
     };
     let Server::NewsInfo(news) = peer.one(bc::NewsInfo::default()) else {
@@ -378,6 +388,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         .startup(true)
         .unwrap();
     let lobby = peer.tickets.consume(&startup, None).unwrap();
+    let (seat, outbox) = peer.session.chat.register(&account);
     peer.session.phase = Phase::SignedIn {
         tokens: Tokens {
             client: CLIENT,
@@ -385,6 +396,8 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         },
         account,
         chat: None,
+        seat,
+        outbox,
         identity: None,
     };
     let host = GsRecord {
@@ -586,13 +599,17 @@ mod quic {
         let service = crate::native::test_service();
         let limits = Arc::new(Limits::default());
         let mut peer = Peer::quic(service.address(), &limits, "198.51.100.77");
+        let account = peer.tickets.reserve("talker".into()).unwrap().unwrap();
+        let (seat, outbox) = peer.session.chat.register(&account);
         peer.session.phase = Phase::SignedIn {
             tokens: Tokens {
                 client: CLIENT,
                 server: 7,
             },
-            account: peer.tickets.reserve("talker".into()).unwrap().unwrap(),
+            account,
             chat: None,
+            seat,
+            outbox,
             identity: None,
         };
         let line = || bc::ChatCommand {
@@ -608,13 +625,17 @@ mod quic {
         assert_eq!(event.event_id, bs::chat_event::ERROR);
         // The same account on another connection shares the bucket.
         let mut other = Peer::quic(service.address(), &limits, "198.51.100.78");
+        let account = other.tickets.reserve("Talker".into()).unwrap().unwrap();
+        let (seat, outbox) = other.session.chat.register(&account);
         other.session.phase = Phase::SignedIn {
             tokens: Tokens {
                 client: CLIENT,
                 server: 7,
             },
-            account: other.tickets.reserve("Talker".into()).unwrap().unwrap(),
+            account,
             chat: None,
+            seat,
+            outbox,
             identity: None,
         };
         assert_eq!(other.send(line()).unwrap().len(), 1);

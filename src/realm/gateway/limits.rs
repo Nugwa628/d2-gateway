@@ -125,6 +125,7 @@ mod tests {
             ("bncs.rs", include_str!("bncs.rs")),
             ("enroll.rs", include_str!("bncs/enroll.rs")),
             ("tickets.rs", include_str!("bncs/tickets.rs")),
+            ("chat.rs", include_str!("chat.rs")),
             ("mcp.rs", include_str!("mcp.rs")),
             ("games.rs", include_str!("games.rs")),
             ("roster.rs", include_str!("roster.rs")),

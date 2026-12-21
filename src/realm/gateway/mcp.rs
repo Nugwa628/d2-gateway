@@ -13,7 +13,7 @@ use d2_bnet::{
 };
 
 use super::{
-    bncs, games,
+    bncs, chat, games,
     limits::{Limits, Origin},
     lock_games, roster,
 };
@@ -243,6 +243,7 @@ impl<'a> Session<'a> {
         store: &mut Store,
         tickets: &bncs::Tickets,
         games: &Mutex<games::Games>,
+        chat: &chat::ChatHub,
     ) -> io::Result<Vec<Server>> {
         if let Client::Startup(request) = message {
             // A second startup cannot switch the connection to another account
@@ -393,17 +394,25 @@ impl<'a> Session<'a> {
                     {
                         lobby.selection = None;
                     }
+                    drop(games);
+                    chat.clear_character_if_matches(account, &request.name);
                 }
                 deleted.into()
             }
             Client::CharLogon(request) => {
                 lobby.selection = None;
                 let (reply, hero) = profile.logon(store, account, &request)?;
-                lobby.selection = hero.map(|hero| Selection {
-                    name: hero.name,
-                    revision: hero.revision,
-                    handoff: None,
-                });
+                match hero {
+                    Some(hero) => {
+                        chat.set_character(account, hero.name.clone());
+                        lobby.selection = Some(Selection {
+                            name: hero.name,
+                            revision: hero.revision,
+                            handoff: None,
+                        });
+                    }
+                    None => chat.clear_character(account),
+                }
                 reply.into()
             }
             Client::RealmRegions(request) => match request {
@@ -741,6 +750,7 @@ mod tests {
         store: Store,
         tickets: bncs::Tickets,
         games: Mutex<games::Games>,
+        chat: chat::ChatHub,
     }
 
     impl Peer {
@@ -750,6 +760,7 @@ mod tests {
                 store: Store::new(address),
                 tickets: bncs::Tickets::default(),
                 games: Mutex::new(games::Games::new(address, 4000)),
+                chat: chat::ChatHub::default(),
             }
         }
 
@@ -765,8 +776,13 @@ mod tests {
         }
 
         fn send(&mut self, message: impl Into<Client>) -> io::Result<Vec<Server>> {
-            self.session
-                .handle(message.into(), &mut self.store, &self.tickets, &self.games)
+            self.session.handle(
+                message.into(),
+                &mut self.store,
+                &self.tickets,
+                &self.games,
+                &self.chat,
+            )
         }
 
         fn one(&mut self, message: impl Into<Client>) -> Server {
