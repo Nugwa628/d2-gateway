@@ -18,6 +18,9 @@ use super::{
     lock_games, roster,
 };
 use crate::realm::store::Store;
+use std::time::{Duration, Instant};
+
+const CREATE_PREF_TTL: Duration = Duration::from_secs(30);
 
 /// Entitlement bit matching `bnet_crypt_vm::ROTW_DLC`.
 const ROTW_DLC_ENTITLEMENT: u32 = 4;
@@ -27,6 +30,42 @@ pub(super) struct Session<'a> {
     rotw_enabled: bool,
     lobby: Option<Lobby>,
     origin: Option<Origin>,
+    create_pref: CreatePrefSlot,
+}
+
+struct PendingCreatePref {
+    request_id: u16,
+    preferred_region: Option<String>,
+    allow_community: bool,
+    client_rtts: Vec<(String, u16)>,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct CreatePrefSlot(Option<PendingCreatePref>);
+
+impl CreatePrefSlot {
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn set(&mut self, pref: PendingCreatePref) {
+        self.0 = Some(pref);
+    }
+
+    fn take(&mut self, request_id: u16) -> games::CreatePreference {
+        let Some(pref) = self.0.take() else {
+            return games::CreatePreference::default();
+        };
+        if pref.created_at.elapsed() > CREATE_PREF_TTL || pref.request_id != request_id {
+            return games::CreatePreference::default();
+        }
+        games::CreatePreference {
+            preferred_region: pref.preferred_region,
+            allow_community: pref.allow_community,
+            client_rtts: pref.client_rtts,
+        }
+    }
 }
 
 struct Lobby {
@@ -163,6 +202,7 @@ impl<'a> Session<'a> {
             rotw_enabled,
             lobby: None,
             origin: None,
+            create_pref: CreatePrefSlot::default(),
         }
     }
 
@@ -207,6 +247,7 @@ impl<'a> Session<'a> {
         if let Client::Startup(request) = message {
             // A second startup cannot switch the connection to another account
             // or leave a previous selection usable after a failed handoff.
+            self.create_pref.clear();
             let conn = self.origin.as_ref().map(|origin| origin.conn);
             let result = if self.lobby.take().is_none()
                 && let Some(ticket) = tickets.consume(&request, conn)
@@ -223,13 +264,26 @@ impl<'a> Session<'a> {
             } else {
                 result::STARTUP_REALM_UNAVAILABLE
             };
-            return Ok(vec![ms::Startup { result }.into()]);
+            let mut replies = vec![ms::Startup { result }.into()];
+            if result == result::OK {
+                let mut held = lock_games(games)?;
+                if held.is_linked() {
+                    let _ = held.tick();
+                }
+                if let Some(regions) = held.regions_catalog() {
+                    replies.push(Server::RealmRegions(ms::RealmRegions::RegionsCatalog {
+                        regions,
+                    }));
+                }
+            }
+            return Ok(replies);
         }
 
         let lobby = self.lobby.as_mut().ok_or_else(invalid_request)?;
         let seat = games::Seat {
             identity: lobby.identity(),
             conn: self.origin.as_ref().map(|origin| origin.conn.0),
+            peer_addr: self.origin.as_ref().and_then(Origin::peer_addr),
         };
         let profile = self.profile;
         let rotw_enabled = self.rotw_enabled;
@@ -253,6 +307,10 @@ impl<'a> Session<'a> {
                 if !matches!(profile, roster::Profile::Native34 { .. }) {
                     return Ok(Vec::new());
                 }
+                let pref = match &request {
+                    mc::TerrorZones::Create { game, .. } => self.create_pref.take(game.request_id),
+                    mc::TerrorZones::Eligibility { .. } => games::CreatePreference::default(),
+                };
                 let rotw_allowed =
                     Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
                 let mut held = lock_games(games)?;
@@ -265,6 +323,7 @@ impl<'a> Session<'a> {
                         games::Access::Shared(games),
                         profile,
                         rotw_allowed,
+                        &pref,
                     )?
                 } else {
                     lobby.terror_request(
@@ -273,6 +332,7 @@ impl<'a> Session<'a> {
                         games::Access::Held(&mut held),
                         profile,
                         rotw_allowed,
+                        &pref,
                     )?
                 })
             }
@@ -346,10 +406,39 @@ impl<'a> Session<'a> {
                 });
                 reply.into()
             }
+            Client::RealmRegions(request) => match request {
+                mc::RealmRegions::RequestCatalog => {
+                    let mut held = lock_games(games)?;
+                    if held.is_linked() {
+                        let _ = held.tick();
+                    }
+                    let regions = held.regions_catalog().unwrap_or_default();
+                    Server::RealmRegions(ms::RealmRegions::RegionsCatalog { regions })
+                }
+                mc::RealmRegions::CreateGamePreference {
+                    request_id,
+                    preferred_region,
+                    allow_community,
+                    client_rtts,
+                } => {
+                    self.create_pref.set(PendingCreatePref {
+                        request_id,
+                        preferred_region,
+                        allow_community,
+                        client_rtts,
+                        created_at: Instant::now(),
+                    });
+                    return Ok(Vec::new());
+                }
+            },
             Client::GameList(_)
             | Client::GameInfo(_)
             | Client::CreateGame(_)
             | Client::JoinGame(_) => {
+                let pref = match &message {
+                    Client::CreateGame(request) => self.create_pref.take(request.request_id),
+                    _ => games::CreatePreference::default(),
+                };
                 // Serialize roster mutations with the ownership check and the
                 // backend request, including requests from other connections.
                 let rotw_allowed =
@@ -365,6 +454,7 @@ impl<'a> Session<'a> {
                         profile,
                         rotw_allowed,
                         &seat,
+                        &pref,
                     );
                 }
                 return lobby.game(
@@ -374,6 +464,7 @@ impl<'a> Session<'a> {
                     profile,
                     rotw_allowed,
                     &seat,
+                    &pref,
                 );
             }
             Client::CharUpgrade(_) => ms::CharUpgrade {
@@ -407,6 +498,7 @@ impl Lobby {
         mut games: games::Access<'_>,
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
+        pref: &games::CreatePreference,
     ) -> io::Result<ms::TerrorZones> {
         Ok(match request {
             mc::TerrorZones::Eligibility { nonce } => {
@@ -450,12 +542,13 @@ impl Lobby {
                         });
                     }
                     match self.refresh(store, profile)? {
-                        Ok(hero) if self.terror.matches(&hero) => games.create(
+                        Ok(hero) if self.terror.matches(&hero) => games.create_with_preference(
                             &hero,
                             &game,
                             Some(enabled),
                             rotw_allowed,
                             self.quic.is_some(),
+                            pref,
                         )?,
                         Ok(_) => refused(result::LOGON_FAILED),
                         Err(error) => refused(error),
@@ -515,6 +608,7 @@ impl Lobby {
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
         seat: &games::Seat,
+        pref: &games::CreatePreference,
     ) -> io::Result<Vec<Server>> {
         match &message {
             Client::CreateGame(request) if self.limited(Limits::create_game) => {
@@ -550,7 +644,22 @@ impl Lobby {
                         ..Default::default()
                     }],
                 };
-                return Ok(list.into_iter().map(Server::from).collect());
+                let entries = {
+                    let listed_names: Vec<&str> = list
+                        .iter()
+                        .filter_map(|entry| entry.game_name.as_deref())
+                        .collect();
+                    if listed_names.is_empty() {
+                        Vec::new()
+                    } else {
+                        games.game_region_meta(&listed_names)?
+                    }
+                };
+                let mut replies: Vec<Server> = list.into_iter().map(Server::from).collect();
+                if !entries.is_empty() {
+                    replies.push(Server::RealmRegions(ms::RealmRegions::GameMeta { entries }));
+                }
+                return Ok(replies);
             }
             Client::GameInfo(request) => match selected {
                 Ok(hero) => games.info(&hero, &request, self.quic.is_some())?,
@@ -563,9 +672,14 @@ impl Lobby {
             }
             .into(),
             Client::CreateGame(request) => match selected {
-                Ok(hero) => {
-                    games.create(&hero, &request, None, rotw_allowed, self.quic.is_some())?
-                }
+                Ok(hero) => games.create_with_preference(
+                    &hero,
+                    &request,
+                    None,
+                    rotw_allowed,
+                    self.quic.is_some(),
+                    pref,
+                )?,
                 Err(result) => ms::CreateGame {
                     request_id: request.request_id,
                     result,

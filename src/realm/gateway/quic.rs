@@ -128,9 +128,11 @@ fn serve_connection(gateway: &Arc<Gateway>, conn: &QuicConn) {
     }
     let conn_id = conn.conn_id();
     // The address only seeds the one-time address buckets. Identity is the ConnId.
+    let remote = d2_transport::udp::canonical_addr(conn.remote_address());
     let origin = Origin {
         conn: conn_id,
-        peer: conn.remote_address().ip(),
+        peer: remote.ip(),
+        peer_port: remote.port(),
         limits: gateway.limits.clone(),
     };
     thread::scope(|scope| {

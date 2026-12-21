@@ -29,7 +29,7 @@ mod link;
 #[cfg(test)]
 mod link_tests;
 
-pub(super) use link::{Access, Seat};
+pub(super) use link::{Access, CreatePreference, Seat};
 use link::{LinkGame, LinkState};
 
 const CREATE: u16 = 0x20;

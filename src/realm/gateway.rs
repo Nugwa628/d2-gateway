@@ -171,6 +171,7 @@ struct Gateway {
     identity: Option<Arc<bncs::IdentityVerifier>>,
     // The `d2link` store that holds the account bindings.
     link: LinkHandle,
+    enroll: Option<bncs::EnrollContext>,
     stop: StopHandle,
 }
 
@@ -261,6 +262,9 @@ impl Gateway {
                 verifier,
                 link: &self.link,
             });
+        }
+        if let Some(enroll) = self.enroll.as_ref() {
+            bncs = bncs.with_enroll(enroll);
         }
         let (inspect, starter);
         let profile = if let Some(provider) = self.characters.as_deref() {
@@ -498,6 +502,10 @@ impl Serving {
         for ip in &config.advertise {
             games.allow_advertised(*ip);
         }
+        let enroll = config
+            .link_hub
+            .as_ref()
+            .map(|hub| bncs::EnrollContext::new(hub.clone()));
         if let Some(hub) = &config.link_hub {
             games.attach_link(hub.clone())?;
         }
@@ -515,6 +523,7 @@ impl Serving {
             limits: Arc::default(),
             identity: identity.verifier,
             link: identity.link,
+            enroll,
             stop,
         });
         Ok(Self { shared, tcp, quic })

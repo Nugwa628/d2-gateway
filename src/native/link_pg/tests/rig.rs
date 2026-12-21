@@ -19,7 +19,7 @@ use crate::native::{
         clock::ManualClock,
         hub::{Hub, Settings},
         journal::MemMirror,
-        link::Link,
+        link::{CommunityEnrollResult, CommunityEnrollSpec, Link},
         mem::MemState,
         model::*,
         tx::{
@@ -272,7 +272,62 @@ pub(super) fn node_spec(id: &str, gsid: i32, fp: u8) -> NodeSpec {
         max_seats: 64,
         lease_ttl_ms: 30_000,
         fingerprint: [fp; 32],
+        region: String::new(),
+        label: String::new(),
     }
+}
+
+pub(super) fn community_spec(
+    owner: u8,
+    fp: u8,
+    region: &str,
+    label: &str,
+    host_name: &str,
+    lease_duration: std::time::Duration,
+) -> CommunityEnrollSpec {
+    CommunityEnrollSpec {
+        owner_identity_hash: [owner; 32],
+        host_name: host_name.to_owned(),
+        node_fp: [fp; 32],
+        region: region.to_owned(),
+        label: label.to_owned(),
+        max_seats: 16,
+        lease_duration,
+    }
+}
+
+pub(super) fn link_community_node<R: Rig>(
+    rig: &mut R,
+    owner: u8,
+    fp: u8,
+    boot: u8,
+    lease_duration: std::time::Duration,
+) -> (CommunityEnrollResult, Session) {
+    let spec = community_spec(owner, fp, "us-east", "Community Node", "host", lease_duration);
+    let enrolled = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
+    let session = relink(rig, &enrolled.node_id, fp, boot);
+    (enrolled, session)
+}
+
+pub(super) fn valid_stash_image(gold_per_page: [u32; 5], items_page0: u16) -> Bytes {
+    let base = d2_save::stash::Stash::empty_bytes();
+    let (sections, _) = d2_save::stash::sections_any(&base).unwrap();
+    let mut out = Vec::new();
+    let mut page_idx = 0usize;
+    for part in sections {
+        let mut section = d2_save::layout::d2r_stash::D2rStash::decode(part).unwrap();
+        if section.header.kind == d2_save::stash::TAB_KIND_REGULAR {
+            section.header.gold = gold_per_page[page_idx];
+            if page_idx == 0 && items_page0 > 0 {
+                section.items = Some(d2_save::layout::d2r_stash::Items { count: items_page0 });
+                section.trailing = vec![0u8; usize::from(items_page0) * 6];
+                section.header.length = (68 + section.trailing.len()) as u16;
+            }
+            page_idx += 1;
+        }
+        out.extend_from_slice(&section.encode());
+    }
+    out
 }
 
 pub(super) fn enroll<R: Rig>(rig: &mut R, id: &str, gsid: i32, fp: u8) {

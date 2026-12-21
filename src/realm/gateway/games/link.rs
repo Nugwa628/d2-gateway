@@ -3,6 +3,7 @@
 //! on a node holds the `Games` mutex: each exchange locks to plan, runs unlocked, then locks to commit.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -17,7 +18,7 @@ use d2_bnet::{
     wire::Ipv4,
 };
 use d2_link::{
-    OFFER_TTL_MS, SeatRecord,
+    OFFER_TTL_MS, PunchHint, SeatRecord,
     control::{CreateGameRequest, LinkEvent, SeatOffer},
 };
 use d2_realm::control::{GsControl, GsEndpoint};
@@ -26,7 +27,10 @@ use d2_tickets::{
     FLAG_HARDCORE, FLAG_LADDER, TICKET_TTL_MS, TicketBody, account_ref_from_key,
     encode_character_name, encode_node_id, generate_nonce, identity_ref_from_user_hash, nonce_hash,
 };
-use d2_transport::JoinReach;
+use d2_transport::{
+    JoinReach,
+    udp::{canonical_addr, validate_endpoint_ip},
+};
 use subtle::ConstantTimeEq;
 
 use super::{
@@ -156,10 +160,80 @@ pub(super) struct LinkGame {
     game_uid: i64,
     pub(super) node_id: String,
     pub(super) local_id: u16,
+    region_id: String,
+    player_hosted: bool,
+    host_name: String,
     digest: Option<[u8; 32]>,
     attempts: Vec<Attempt>,
     /// The durable offered `(lease_id, lease_epoch)` backing each reserved seat on this game.
     reservations: Vec<(RealmIdentity, u64, u64)>,
+}
+
+/// Optional `0xE5` region preference attached to a game creation request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::realm::gateway) struct CreatePreference {
+    pub preferred_region: Option<String>,
+    pub allow_community: bool,
+    pub client_rtts: Vec<(String, u16)>,
+}
+
+fn sanitize_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_label(raw: &str, fallback: &str) -> String {
+    let clean = sanitize_text(raw.trim(), ms::MAX_REGION_LABEL_LEN);
+    if clean.is_empty() {
+        sanitize_text(fallback, ms::MAX_REGION_LABEL_LEN)
+    } else {
+        clean
+    }
+}
+
+fn sanitize_host_name(raw: &str) -> String {
+    sanitize_text(raw.trim(), ms::MAX_HOST_NAME_LEN)
+}
+
+fn effective_region_id(node: &OnlineNode) -> Option<String> {
+    if mc::is_valid_region_id(&node.region) {
+        Some(node.region.clone())
+    } else if mc::is_valid_region_id(&node.node_id) {
+        Some(node.node_id.clone())
+    } else {
+        None
+    }
+}
+
+fn node_game_meta(node: Option<&OnlineNode>, node_id: &str) -> (String, bool, String) {
+    match node {
+        Some(node) if node.tier == ms::REGION_TIER_COMMUNITY => (
+            effective_region_id(node).unwrap_or_default(),
+            true,
+            sanitize_host_name(&node.host_name),
+        ),
+        Some(node) => (
+            effective_region_id(node).unwrap_or_default(),
+            false,
+            String::new(),
+        ),
+        None => (
+            mc::is_valid_region_id(node_id)
+                .then(|| node_id.to_owned())
+                .unwrap_or_default(),
+            false,
+            String::new(),
+        ),
+    }
 }
 
 /// A join in flight toward this game: its own slot, apart from the seat reservation an earlier ticket holds.
@@ -324,6 +398,9 @@ impl Meta {
                 game_uid: self.game_uid,
                 node_id: self.node_id,
                 local_id: self.local_id,
+                region_id: String::new(),
+                player_hosted: false,
+                host_name: String::new(),
                 digest: self.digest,
                 attempts: Vec::new(),
                 reservations: Vec::new(),
@@ -418,6 +495,8 @@ impl Games {
                 old.insert(link.game_uid, (handle, game));
             }
         }
+        let online = self.hub().and_then(|hub| hub.online_node(node_id));
+        let (region_id, player_hosted, host_name) = node_game_meta(online.as_ref(), node_id);
         let mut fresh = Vec::new();
         for meta in metas {
             match old.remove(&meta.game_uid) {
@@ -430,6 +509,15 @@ impl Games {
                         game.pending = kept.pending;
                         game.last_event = kept.last_event;
                         if let (Some(link), Some(kept)) = (game.link.as_mut(), kept.link) {
+                            if online.is_some() {
+                                link.region_id = region_id.clone();
+                                link.player_hosted = player_hosted;
+                                link.host_name = host_name.clone();
+                            } else {
+                                link.region_id = kept.region_id;
+                                link.player_hosted = kept.player_hosted;
+                                link.host_name = kept.host_name;
+                            }
                             link.attempts = kept.attempts;
                             link.reservations = kept.reservations;
                             link.retain_reservations(&game.pending);
@@ -475,8 +563,15 @@ impl Games {
         if let Some(handle) = self.handle_of(meta.game_uid) {
             return Some(handle);
         }
+        let online = self.hub().and_then(|hub| hub.online_node(&meta.node_id));
+        let (region_id, player_hosted, host_name) = node_game_meta(online.as_ref(), &meta.node_id);
         let handle = self.free_handle(meta.local_id)?;
-        let game = meta.lobby_game(description)?;
+        let mut game = meta.lobby_game(description)?;
+        if let Some(link) = game.link.as_mut() {
+            link.region_id = region_id;
+            link.player_hosted = player_hosted;
+            link.host_name = host_name;
+        }
         self.games.insert(handle, game);
         Some(handle)
     }
@@ -585,10 +680,165 @@ impl Games {
             .flat_map(|link| link.creating.iter().map(|creating| &creating.owner))
     }
 
+    /// Current `0xE5` region catalog when link mode is active (`None` in legacy/RESP mode).
+    pub(in crate::realm::gateway) fn regions_catalog(&self) -> Option<Vec<ms::RegionBucket>> {
+        let link = self.link.as_ref()?;
+        let hub = &link.hub;
+        let active_key = hub.active_signing_key();
+        let mut games_by_node: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut seats_by_node: BTreeMap<&str, usize> = BTreeMap::new();
+        for game in self.games.values() {
+            if let Some(link) = &game.link {
+                *games_by_node.entry(&link.node_id).or_default() += 1;
+                *seats_by_node.entry(&link.node_id).or_default() += game.held_seats();
+            }
+        }
+        struct OfficialAcc {
+            label: Option<String>,
+            probe_addrs: Vec<SocketAddr>,
+            active_games: u16,
+            free_seats: u16,
+        }
+        let mut official: BTreeMap<String, OfficialAcc> = BTreeMap::new();
+        let mut community: Vec<ms::RegionBucket> = Vec::new();
+        for node in hub.online_nodes() {
+            if active_key.is_some_and(|key_id| !node.acked_key_ids.contains(&key_id)) {
+                continue;
+            }
+            let Some(candidates) =
+                usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
+            else {
+                continue;
+            };
+            let active_games = u16::try_from(
+                games_by_node
+                    .get(node.node_id.as_str())
+                    .copied()
+                    .unwrap_or(0),
+            )
+            .unwrap_or(u16::MAX);
+            let used = seats_by_node
+                .get(node.node_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let free_seats =
+                u16::try_from(usize::from(node.max_seats).saturating_sub(used)).unwrap_or(u16::MAX);
+            match node.tier {
+                ms::REGION_TIER_OFFICIAL => {
+                    let Some(region_id) = effective_region_id(&node) else {
+                        continue;
+                    };
+                    let entry = official.entry(region_id).or_insert_with(|| OfficialAcc {
+                        label: None,
+                        probe_addrs: Vec::new(),
+                        active_games: 0,
+                        free_seats: 0,
+                    });
+                    if entry.label.is_none() {
+                        let clean = sanitize_text(node.label.trim(), ms::MAX_REGION_LABEL_LEN);
+                        if !clean.is_empty() {
+                            entry.label = Some(clean);
+                        }
+                    }
+                    entry.active_games = entry.active_games.saturating_add(active_games);
+                    entry.free_seats = entry.free_seats.saturating_add(free_seats);
+                    for addr in candidates.into_iter().map(canonical_addr) {
+                        if entry.probe_addrs.len() >= ms::MAX_REGION_PROBE_ADDRS {
+                            break;
+                        }
+                        if !entry.probe_addrs.contains(&addr) {
+                            entry.probe_addrs.push(addr);
+                        }
+                    }
+                }
+                ms::REGION_TIER_COMMUNITY => {
+                    if !mc::is_valid_region_id(&node.node_id) {
+                        continue;
+                    }
+                    let mut probe_addrs = Vec::new();
+                    for addr in candidates.into_iter().map(canonical_addr) {
+                        if probe_addrs.len() >= ms::MAX_REGION_PROBE_ADDRS {
+                            break;
+                        }
+                        if !probe_addrs.contains(&addr) {
+                            probe_addrs.push(addr);
+                        }
+                    }
+                    community.push(ms::RegionBucket {
+                        region_id: node.node_id.clone(),
+                        label: sanitize_label(&node.label, &node.node_id),
+                        tier: ms::REGION_TIER_COMMUNITY,
+                        player_hosted: true,
+                        host_name: sanitize_host_name(&node.host_name),
+                        probe_addrs,
+                        active_games,
+                        free_seats,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut buckets: Vec<ms::RegionBucket> = official
+            .into_iter()
+            .map(|(region_id, acc)| ms::RegionBucket {
+                label: acc.label.unwrap_or_else(|| region_id.clone()),
+                region_id,
+                tier: ms::REGION_TIER_OFFICIAL,
+                player_hosted: false,
+                host_name: String::new(),
+                probe_addrs: acc.probe_addrs,
+                active_games: acc.active_games,
+                free_seats: acc.free_seats,
+            })
+            .collect();
+        community.sort_by(|a, b| {
+            (Reverse(a.free_seats), &a.region_id).cmp(&(Reverse(b.free_seats), &b.region_id))
+        });
+        buckets.extend(community);
+        buckets.truncate(ms::MAX_REGION_CATALOG_ENTRIES);
+        Some(buckets)
+    }
+
+    /// Per-game `0xE5` region/host metadata for the given listed game names.
+    pub(in crate::realm::gateway) fn game_region_meta(
+        &self,
+        listed_names: &[&str],
+    ) -> Vec<ms::GameRegionMeta> {
+        let mut entries = Vec::new();
+        for &name in listed_names {
+            if entries.len() >= ms::MAX_GAME_META_ENTRIES {
+                break;
+            }
+            let Some(handle) = self.find(name) else {
+                continue;
+            };
+            let game = &self.games[&handle];
+            let Some(link) = &game.link else {
+                continue;
+            };
+            let game_name = sanitize_text(&game.settings.game_name, ms::MAX_GAME_NAME_LEN);
+            if game_name.is_empty() {
+                continue;
+            }
+            let region_id = if mc::is_valid_region_id(&link.region_id) {
+                link.region_id.clone()
+            } else {
+                String::new()
+            };
+            entries.push(ms::GameRegionMeta {
+                game_name,
+                region_id,
+                player_hosted: link.player_hosted,
+                host_name: sanitize_host_name(&link.host_name),
+            });
+        }
+        entries
+    }
+
     // ---- create ----------------------------------------------------------------------------------------------------
 
-    /// Nodes that can take a new game, least loaded first: online, with the active key acknowledged and room for a seat.
-    fn create_targets(&self, hub: &LinkHub) -> Vec<OnlineNode> {
+    /// Nodes that can take a new game, honoring `0xE5` region preference and opt-in community rules.
+    fn create_targets(&self, hub: &LinkHub, pref: &CreatePreference) -> Vec<OnlineNode> {
         let Some(key_id) = hub.active_signing_key() else {
             return Vec::new();
         };
@@ -598,7 +848,7 @@ impl Games {
                 *load.entry(&link.node_id).or_default() += game.held_seats();
             }
         }
-        let mut nodes: Vec<(usize, OnlineNode)> = hub
+        let eligible = hub
             .online_nodes()
             .into_iter()
             .filter(|node| node.acked_key_ids.contains(&key_id))
@@ -607,10 +857,38 @@ impl Games {
                     .is_some()
             })
             .map(|node| (load.get(node.node_id.as_str()).copied().unwrap_or(0), node))
-            .filter(|(used, node)| *used < usize::from(node.max_seats))
+            .filter(|(used, node)| *used < usize::from(node.max_seats));
+
+        if let Some(target) = pref.preferred_region.as_deref() {
+            let mut nodes: Vec<(usize, OnlineNode)> = eligible
+                .filter(|(_, node)| match node.tier {
+                    ms::REGION_TIER_COMMUNITY => {
+                        pref.allow_community && (node.node_id == target || node.region == target)
+                    }
+                    ms::REGION_TIER_OFFICIAL => node.region == target || node.node_id == target,
+                    _ => false,
+                })
+                .collect();
+            nodes.sort_by(|a, b| (a.1.tier, a.0, &a.1.node_id).cmp(&(b.1.tier, b.0, &b.1.node_id)));
+            return nodes.into_iter().map(|(_, node)| node).collect();
+        }
+
+        // Auto scheduling is restricted strictly to official tier 1 nodes.
+        let mut nodes: Vec<(u16, usize, OnlineNode)> = eligible
+            .filter(|(_, node)| node.tier == ms::REGION_TIER_OFFICIAL)
+            .map(|(used, node)| {
+                let rtt_ms = effective_region_id(&node)
+                    .and_then(|rtt_key| {
+                        pref.client_rtts
+                            .iter()
+                            .find_map(|(id, rtt)| (*id == rtt_key).then_some(*rtt))
+                    })
+                    .unwrap_or(u16::MAX);
+                (rtt_ms, used, node)
+            })
             .collect();
-        nodes.sort_by(|a, b| (a.0, &a.1.node_id).cmp(&(b.0, &b.1.node_id)));
-        nodes.into_iter().map(|(_, node)| node).collect()
+        nodes.sort_by(|a, b| (a.0, a.1, &a.2.node_id).cmp(&(b.0, b.1, &b.2.node_id)));
+        nodes.into_iter().map(|(_, _, node)| node).collect()
     }
 
     fn create_begin(
@@ -619,6 +897,7 @@ impl Games {
         request: &mc::CreateGame,
         choice: Option<bool>,
         rotw_allowed: bool,
+        pref: &CreatePreference,
     ) -> Decision<CreatePlan> {
         let (difficulty, _) =
             create_request(self.namespace, selected, request, choice, rotw_allowed)?;
@@ -636,7 +915,7 @@ impl Games {
         if self.owners().any(|who| conflicts(who, &owner)) {
             return Err(result::LOGON_FAILED);
         }
-        let nodes = self.create_targets(&hub);
+        let nodes = self.create_targets(&hub, pref);
         if nodes.is_empty() {
             return Err(DOWN);
         }
@@ -672,11 +951,11 @@ impl Games {
     }
 
     /// The reserved game is in the lobby once the node confirmed it; the in-flight name and owner are released either way.
-    fn create_commit(&mut self, plan: &CreatePlan, ran: Decision<i64>) -> Decision<u16> {
+    fn create_commit(&mut self, plan: &CreatePlan, ran: Decision<(i64, OnlineNode)>) -> Decision<u16> {
         if let Some(link) = self.link.as_mut() {
             link.creating.retain(|c| c.name != plan.name_key);
         }
-        let game_uid = ran?;
+        let (game_uid, chosen) = ran?;
         self.tick().map_err(|_| DOWN)?;
         let handle = match self.handle_of(game_uid) {
             Some(handle) => handle,
@@ -688,9 +967,14 @@ impl Games {
                     .ok_or(DOWN)?
             }
         };
+        let (region_id, player_hosted, host_name) = node_game_meta(Some(&chosen), &chosen.node_id);
         let game = self.games.get_mut(&handle).ok_or(DOWN)?;
         game.settings.description.clone_from(&plan.description);
-        game.link.as_ref().map(|link| link.local_id).ok_or(DOWN)
+        let link = game.link.as_mut().ok_or(DOWN)?;
+        link.region_id = region_id;
+        link.player_hosted = player_hosted;
+        link.host_name = host_name;
+        Ok(link.local_id)
     }
 
     // ---- join ------------------------------------------------------------------------------------------------------
@@ -756,6 +1040,16 @@ impl Games {
         let candidates =
             usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
                 .ok_or(DOWN)?;
+        let valid_client = seat.peer_addr.map(canonical_addr).filter(|addr| {
+            addr.port() != 0 && !addr.ip().is_unspecified() && validate_endpoint_ip(addr.ip()).is_ok()
+        });
+        let node_needs_punch = node.tier == ms::REGION_TIER_COMMUNITY
+            || node.observed_addr.map(canonical_addr).is_some_and(|obs| {
+                obs.is_ipv4()
+                    && candidates.iter().any(|&c| canonical_addr(c) == obs)
+                    && !self.advertised.contains(&obs.ip())
+            });
+        let punch_peer = if node_needs_punch { valid_client } else { None };
         let game_uid = link.game_uid;
         let local_id = link.local_id;
         let (edition, character_flags) = (game.edition, game.flags);
@@ -776,6 +1070,7 @@ impl Games {
             node,
             candidates,
             identity,
+            punch_peer,
         };
         // The seat counts against the game while the offer is in flight, beside any reservation an earlier ticket holds.
         self.games
@@ -863,7 +1158,24 @@ impl Games {
             link.reservations
                 .push((plan.owner.clone(), offered.lease_id, offered.lease_epoch));
         }
-        Ok(plan.answer(offered.ticket.clone()))
+        let reach = if let Some(punch_peer) = plan.punch_peer {
+            let hint = PunchHint {
+                lease_id: offered.lease_id,
+                lease_epoch: offered.lease_epoch,
+                game_uid: uid(plan.game_uid),
+                ticket_nonce_hash: offered.ticket_nonce_hash,
+                punch_peer,
+                punch_start_hub_ms: plan.hub.hub_unix_ms().saturating_add(100),
+            };
+            if plan.hub.send_punch_hint(&plan.node.node_id, hint) {
+                JoinReach::Punch
+            } else {
+                JoinReach::Direct
+            }
+        } else {
+            JoinReach::Direct
+        };
+        Ok(plan.answer(offered.ticket.clone(), reach))
     }
 }
 
@@ -878,7 +1190,7 @@ struct CreatePlan {
 
 impl CreatePlan {
     /// Reserve the `game_uid`, ask the node to create it, and wait for the node's `GameOpen` to commit; no lock is held.
-    fn run(&self) -> Decision<i64> {
+    fn run(&self) -> Decision<(i64, OnlineNode)> {
         for node in &self.nodes {
             let reserved = self.hub.link().with(|l| {
                 l.reserve_game(&ReserveReq {
@@ -926,7 +1238,7 @@ impl CreatePlan {
                 // A timed-out create may still have opened a game: never retry elsewhere.
                 Err(_) => return Err(DOWN),
             }
-            return self.await_open(game_uid);
+            return self.await_open(game_uid).map(|uid| (uid, node.clone()));
         }
         Err(DOWN)
     }
@@ -964,6 +1276,8 @@ pub(in crate::realm::gateway) struct Seat {
     pub identity: Option<VerifiedIdentity>,
     /// The connection's id: a retry on the same connection supersedes its own unclaimed offer.
     pub conn: Option<u64>,
+    /// Client's observed QUIC UDP socket address when known, for D7 hole-punch coordination.
+    pub peer_addr: Option<SocketAddr>,
 }
 
 struct JoinPlan {
@@ -983,6 +1297,7 @@ struct JoinPlan {
     node: OnlineNode,
     candidates: Vec<SocketAddr>,
     identity: VerifiedIdentity,
+    punch_peer: Option<SocketAddr>,
 }
 
 /// A seat the node acknowledged and the ticket signed for it.
@@ -990,6 +1305,7 @@ struct Offered {
     ticket: Vec<u8>,
     lease_id: u64,
     lease_epoch: u64,
+    ticket_nonce_hash: [u8; 32],
     /// Authoritative offer deadline from `T-GRANT` (hub authorization clock).
     expires_at: crate::native::link_pg::model::Ts,
     /// Predecessor `offered` lease IDs of the same connection revoked by `T-GRANT`.
@@ -1058,6 +1374,7 @@ impl JoinPlan {
         };
         let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
         let expires_at = lease.expires_at;
+        let ticket_nonce_hash = sha256(&nonce);
         let dev_menu_allowed = dev_menu || hub.dev_menu_listed(&hero.account);
         match self.offer_and_sign(
             hero,
@@ -1072,6 +1389,7 @@ impl JoinPlan {
                 ticket,
                 lease_id,
                 lease_epoch,
+                ticket_nonce_hash,
                 expires_at,
                 superseded,
             }),
@@ -1160,7 +1478,7 @@ impl JoinPlan {
     }
 
     /// The join answer, with the node's endpoint and the ticket that precede it on the lobby stream.
-    fn answer(&self, ticket: Vec<u8>) -> Joined {
+    fn answer(&self, ticket: Vec<u8>, reach: JoinReach) -> Joined {
         let request_id = self.request_id;
         let first_v4 = self.candidates.iter().find_map(|addr| match addr {
             SocketAddr::V4(addr) => Some(*addr.ip()),
@@ -1170,9 +1488,10 @@ impl JoinPlan {
             request_id,
             self.candidates.clone(),
             self.node.cert_sha256,
-            JoinReach::Direct,
+            reach,
         );
-        endpoint.player_hosted = self.node.endpoint.player_hosted;
+        endpoint.player_hosted =
+            self.node.tier == ms::REGION_TIER_COMMUNITY || self.node.endpoint.player_hosted;
         endpoint.ticket = ticket;
         Joined {
             reply: ms::JoinGame {
@@ -1258,6 +1577,17 @@ impl Access<'_> {
         })
     }
 
+    pub(in crate::realm::gateway) fn game_region_meta(
+        &mut self,
+        listed_names: &[&str],
+    ) -> io::Result<Vec<ms::GameRegionMeta>> {
+        Ok(match self {
+            Self::Held(_) => Vec::new(),
+            Self::Shared(games) => lock_games(games)?.game_region_meta(listed_names),
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::realm::gateway) fn create(
         &mut self,
         hero: &Selected,
@@ -1265,6 +1595,25 @@ impl Access<'_> {
         choice: Option<bool>,
         rotw_allowed: bool,
         quic: bool,
+    ) -> io::Result<ms::CreateGame> {
+        self.create_with_preference(
+            hero,
+            request,
+            choice,
+            rotw_allowed,
+            quic,
+            &CreatePreference::default(),
+        )
+    }
+
+    pub(in crate::realm::gateway) fn create_with_preference(
+        &mut self,
+        hero: &Selected,
+        request: &mc::CreateGame,
+        choice: Option<bool>,
+        rotw_allowed: bool,
+        quic: bool,
+        pref: &CreatePreference,
     ) -> io::Result<ms::CreateGame> {
         let games = match self {
             Self::Held(games) => {
@@ -1278,7 +1627,7 @@ impl Access<'_> {
             unknown: 0,
             result,
         };
-        let planned = lock_games(games)?.create_begin(hero, request, choice, rotw_allowed);
+        let planned = lock_games(games)?.create_begin(hero, request, choice, rotw_allowed, pref);
         let plan = match planned {
             Ok(plan) => plan,
             Err(code) => return Ok(reply(code, 0)),

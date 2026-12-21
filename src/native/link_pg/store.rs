@@ -25,6 +25,7 @@ pub(crate) trait LinkStore {
     fn cert_by_fp(&mut self, fp: &[u8; 32]) -> TxResult<Option<Cert>>;
     fn put_cert(&mut self, cert: &Cert) -> TxResult<()>;
     fn delete_cert(&mut self, fp: &[u8; 32]) -> TxResult<()>;
+    fn delete_node_certs(&mut self, node_id: &str) -> TxResult<()>;
 
     fn boot(&mut self, node_id: &str, boot_id: &[u8]) -> TxResult<Option<Boot>>;
     fn current_boot(&mut self, node_id: &str) -> TxResult<Option<Boot>>;
@@ -87,6 +88,18 @@ pub(crate) trait LinkStore {
     fn put_key_ack(&mut self, node_id: &str, key_id: i16, at: Ts) -> TxResult<()>;
     /// A fresh boot has seen no keys yet.
     fn clear_key_acks(&mut self, node_id: &str) -> TxResult<()>;
+
+    fn put_audit_event(&mut self, row: &AuditEventRow) -> TxResult<()>;
+    fn latest_audit_event(&mut self, node_id: &str, boot_id: Id16) -> TxResult<Option<AuditEventRow>>;
+    fn audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+        seq: u64,
+    ) -> TxResult<Option<AuditEventRow>>;
+    fn list_audit_events(&mut self, node_id: &str, boot_id: Id16) -> TxResult<Vec<AuditEventRow>>;
+    fn put_audit_alert(&mut self, alert: &AuditAlertRow) -> TxResult<()>;
+    fn list_audit_alerts(&mut self, node_id: Option<&str>) -> TxResult<Vec<AuditAlertRow>>;
 
     fn savepoint(&mut self, name: &str) -> TxResult<()>;
     fn rollback_to(&mut self, name: &str) -> TxResult<()>;

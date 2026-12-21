@@ -2,7 +2,7 @@
 
 use std::{
     hash::Hash,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
 };
 
@@ -22,7 +22,14 @@ const MAX_KEYS: usize = 65_536;
 pub(super) struct Origin {
     pub conn: ConnId,
     pub peer: IpAddr,
+    pub peer_port: u16,
     pub limits: Arc<Limits>,
+}
+
+impl Origin {
+    pub(super) fn peer_addr(&self) -> Option<SocketAddr> {
+        (self.peer_port != 0).then(|| SocketAddr::new(self.peer, self.peer_port))
+    }
 }
 
 pub(super) struct Limits {
@@ -116,6 +123,7 @@ mod tests {
         let sources = [
             ("gateway.rs", include_str!("../gateway.rs")),
             ("bncs.rs", include_str!("bncs.rs")),
+            ("enroll.rs", include_str!("bncs/enroll.rs")),
             ("tickets.rs", include_str!("bncs/tickets.rs")),
             ("mcp.rs", include_str!("mcp.rs")),
             ("games.rs", include_str!("games.rs")),

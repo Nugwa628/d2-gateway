@@ -1,5 +1,7 @@
 //! Journaled authority operations: nodes, ticket keys and account bindings and the dev-menu allowlist.
 
+use std::{collections::BTreeSet, time::Duration};
+
 use super::{Ctx, end_lease};
 use crate::native::link_pg::{journal::JournalOp, model::*, store::LinkStore};
 
@@ -11,6 +13,28 @@ pub(crate) struct NodeSpec {
     pub max_seats: i32,
     pub lease_ttl_ms: i32,
     pub fingerprint: [u8; 32],
+    pub region: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommunityEnrollSpec {
+    pub owner_identity_hash: [u8; 32],
+    pub host_name: String,
+    pub node_fp: [u8; 32],
+    pub region: String,
+    pub label: String,
+    pub max_seats: u16,
+    pub lease_duration: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommunityEnrollResult {
+    pub node_id: String,
+    pub gsid: u16,
+    pub expires_at: Ts,
+    pub lease_ttl_ms: u32,
+    pub cert_rotated: bool,
 }
 
 fn valid_node_id(id: &str) -> bool {
@@ -52,8 +76,110 @@ pub(crate) fn t_node_add(
             max_seats: spec.max_seats,
             lease_ttl_ms: spec.lease_ttl_ms,
             fp: spec.fingerprint,
+            region: spec.region.clone(),
+            label: spec.label.clone(),
         },
     )
+}
+
+pub(crate) fn t_enroll_community_node(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    req: &CommunityEnrollSpec,
+) -> TxResult<CommunityEnrollResult> {
+    if req.lease_duration.is_zero() {
+        return Err(TxError::Invalid("community lease duration must be positive"));
+    }
+    let max_seats = i32::from(req.max_seats.clamp(1, 64));
+    let lease_ttl_ms = d2_link::REMOTE_LEASE_TTL_MS;
+    let lease_ttl_i32 =
+        i32::try_from(lease_ttl_ms).map_err(|_| TxError::Invalid("lease ttl out of range"))?;
+    let expires_at = ctx.now.plus(req.lease_duration);
+
+    if let Some(cert) = s.cert_by_fp(&req.node_fp)? {
+        let same_owner = s.node(&cert.node_id)?.is_some_and(|n| {
+            n.tier == 2 && n.owner_identity_hash == Some(req.owner_identity_hash)
+        });
+        if !same_owner {
+            return Err(TxError::Invalid(
+                "node certificate already enrolled to another node",
+            ));
+        }
+    }
+
+    let nodes = s.nodes()?;
+    let existing = nodes
+        .iter()
+        .find(|n| n.tier == 2 && n.owner_identity_hash == Some(req.owner_identity_hash));
+
+    let (node_id, gsid, cert_rotated) = if let Some(found) = existing {
+        let locked = s
+            .node(&found.node_id)?
+            .ok_or(TxError::Invalid("community node disappeared"))?;
+        if locked.revoked_at.is_some() {
+            return Err(TxError::Invalid("community node is revoked"));
+        }
+        let gsid = u16::try_from(locked.gsid)
+            .map_err(|_| TxError::Invalid("stored community gsid out of range"))?;
+        let certs = s.certs(&locked.node_id)?;
+        let same_cert =
+            certs.len() == 1 && certs[0].fp == req.node_fp && certs[0].role == CertRole::Current;
+        (locked.node_id, gsid, !same_cert)
+    } else {
+        let used_gsids: BTreeSet<i32> = nodes.iter().map(|n| n.gsid).collect();
+        let used_ids: BTreeSet<&str> = nodes.iter().map(|n| n.node_id.as_str()).collect();
+        let max_existing = nodes.iter().map(|n| n.gsid).max().unwrap_or(0);
+        let start = max_existing.saturating_add(1).max(1000);
+        let upper = i32::from(u16::MAX);
+        let gsid_i32 = (start..=upper)
+            .chain(1000..start.min(upper + 1))
+            .chain(1..1000)
+            .find(|g| !used_gsids.contains(g))
+            .ok_or_else(|| TxError::Busy("no free community gsid available".into()))?;
+        let gsid = u16::try_from(gsid_i32).map_err(|_| TxError::Invalid("gsid out of range"))?;
+
+        let h = &req.owner_identity_hash;
+        let primary = format!("c-{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]);
+        let node_id = if !used_ids.contains(primary.as_str()) {
+            primary
+        } else {
+            let by_gsid = format!("c-{gsid}");
+            if !used_ids.contains(by_gsid.as_str()) {
+                by_gsid
+            } else {
+                (1u32..)
+                    .map(|n| format!("c-{gsid}-{n}"))
+                    .find(|id| valid_node_id(id) && !used_ids.contains(id.as_str()))
+                    .ok_or_else(|| TxError::Busy("no free community node id available".into()))?
+            }
+        };
+        (node_id, gsid, false)
+    };
+
+    journaled(
+        s,
+        ctx,
+        JournalOp::CommunityEnroll {
+            node_id: node_id.clone(),
+            gsid: i32::from(gsid),
+            max_seats,
+            lease_ttl_ms: lease_ttl_i32,
+            fp: req.node_fp,
+            region: req.region.clone(),
+            label: req.label.clone(),
+            host_name: req.host_name.clone(),
+            owner_identity_hash: req.owner_identity_hash,
+            expires_at,
+        },
+    )?;
+
+    Ok(CommunityEnrollResult {
+        node_id,
+        gsid,
+        expires_at,
+        lease_ttl_ms,
+        cert_rotated,
+    })
 }
 
 /// Add a new current fingerprint and demote the old one to `previous`.
@@ -311,13 +437,65 @@ pub(crate) fn apply_op(
             max_seats,
             lease_ttl_ms,
             fp,
+            region,
+            label,
         } => {
             if s.node(node_id)?.is_none() {
                 let mut node = Node::new(node_id, *gsid, *tier, *max_seats, *lease_ttl_ms);
                 node.enrolled_at = now;
+                node.region = region.clone();
+                node.label = label.clone();
                 s.put_node(&node)?;
             }
             if s.cert_by_fp(fp)?.is_none() {
+                s.put_cert(&Cert {
+                    fp: *fp,
+                    node_id: node_id.clone(),
+                    role: CertRole::Current,
+                })?;
+            }
+        }
+        JournalOp::CommunityEnroll {
+            node_id,
+            gsid,
+            max_seats,
+            lease_ttl_ms,
+            fp,
+            region,
+            label,
+            host_name,
+            owner_identity_hash,
+            expires_at,
+        } => {
+            let (mut node, existed) = match s.node(node_id)? {
+                Some(existing) => {
+                    if existing.revoked_at.is_some() {
+                        return Err(TxError::Invalid("community node is revoked"));
+                    }
+                    (existing, true)
+                }
+                None => {
+                    let mut created = Node::new(node_id, *gsid, 2, *max_seats, *lease_ttl_ms);
+                    created.enrolled_at = now;
+                    (created, false)
+                }
+            };
+            let certs = s.certs(node_id)?;
+            let same =
+                certs.len() == 1 && certs[0].fp == *fp && certs[0].role == CertRole::Current;
+            node.max_seats = *max_seats;
+            node.lease_ttl_ms = *lease_ttl_ms;
+            node.region = region.clone();
+            node.label = label.clone();
+            node.host_name = host_name.clone();
+            node.owner_identity_hash = Some(*owner_identity_hash);
+            node.expires_at = Some(*expires_at);
+            if existed && !same {
+                node.link_epoch = s.next_seq(Seq::Epoch)?;
+            }
+            s.put_node(&node)?;
+            if !same {
+                s.delete_node_certs(node_id)?;
                 s.put_cert(&Cert {
                     fp: *fp,
                     node_id: node_id.clone(),

@@ -128,11 +128,24 @@ impl Read for Until<'_> {
     }
 }
 
+fn sanitize_observed_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    let addr = d2_transport::udp::canonical_addr(addr);
+    if addr.port() != 0
+        && !addr.ip().is_unspecified()
+        && d2_transport::udp::validate_endpoint_ip(addr.ip()).is_ok()
+    {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
 fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
     let hello_deadline = Instant::now() + hub.config().hello_deadline;
     let Some(fingerprint) = conn.peer_fingerprint() else {
         return close_with(conn, Close::Naut);
     };
+    let peer_addr = sanitize_observed_addr(conn.remote_address());
     let Ok(mut stream) = conn.accept_bi() else {
         return;
     };
@@ -155,7 +168,7 @@ fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
         return close_with(conn, Close::Lref);
     };
     let (mut handler, inbox) =
-        Handler::with_deadline(hub.clone(), Some(fingerprint), hello_deadline);
+        Handler::with_deadline(hub.clone(), Some(fingerprint), peer_addr, hello_deadline);
     let closer = conn.clone();
     handler
         .terminal()

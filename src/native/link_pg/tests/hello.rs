@@ -323,6 +323,55 @@ fn lease_state<R: Rig>(rig: &mut R, id: i64) -> LeaseState {
     lease(rig, id).state
 }
 
+fn community_node_links_until_expiry_then_is_refused<R: Rig>(rig: &mut R) {
+    let (enrolled, session) = link_community_node(rig, 0x31, 0x41, 1, secs(3600));
+    let inc = meta(rig).incarnation;
+    let resume = welcome(
+        rig,
+        &hello_req(&enrolled.node_id, 0x41, 1, 2, session.generation, inc),
+    );
+    assert_eq!(resume.case, HelloCase::Resume);
+    let session = crate::native::link_pg::tx::Session {
+        generation: resume.generation,
+        ..session
+    };
+
+    let g = open_game(rig, &session, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    let offered = grant(rig, &grant_req(&enrolled.node_id, g, "alice", "Iris", 1));
+    assert_eq!(offered.state, LeaseState::Offered);
+
+    rig.clock().advance(secs(3601));
+    assert_eq!(
+        refused(rig, &hello_req(&enrolled.node_id, 0x41, 2, 3, 0, ZERO_ID)),
+        Refusal::Naut
+    );
+    assert_eq!(
+        refused(
+            rig,
+            &hello_req(&enrolled.node_id, 0x41, 1, 4, session.generation, inc)
+        ),
+        Refusal::Naut
+    );
+    let err = rig
+        .link(|l| l.renew(&session, &Default::default()))
+        .unwrap_err();
+    assert!(matches!(err, TxError::Refuse(Refusal::Naut)), "{err:?}");
+
+    seed_character(rig, "bob", "Bo", 37, 2);
+    bind(rig, "bob");
+    let mut req = grant_req(&enrolled.node_id, g, "bob", "Bo", 2);
+    req.expected_link_epoch = session.generation;
+    req.key_id = active_key(rig);
+    assert_eq!(
+        rig.link(|l| l.grant(&req)).unwrap(),
+        crate::native::link_pg::tx::lease::GrantOutcome::Unavailable(
+            crate::native::link_pg::tx::lease::Unavailable::Node
+        )
+    );
+}
+
 scenarios!(
     a_lease_listed_twice_in_held_ends_the_hello_without_effect,
     fresh_then_resume_advances_the_generation,
@@ -335,4 +384,5 @@ scenarios!(
     reconciliation_keeps_revokes_and_never_extends_pending_deadlines,
     a_fresh_boot_revokes_seats_and_retires_games,
     the_committed_final_answers_after_a_generation_bump,
+    community_node_links_until_expiry_then_is_refused,
 );

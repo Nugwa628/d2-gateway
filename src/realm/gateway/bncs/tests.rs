@@ -475,10 +475,11 @@ mod quic {
     const WRONG: [u8; 20] = [0; 20];
 
     impl Peer {
-        fn quic(store: SocketAddr, limits: &Arc<Limits>, ip: &str) -> Self {
+        pub(super) fn quic(store: SocketAddr, limits: &Arc<Limits>, ip: &str) -> Self {
             let origin = Origin {
                 conn: ConnId::next(),
                 peer: ip.parse().unwrap(),
+                peer_port: 0,
                 limits: limits.clone(),
             };
             Self {

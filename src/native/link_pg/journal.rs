@@ -52,6 +52,20 @@ pub(crate) enum JournalOp {
         max_seats: i32,
         lease_ttl_ms: i32,
         fp: [u8; 32],
+        region: String,
+        label: String,
+    },
+    CommunityEnroll {
+        node_id: String,
+        gsid: i32,
+        max_seats: i32,
+        lease_ttl_ms: i32,
+        fp: [u8; 32],
+        region: String,
+        label: String,
+        host_name: String,
+        owner_identity_hash: [u8; 32],
+        expires_at: Ts,
     },
     NodeRekey {
         node_id: String,
@@ -122,10 +136,45 @@ impl JournalOp {
                 max_seats,
                 lease_ttl_ms,
                 fp,
+                region,
+                label,
+            } => {
+                if region.is_empty() && label.is_empty() {
+                    format!(
+                        "node-add;{};{gsid};{tier};{max_seats};{lease_ttl_ms};{}",
+                        text(node_id),
+                        hex(fp)
+                    )
+                } else {
+                    format!(
+                        "node-add;{};{gsid};{tier};{max_seats};{lease_ttl_ms};{};{};{}",
+                        text(node_id),
+                        hex(fp),
+                        text(region),
+                        text(label)
+                    )
+                }
+            }
+            Self::CommunityEnroll {
+                node_id,
+                gsid,
+                max_seats,
+                lease_ttl_ms,
+                fp,
+                region,
+                label,
+                host_name,
+                owner_identity_hash,
+                expires_at,
             } => format!(
-                "node-add;{};{gsid};{tier};{max_seats};{lease_ttl_ms};{}",
+                "community-enroll;{};{gsid};{max_seats};{lease_ttl_ms};{};{};{};{};{};{}",
                 text(node_id),
-                hex(fp)
+                hex(fp),
+                text(region),
+                text(label),
+                text(host_name),
+                hex(owner_identity_hash),
+                expires_at.0
             ),
             Self::NodeRekey { node_id, fp } => {
                 format!("node-rekey;{};{}", text(node_id), hex(fp))
@@ -195,6 +244,42 @@ impl JournalOp {
                 max_seats: num(seats)?.try_into().ok()?,
                 lease_ttl_ms: num(ttl)?.try_into().ok()?,
                 fp: unhex(fp)?.try_into().ok()?,
+                region: String::new(),
+                label: String::new(),
+            },
+            ["node-add", id, gsid, tier, seats, ttl, fp, region, label] => Self::NodeAdd {
+                node_id: string(id)?,
+                gsid: num(gsid)?.try_into().ok()?,
+                tier: num(tier)?.try_into().ok()?,
+                max_seats: num(seats)?.try_into().ok()?,
+                lease_ttl_ms: num(ttl)?.try_into().ok()?,
+                fp: unhex(fp)?.try_into().ok()?,
+                region: string(region)?,
+                label: string(label)?,
+            },
+            [
+                "community-enroll",
+                id,
+                gsid,
+                seats,
+                ttl,
+                fp,
+                region,
+                label,
+                host_name,
+                owner_hash,
+                expires_at,
+            ] => Self::CommunityEnroll {
+                node_id: string(id)?,
+                gsid: num(gsid)?.try_into().ok()?,
+                max_seats: num(seats)?.try_into().ok()?,
+                lease_ttl_ms: num(ttl)?.try_into().ok()?,
+                fp: unhex(fp)?.try_into().ok()?,
+                region: string(region)?,
+                label: string(label)?,
+                host_name: string(host_name)?,
+                owner_identity_hash: unhex(owner_hash)?.try_into().ok()?,
+                expires_at: Ts(num(expires_at)?),
             },
             ["node-rekey", id, fp] => Self::NodeRekey {
                 node_id: string(id)?,
@@ -923,6 +1008,30 @@ mod tests {
                 max_seats: 64,
                 lease_ttl_ms: 30_000,
                 fp: [9; 32],
+                region: String::new(),
+                label: String::new(),
+            },
+            JournalOp::NodeAdd {
+                node_id: "fi-2".into(),
+                gsid: 5,
+                tier: 1,
+                max_seats: 64,
+                lease_ttl_ms: 30_000,
+                fp: [8; 32],
+                region: "eu-north".into(),
+                label: "Helsinki 2".into(),
+            },
+            JournalOp::CommunityEnroll {
+                node_id: "c-01020304".into(),
+                gsid: 1000,
+                max_seats: 16,
+                lease_ttl_ms: 30_000,
+                fp: [7; 32],
+                region: "us-east".into(),
+                label: "Community East".into(),
+                host_name: "host-a".into(),
+                owner_identity_hash: [0xAB; 32],
+                expires_at: Ts(1_700_086_400_000_000),
             },
             JournalOp::NodeRekey {
                 node_id: "fi-1".into(),

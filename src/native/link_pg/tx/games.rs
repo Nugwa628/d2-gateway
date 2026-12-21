@@ -23,7 +23,7 @@ pub(crate) enum ReserveOutcome {
         game_uid: i64,
         reserved_until: Ts,
     },
-    /// The node is unknown, revoked, not linked, or not a tier 1 node.
+    /// The node is unknown, revoked, expired, not linked, or not tier 1/2.
     NodeUnavailable,
 }
 
@@ -36,7 +36,11 @@ pub(crate) fn t_game_reserve(
     let Some(node) = s.node(&req.node_id)? else {
         return Ok(ReserveOutcome::NodeUnavailable);
     };
-    if node.revoked_at.is_some() || node.tier != 1 || s.current_boot(&node.node_id)?.is_none() {
+    if node.revoked_at.is_some()
+        || node.is_expired(ctx.now)
+        || !matches!(node.tier, 1 | 2)
+        || s.current_boot(&node.node_id)?.is_none()
+    {
         return Ok(ReserveOutcome::NodeUnavailable);
     }
     let game_uid = s.next_seq(Seq::Game)?;

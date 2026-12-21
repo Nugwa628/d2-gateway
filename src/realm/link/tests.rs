@@ -2169,6 +2169,8 @@ fn a_mirror_missing_the_journal_tail_fails_recovery_instead_of_being_taken_for_c
             max_seats: 8,
             lease_ttl_ms: 30_000,
             fingerprint: [fp; 32],
+            region: String::new(),
+            label: String::new(),
         };
         crate::native::link_pg::link::Link {
             hub: &mut hub,
@@ -2377,7 +2379,7 @@ fn a_failure_after_t_hello_releases_the_connected_guard() {
     rig.secs(11);
     let node = Node::new("fi-1", 0x11, 2);
     let (mut late, inbox) =
-        Handler::with_deadline(rig.hub.clone(), Some([0x11; 32]), Instant::now());
+        Handler::with_deadline(rig.hub.clone(), Some([0x11; 32]), None, Instant::now());
     let hello = hello_of(&node, |_| ());
     let Ok(admitted) = late.admit_hello(&hello) else {
         panic!("the hello is admitted")
@@ -3017,6 +3019,458 @@ fn hello_refusal_diagnostics_include_code_peer_and_mismatch_details() {
         non_hello_no_fp.contains("code=LPRO") && non_hello_no_fp.contains("peer=none"),
         "{non_hello_no_fp}"
     );
+}
+
+#[test]
+fn tier_two_forces_player_hosted_on_hello_and_heartbeat() {
+    let rig = Rig::new();
+    rig.enroll_with("comm-1", 10, 0x22, 2, "jp-ok", "Okinawa");
+    let mut node = Node::new("comm-1", 0x22, 1);
+    let (mut conn, _) = node.connect(&rig);
+
+    let online = rig.hub.online_node("comm-1").unwrap();
+    assert_eq!(online.tier, 2);
+    assert_eq!(online.region, "jp-ok");
+    assert_eq!(online.label, "Okinawa");
+    assert!(online.endpoint.player_hosted);
+
+    let (flow, _) = conn.send(heartbeat(1, vec![], vec![], 0x22));
+    assert_eq!(flow, Flow::Continue);
+    assert!(rig.hub.online_node("comm-1").unwrap().endpoint.player_hosted);
+
+    rig.enroll_with("op-1", 11, 0x33, 1, "us-east", "Virginia");
+    let mut op = Node::new("op-1", 0x33, 1);
+    let (mut op_conn, _) = op.connect(&rig);
+    assert!(!rig.hub.online_node("op-1").unwrap().endpoint.player_hosted);
+    let (flow, _) = op_conn.send(heartbeat(1, vec![], vec![], 0x33));
+    assert_eq!(flow, Flow::Continue);
+    assert!(!rig.hub.online_node("op-1").unwrap().endpoint.player_hosted);
+}
+
+#[test]
+fn community_node_expiry_filters_online_nodes_and_closes_on_heartbeat() {
+    let rig = Rig::new();
+    let enrolled = rig
+        .link(|l| {
+            l.enroll_community_node(&crate::native::link_pg::link::CommunityEnrollSpec {
+                owner_identity_hash: [0x44; 32],
+                host_name: "OkinawaHost".into(),
+                node_fp: [0x55; 32],
+                region: "jp-ok".into(),
+                label: "Okinawa".into(),
+                max_seats: 8,
+                lease_duration: Duration::from_secs(60),
+            })
+        })
+        .unwrap();
+    rig.hub.reload_certs().unwrap();
+
+    let mut node = Node::new(&enrolled.node_id, 0x55, 1);
+    let (mut conn, _) = node.connect(&rig);
+    let online = rig.hub.online_node(&enrolled.node_id).unwrap();
+    assert_eq!(online.tier, 2);
+    assert_eq!(online.host_name, "OkinawaHost");
+    assert_eq!(online.expires_at, Some(enrolled.expires_at));
+    assert!(online.endpoint.player_hosted);
+    assert_eq!(rig.hub.online_nodes().len(), 1);
+
+    rig.secs(61);
+    assert!(rig.hub.online_nodes().is_empty());
+    assert!(rig.hub.online_node(&enrolled.node_id).is_none());
+
+    let (flow, _) = conn.send(heartbeat(1, vec![], vec![], 0x55));
+    assert_eq!(flow, Flow::Close(Close::Lrev));
+}
+
+#[test]
+fn audit_journal_chain_persists_resumes_and_alerts_on_tamper() {
+    use d2_link::{AuditChainBuilder, AuditEvent, AuditEventKind};
+
+    let rig = Rig::new();
+    rig.enroll_with("comm-audit", 12, 0x66, 2, "jp-ok", "Okinawa");
+    let mut node = Node::new("comm-audit", 0x66, 7);
+    let (conn, _) = node.connect(&rig);
+
+    let mut builder = AuditChainBuilder::new();
+    let mut ev0 = AuditEvent::new(AuditEventKind::ItemDrop, 1_700_000_000_100, 42);
+    ev0.lease_id = 100;
+    ev0.character = "Sorceress".into();
+    ev0.item_fingerprint = 0xdead_beef;
+    ev0.amount_delta = 1;
+    ev0.detail = b"shako".to_vec();
+    let (_, wire0, _) = builder.push(&ev0).unwrap();
+
+    let mut ev1 = AuditEvent::new(AuditEventKind::GoldDelta, 1_700_000_000_200, 42);
+    ev1.lease_id = 100;
+    ev1.character = "Sorceress".into();
+    ev1.amount_delta = -5000;
+    let (_, wire1, _) = builder.push(&ev1).unwrap();
+
+    assert_eq!(conn.live().on_journal(&wire0), Flow::Continue);
+    assert_eq!(conn.live().on_journal(&wire1), Flow::Continue);
+
+    let stored = rig.link(|l| l.audit_events("comm-audit", [7; 16])).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].seq, 0);
+    assert_eq!(stored[0].character_name, "Sorceress");
+    assert_eq!(stored[0].item_fingerprint, 0xdead_beef);
+    assert_eq!(stored[0].detail, b"shako");
+    assert_eq!(stored[1].seq, 1);
+    assert_eq!(stored[1].amount_delta, -5000);
+
+    // Reconnect within the same boot resumes verification from the persisted checkpoint.
+    let (conn2, _) = node.connect(&rig);
+    let ev2 = AuditEvent::new(AuditEventKind::BossKill, 1_700_000_000_300, 42);
+    let (_, wire2, _) = builder.push(&ev2).unwrap();
+    assert_eq!(conn2.live().on_journal(&wire2), Flow::Continue);
+    let stored = rig.link(|l| l.audit_events("comm-audit", [7; 16])).unwrap();
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[2].seq, 2);
+
+    // Tampered prev_hash raises a critical alert for tier 2 and closes the session.
+    let mut bad_builder = AuditChainBuilder::from_checkpoint(3, [0x99; 32]);
+    let (_, bad_wire, _) = bad_builder
+        .push(&AuditEvent::new(AuditEventKind::XpGain, 1_700_000_000_400, 42))
+        .unwrap();
+    assert_eq!(conn2.live().on_journal(&bad_wire), Flow::Close(Close::Lpro));
+
+    let alerts = rig.link(|l| l.audit_alerts(Some("comm-audit"))).unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].alert_kind, "audit_chain_broken");
+    assert_eq!(alerts[0].severity, "critical");
+    assert_eq!(alerts[0].boot_id, Some([7; 16]));
+    assert!(alerts[0].detail.contains("PrevHashMismatch"));
+}
+
+#[test]
+fn cli_parses_region_label_and_public_endpoint_and_rejects_invalid() {
+    let fp = "cd".repeat(32);
+    let parsed = job_args(&[
+        "node",
+        "add",
+        "--id",
+        "jp-1",
+        "--fp",
+        &fp,
+        "--gsid",
+        "15",
+        "--region",
+        "jp-ok",
+        "--label",
+        "Okinawa",
+    ]);
+    let AdminCmd::NodeAdd(add) = &parsed.cmd else {
+        panic!()
+    };
+    assert_eq!(add.region, "jp-ok");
+    assert_eq!(add.label, "Okinawa");
+
+    let rig = Rig::new();
+    rig.link(|l| cli::execute(l, &parsed.cmd)).unwrap();
+    let stored = rig.link(|l| l.node("jp-1")).unwrap().unwrap();
+    assert_eq!(stored.region, "jp-ok");
+    assert_eq!(stored.label, "Okinawa");
+
+    for bad_region in ["JP-OK", "bad space", "12345678901234567", "jp_ok"] {
+        assert!(
+            job(&[
+                "node", "add", "--id", "jp-2", "--fp", &fp, "--gsid", "16", "--region", bad_region
+            ])
+            .is_err(),
+            "{bad_region}"
+        );
+    }
+    let long_label = "a".repeat(49);
+    for bad_label in [long_label.as_str(), "bad\nlabel", "bad\x07label"] {
+        assert!(
+            job(&[
+                "node", "add", "--id", "jp-2", "--fp", &fp, "--gsid", "16", "--label", bad_label
+            ])
+            .is_err(),
+            "{bad_label:?}"
+        );
+    }
+
+    assert!(parse_link(&["--link-public-endpoint", "hub.example:6114"], true).is_err());
+    #[cfg(feature = "quic")]
+    {
+        let serve = parse_link(
+            &[
+                "--link-bind",
+                "127.0.0.1:6114",
+                "--link-public-endpoint",
+                "hub.example:6114",
+                "--link-journal-dir",
+                "j",
+                "--link-journal-mirror",
+                "m",
+                "--manifest-sha256",
+                MANIFEST,
+            ],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(serve.public_endpoint.as_deref(), Some("hub.example:6114"));
+
+        for bad_ep in ["hub.example", "hub.example:0", " hub.example:6114"] {
+            assert!(
+                parse_link(
+                    &[
+                        "--link-bind",
+                        "127.0.0.1:6114",
+                        "--link-public-endpoint",
+                        bad_ep,
+                        "--link-journal-dir",
+                        "j",
+                        "--link-journal-mirror",
+                        "m",
+                        "--manifest-sha256",
+                        MANIFEST,
+                    ],
+                    true,
+                )
+                .is_err(),
+                "{bad_ep:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hub_public_info_verify_key_punch_hint_and_disconnect_node() {
+    let rig = Rig::new();
+    assert!(rig.hub.hub_endpoint().is_none());
+    assert!(rig.hub.hub_fp().is_none());
+    assert!(rig.hub.hub_addrs().is_empty());
+
+    let addr: std::net::SocketAddr = "203.0.113.10:6114".parse().unwrap();
+    rig.hub
+        .set_public_info("hub.example:6114".into(), [0xab; 32], vec![addr]);
+    assert_eq!(rig.hub.hub_endpoint().as_deref(), Some("hub.example:6114"));
+    assert_eq!(rig.hub.hub_fp(), Some([0xab; 32]));
+    assert_eq!(rig.hub.hub_addrs(), vec![addr]);
+
+    assert!(rig.hub.active_ticket_verify_key().is_none());
+    let key_id = rig.rotate_key();
+    let expected_vk = rig
+        .hub
+        .public_keys()
+        .into_iter()
+        .find(|e| e.key_id == key_id)
+        .unwrap()
+        .verifying_key;
+    assert_eq!(rig.hub.active_ticket_verify_key(), Some(expected_vk));
+
+    let (_node, conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let hint = d2_link::PunchHint {
+        lease_id: 7,
+        lease_epoch: 2,
+        game_uid: 99,
+        ticket_nonce_hash: [0xee; 32],
+        punch_peer: "198.51.100.5:41234".parse().unwrap(),
+        punch_start_hub_ms: 1_700_000_000_000,
+    };
+    assert!(rig.hub.send_punch_hint("node-a", hint));
+    assert!(!rig.hub.send_punch_hint("missing", hint));
+    assert_eq!(
+        frames(conn.inbox.drain()),
+        vec![ControlFrame::PunchHint(hint)]
+    );
+
+    rig.hub.disconnect_node("node-a");
+    assert!(rig.hub.online_node("node-a").is_none());
+    assert!(conn.live().is_closed());
+}
+
+#[test]
+fn audit_journal_reorders_out_of_order_streams_and_accepts_idempotent_retries() {
+    use d2_link::{AuditChainBuilder, AuditEvent, AuditEventKind};
+
+    let rig = Rig::new();
+    rig.enroll_with("comm-reorder", 13, 0x67, 2, "jp-ok", "Okinawa");
+    let mut node = Node::new("comm-reorder", 0x67, 8);
+    let (conn, _) = node.connect(&rig);
+
+    let mut builder = AuditChainBuilder::new();
+    let (_, wire0, _) = builder
+        .push(&AuditEvent::new(AuditEventKind::ItemDrop, 1_700_000_000_100, 42))
+        .unwrap();
+    let (_, wire1, _) = builder
+        .push(&AuditEvent::new(AuditEventKind::GoldDelta, 1_700_000_000_200, 42))
+        .unwrap();
+
+    assert_eq!(conn.live().on_journal(&wire1), Flow::Continue);
+    assert!(
+        rig.link(|l| l.audit_events("comm-reorder", [8; 16]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(conn.live().on_journal(&wire1), Flow::Continue);
+    assert_eq!(conn.live().on_journal(&wire0), Flow::Continue);
+
+    let stored = rig
+        .link(|l| l.audit_events("comm-reorder", [8; 16]))
+        .unwrap();
+    assert_eq!(
+        stored.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert!(
+        rig.link(|l| l.audit_alerts(Some("comm-reorder")))
+            .unwrap()
+            .is_empty()
+    );
+
+    let (conn2, _) = node.connect(&rig);
+    assert_eq!(conn2.live().on_journal(&wire0), Flow::Continue);
+    assert!(
+        rig.link(|l| l.audit_alerts(Some("comm-reorder")))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        rig.link(|l| l.audit_events("comm-reorder", [8; 16]))
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn audit_journal_rejects_equivocation_on_retry_and_out_of_window_gaps() {
+    use d2_link::{AuditChainBuilder, AuditEvent, AuditEventKind};
+
+    let rig = Rig::new();
+    rig.enroll_with("comm-equiv", 14, 0x68, 2, "jp-ok", "Okinawa");
+    let mut node = Node::new("comm-equiv", 0x68, 9);
+    let (conn, _) = node.connect(&rig);
+
+    let mut builder = AuditChainBuilder::new();
+    let (_, wire0, _) = builder
+        .push(&AuditEvent::new(AuditEventKind::ItemDrop, 1_700_000_000_100, 42))
+        .unwrap();
+    assert_eq!(conn.live().on_journal(&wire0), Flow::Continue);
+
+    let (conn2, _) = node.connect(&rig);
+    let mut equiv_builder = AuditChainBuilder::new();
+    let (_, equiv_wire0, _) = equiv_builder
+        .push(&AuditEvent::new(AuditEventKind::BossKill, 1_700_000_000_999, 99))
+        .unwrap();
+    assert_eq!(
+        conn2.live().on_journal(&equiv_wire0),
+        Flow::Close(Close::Lpro)
+    );
+    let alerts = rig.link(|l| l.audit_alerts(Some("comm-equiv"))).unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].alert_kind, "audit_chain_broken");
+    assert_eq!(alerts[0].severity, "critical");
+    assert!(alerts[0].detail.contains("seq 0"), "{}", alerts[0].detail);
+
+    rig.enroll_with("comm-gap", 15, 0x69, 2, "jp-ok", "Okinawa");
+    let mut gap_node = Node::new("comm-gap", 0x69, 10);
+    let (gap_conn, _) = gap_node.connect(&rig);
+    let mut far_builder = AuditChainBuilder::from_checkpoint(20, [0x11; 32]);
+    let (_, far_wire, _) = far_builder
+        .push(&AuditEvent::new(AuditEventKind::XpGain, 1_700_000_000_500, 42))
+        .unwrap();
+    assert_eq!(
+        gap_conn.live().on_journal(&far_wire),
+        Flow::Close(Close::Lpro)
+    );
+    let gap_alerts = rig.link(|l| l.audit_alerts(Some("comm-gap"))).unwrap();
+    assert_eq!(gap_alerts.len(), 1);
+    assert_eq!(gap_alerts[0].alert_kind, "audit_chain_broken");
+    assert!(
+        gap_alerts[0].detail.contains("SeqMismatch"),
+        "{}",
+        gap_alerts[0].detail
+    );
+}
+
+#[test]
+fn community_same_cert_renewal_refreshes_live_session_metadata_and_expiry() {
+    let rig = Rig::new();
+    let enrolled = rig
+        .link(|l| {
+            l.enroll_community_node(&crate::native::link_pg::link::CommunityEnrollSpec {
+                owner_identity_hash: [0x71; 32],
+                host_name: "OkinawaHost".into(),
+                node_fp: [0x72; 32],
+                region: "jp-ok".into(),
+                label: "Okinawa".into(),
+                max_seats: 8,
+                lease_duration: Duration::from_secs(60),
+            })
+        })
+        .unwrap();
+    rig.hub.reload_certs().unwrap();
+
+    let node = Node::new(&enrolled.node_id, 0x72, 1);
+    let mut conn = node.open(&rig);
+    let mut hello = hello_of(&node, |h| h.max_seats = 16);
+    hello.hello_nonce = [1; 16];
+    assert_eq!(
+        conn.handler.on_frame(ControlFrame::Hello(hello)),
+        Flow::Continue
+    );
+    conn.inbox.drain();
+
+    let initial = rig.hub.online_node(&enrolled.node_id).unwrap();
+    assert_eq!(initial.region, "jp-ok");
+    assert_eq!(initial.label, "Okinawa");
+    assert_eq!(initial.host_name, "OkinawaHost");
+    assert_eq!(initial.max_seats, 8);
+    assert_eq!(initial.expires_at, Some(enrolled.expires_at));
+
+    rig.secs(30);
+    let renewed = rig
+        .link(|l| {
+            l.enroll_community_node(&crate::native::link_pg::link::CommunityEnrollSpec {
+                owner_identity_hash: [0x71; 32],
+                host_name: "SeattleHost".into(),
+                node_fp: [0x72; 32],
+                region: "us-west".into(),
+                label: "Seattle".into(),
+                max_seats: 12,
+                lease_duration: Duration::from_secs(180),
+            })
+        })
+        .unwrap();
+    assert!(!renewed.cert_rotated);
+    assert!(renewed.expires_at > enrolled.expires_at);
+    rig.hub.reload_certs().unwrap();
+
+    let updated = rig.hub.online_node(&enrolled.node_id).unwrap();
+    assert_eq!(updated.region, "us-west");
+    assert_eq!(updated.label, "Seattle");
+    assert_eq!(updated.host_name, "SeattleHost");
+    assert_eq!(updated.max_seats, 12);
+    assert_eq!(updated.expires_at, Some(renewed.expires_at));
+
+    rig.secs(35);
+    assert!(rig.hub.online_node(&enrolled.node_id).is_some());
+    let (flow, _) = conn.send(heartbeat(1, vec![], vec![], 0x72));
+    assert_eq!(flow, Flow::Continue);
+
+    rig.secs(150);
+    assert!(rig.hub.online_node(&enrolled.node_id).is_none());
+    let (flow, _) = conn.send(heartbeat(2, vec![], vec![], 0x72));
+    assert_eq!(flow, Flow::Close(Close::Lrev));
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn resolve_hub_addrs_fails_closed_when_public_endpoint_cannot_resolve() {
+    let local: std::net::SocketAddr = "127.0.0.1:6114".parse().unwrap();
+    assert!(cli::resolve_hub_addrs(Some("0.0.0.0:6114"), local).is_empty());
+    assert!(cli::resolve_hub_addrs(Some("bad:0"), local).is_empty());
+    assert_eq!(
+        cli::resolve_hub_addrs(Some("203.0.113.10:6114"), local),
+        vec!["203.0.113.10:6114".parse().unwrap()]
+    );
+    assert_eq!(cli::resolve_hub_addrs(None, local), vec![local]);
+    assert!(cli::resolve_hub_addrs(None, "0.0.0.0:6114".parse().unwrap()).is_empty());
 }
 
 #[cfg(feature = "quic")]

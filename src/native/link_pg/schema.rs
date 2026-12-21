@@ -59,8 +59,19 @@ CREATE TABLE IF NOT EXISTS d2link.nodes (
   boot_id bytea, hello_nonce bytea, hello_prev_gen bigint,
   last_takeover_at timestamptz,
   enrolled_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  revoked_at timestamptz, last_seen_at timestamptz
+  revoked_at timestamptz, last_seen_at timestamptz,
+  region text NOT NULL DEFAULT '',
+  label text NOT NULL DEFAULT '',
+  host_name text NOT NULL DEFAULT '',
+  owner_identity_hash bytea CHECK (owner_identity_hash IS NULL OR octet_length(owner_identity_hash) = 32),
+  expires_at timestamptz
 );
+ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS region text NOT NULL DEFAULT '';
+ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';
+ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS host_name text NOT NULL DEFAULT '';
+ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS owner_identity_hash bytea CHECK (owner_identity_hash IS NULL OR octet_length(owner_identity_hash) = 32);
+ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+CREATE INDEX IF NOT EXISTS nodes_owner_identity_idx ON d2link.nodes (owner_identity_hash) WHERE owner_identity_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS d2link.node_certs (
   fp bytea PRIMARY KEY CHECK (octet_length(fp) = 32),
@@ -187,6 +198,40 @@ CREATE TABLE IF NOT EXISTS d2link.node_key_acks (
   acked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (node_id, key_id)
 );
+
+CREATE TABLE IF NOT EXISTS d2link.audit_events (
+  node_id text NOT NULL REFERENCES d2link.nodes(node_id),
+  boot_id bytea NOT NULL CHECK (octet_length(boot_id) = 16),
+  seq bigint NOT NULL CHECK (seq >= 0),
+  prev_hash bytea NOT NULL CHECK (octet_length(prev_hash) = 32),
+  event_hash bytea NOT NULL CHECK (octet_length(event_hash) = 32),
+  record_digest bytea NOT NULL CHECK (octet_length(record_digest) = 32),
+  kind smallint NOT NULL,
+  hub_unix_ms bigint NOT NULL,
+  game_uid bigint NOT NULL,
+  lease_id bigint NOT NULL,
+  account_ref bytea NOT NULL CHECK (octet_length(account_ref) = 16),
+  character_name text NOT NULL,
+  item_fingerprint bigint NOT NULL,
+  amount_delta bigint NOT NULL,
+  detail bytea NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (node_id, boot_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS d2link.audit_alerts (
+  alert_id bigserial PRIMARY KEY,
+  node_id text NOT NULL,
+  boot_id bytea CHECK (boot_id IS NULL OR octet_length(boot_id) = 16),
+  game_uid bigint,
+  account text,
+  character_name text,
+  alert_kind text NOT NULL,
+  severity text NOT NULL DEFAULT 'warn',
+  detail text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS audit_alerts_node_idx ON d2link.audit_alerts (node_id, created_at DESC);
 "#;
 
 const FUNCTIONS: &str = r#"

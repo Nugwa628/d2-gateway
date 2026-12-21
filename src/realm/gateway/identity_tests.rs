@@ -494,4 +494,772 @@ mod quic {
         p2_thread.join().unwrap().unwrap();
         drop(p2_service);
     }
+
+    #[test]
+    #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
+    fn phase2_regions_community_enroll_punch_and_audit_end_to_end_on_pg16() {
+        use std::{
+            collections::BTreeSet,
+            io::Write as _,
+            net::Ipv4Addr,
+            sync::{Arc, Condvar, Mutex},
+            time::Instant,
+        };
+
+        use d2_bnet::{
+            bncs_server::EnrollCommunityNodeError,
+            mcp_client::{self as mc, char_flags, class},
+            mcp_server as ms,
+            session::NewGame,
+        };
+        use d2_link::{
+            AuditChainBuilder, AuditEvent, AuditEventKind, LINK_PROTOCOL_VERSION, LinkBundle,
+            PunchHint,
+            control::{self as ctl, ControlFrame, CreateGameRequest, REQUEST_KIND_CREATE_GAME},
+            read_control_frame, write_control_frame,
+        };
+        use d2_realm::GsEndpoint;
+        use d2_tickets::{VerifyContext, VerifierKeys, encode_node_id, verify_ticket};
+        use d2_transport::{
+            JoinReach,
+            quic::{ClientEndpointConfig, Identity, QuicConn, QuicEndpoint, QuicStream},
+        };
+
+        use crate::{
+            native::{
+                Namespace,
+                link_pg::{
+                    clock::SystemClock, hub::Settings, journal::FsMirror, tx::Policy,
+                },
+                pg,
+                sha256::sha256,
+                start_link,
+            },
+            realm::link::{
+                Close, LinkHub,
+                cli::{self, AdminCmd, LinkRuntime, LinkServe, NodeAdd},
+            },
+        };
+
+        const MANIFEST: [u8; 32] = [0x42; 32];
+
+        fn write_frame(stream: &mut QuicStream, frame: &ControlFrame) -> io::Result<()> {
+            write_control_frame(stream, frame).map_err(|err| match err {
+                d2_link::LinkError::Io(io_err) => io_err,
+                other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+            })?;
+            stream.flush()
+        }
+
+        fn read_frame(stream: &mut QuicStream) -> io::Result<ControlFrame> {
+            stream.set_read_timeout(Some(TIMEOUT))?;
+            read_control_frame(stream).map_err(|err| match err {
+                d2_link::LinkError::Io(io_err) => io_err,
+                other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+            })
+        }
+
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                if ready() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out waiting for {what}");
+        }
+
+        #[derive(Default)]
+        struct NodeSeen {
+            creates: Vec<CreateGameRequest>,
+            punch_hints: Vec<PunchHint>,
+            closed: bool,
+        }
+
+        struct LiveNode {
+            conn: QuicConn,
+            seen: Arc<(Mutex<NodeSeen>, Condvar)>,
+            welcome: ctl::Welcome,
+            heartbeat_ack: ctl::HeartbeatAck,
+            control_thread: Option<JoinHandle<()>>,
+            uni_thread: Option<JoinHandle<()>>,
+        }
+
+        impl LiveNode {
+            #[allow(clippy::too_many_arguments)]
+            fn connect(
+                hub: &LinkHub,
+                hub_addr: SocketAddr,
+                hub_fp: [u8; 32],
+                node_id: &str,
+                boot_id: [u8; 16],
+                identity: &Identity,
+                candidate: SocketAddr,
+                max_seats: u16,
+                active_key_id: u8,
+            ) -> Self {
+                let quic = QuicEndpoint::client(ClientEndpointConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    connect_timeout: TIMEOUT,
+                    ..ClientEndpointConfig::default()
+                })
+                .unwrap();
+                let trust = ServerTrust::Pinned {
+                    fingerprint: hub_fp,
+                };
+                let conn = quic.connect_node(hub_addr, &trust, identity).unwrap();
+                let mut stream = conn.open_bi().unwrap();
+                let endpoint = GsEndpoint {
+                    player_hosted: false,
+                    candidates: vec![candidate],
+                    node_cert_sha256: identity.fingerprint(),
+                };
+                write_frame(
+                    &mut stream,
+                    &ControlFrame::Hello(ctl::Hello {
+                        version: LINK_PROTOCOL_VERSION,
+                        node_id: node_id.to_owned(),
+                        build: "pg16-e2e".into(),
+                        protocol: u32::from(LINK_PROTOCOL_VERSION),
+                        data_hash: [0; 32],
+                        manifest: MANIFEST,
+                        edition_mask: 0b111,
+                        boot_id,
+                        hello_nonce: boot_id,
+                        attempt_no: 1,
+                        incarnation: [0; 16],
+                        resume_gen: 0,
+                        max_seats,
+                        endpoint: endpoint.clone(),
+                        held: Vec::new(),
+                    }),
+                )
+                .unwrap();
+                let ControlFrame::Welcome(welcome) = read_frame(&mut stream).unwrap() else {
+                    panic!("expected Welcome for {node_id}");
+                };
+                write_frame(
+                    &mut stream,
+                    &ControlFrame::Heartbeat(ctl::Heartbeat {
+                        hb_seq: 1,
+                        flags: 0,
+                        games: Vec::new(),
+                        seats: Vec::new(),
+                        endpoint,
+                    }),
+                )
+                .unwrap();
+                let heartbeat_ack = loop {
+                    match read_frame(&mut stream).unwrap() {
+                        ControlFrame::HeartbeatAck(ack) => break ack,
+                        ControlFrame::KeysUpdate { .. } => continue,
+                        other => panic!("unexpected frame waiting for HeartbeatAck: {other:?}"),
+                    }
+                };
+                write_frame(&mut stream, &ControlFrame::KeysAck { active_key_id }).unwrap();
+                wait_until(&format!("{node_id} key ack"), || {
+                    hub.online_node(node_id)
+                        .is_some_and(|n| n.acked_key_ids.contains(&active_key_id))
+                });
+
+                let seen = Arc::new((Mutex::new(NodeSeen::default()), Condvar::new()));
+                let control_thread = {
+                    let seen = Arc::clone(&seen);
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(None);
+                        let mut next_local_id = 1u16;
+                        loop {
+                            let Ok(frame) = read_control_frame(&mut stream) else {
+                                break;
+                            };
+                            match frame {
+                                ControlFrame::Request(body)
+                                    if body.kind == REQUEST_KIND_CREATE_GAME =>
+                                {
+                                    let req =
+                                        CreateGameRequest::decode_payload(&body.payload).unwrap();
+                                    let local_id = next_local_id;
+                                    next_local_id += 1;
+                                    {
+                                        let mut guard = seen.0.lock().unwrap();
+                                        guard.creates.push(req.clone());
+                                        seen.1.notify_all();
+                                    }
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &ControlFrame::GameOpen(ctl::GameOpen {
+                                            game_uid: req.game_uid,
+                                            local_id,
+                                            mgen: 0,
+                                            name: req.name,
+                                            difficulty: req.difficulty,
+                                            game_flags: req.game_flags,
+                                            creator_level: req.creator_level,
+                                            level_difference: req.level_difference,
+                                            max_players: req.max_players,
+                                        }),
+                                    );
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &ControlFrame::Reply(ctl::RpcBody {
+                                            request_id: body.request_id,
+                                            kind: REQUEST_KIND_CREATE_GAME,
+                                            payload: Vec::new(),
+                                        }),
+                                    );
+                                }
+                                ControlFrame::SeatOffer(offer) => {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &ControlFrame::SeatOfferAck {
+                                            lease_id: offer.lease_id,
+                                            lease_epoch: offer.lease_epoch,
+                                            ok: true,
+                                        },
+                                    );
+                                }
+                                ControlFrame::PunchHint(hint) => {
+                                    let mut guard = seen.0.lock().unwrap();
+                                    guard.punch_hints.push(hint);
+                                    seen.1.notify_all();
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut guard = seen.0.lock().unwrap();
+                        guard.closed = true;
+                        seen.1.notify_all();
+                    })
+                };
+                let uni_thread = {
+                    let conn = conn.clone();
+                    thread::spawn(move || {
+                        while let Ok(mut recv) = conn.accept_uni() {
+                            let _ = recv.read_to_end(1024 * 1024, TIMEOUT);
+                        }
+                    })
+                };
+                Self {
+                    conn,
+                    seen,
+                    welcome,
+                    heartbeat_ack,
+                    control_thread: Some(control_thread),
+                    uni_thread: Some(uni_thread),
+                }
+            }
+
+            fn send_uni(&self, bytes: &[u8]) {
+                let mut uni = self.conn.open_uni(TIMEOUT).unwrap();
+                uni.write_all(bytes).unwrap();
+                uni.finish_and_drain(TIMEOUT).unwrap();
+            }
+
+            fn creates(&self) -> Vec<CreateGameRequest> {
+                self.seen.0.lock().unwrap().creates.clone()
+            }
+
+            fn wait_punch_hint(&self) -> PunchHint {
+                let deadline = Instant::now() + TIMEOUT;
+                let (lock, cv) = &*self.seen;
+                let mut guard = lock.lock().unwrap();
+                loop {
+                    if let Some(&hint) = guard.punch_hints.first() {
+                        return hint;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "timed out waiting for PunchHint");
+                    guard = cv.wait_timeout(guard, left).unwrap().0;
+                }
+            }
+
+            fn wait_close_code(&self) -> u32 {
+                let deadline = Instant::now() + TIMEOUT;
+                let (lock, cv) = &*self.seen;
+                let mut guard = lock.lock().unwrap();
+                while !guard.closed {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "timed out waiting for node disconnect");
+                    guard = cv.wait_timeout(guard, left).unwrap().0;
+                }
+                drop(guard);
+                let mut code = None;
+                wait_until("QUIC close code", || {
+                    code = self.conn.close_code();
+                    code.is_some()
+                });
+                code.unwrap()
+            }
+        }
+
+        impl Drop for LiveNode {
+            fn drop(&mut self) {
+                self.conn.close(0, b"test done");
+                if let Some(t) = self.control_thread.take() {
+                    let _ = t.join();
+                }
+                if let Some(t) = self.uni_thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        // Boot real PG16 fixture, in-process link store, LinkRuntime, and QUIC Gateway.
+        let fixture = pg::Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let journal_mirror = dir.path().join("mirror.log");
+        let keys_dir = dir.path().join("ticket-keys");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let settings = Settings {
+            dir: journal_dir.clone(),
+            mirror: Box::new(FsMirror::new(journal_mirror.clone())),
+            clock: Box::new(SystemClock::new()),
+            policy: Policy::REMOTE,
+            restore_generation: None,
+        };
+        let service = start_link(
+            fixture.config(),
+            Namespace::Legacy,
+            d2_save::d2r::DEFAULT_VERSION,
+            settings,
+        )
+        .unwrap();
+
+        // Stage & activate ticket signing key 1 and enroll 2 official tier-1 nodes in PG16.
+        let fi_identity = Identity::generate_self_signed(&["fi-1.test".into()]).unwrap();
+        let jp_identity = Identity::generate_self_signed(&["sirus-mint.test".into()]).unwrap();
+        service
+            .link()
+            .with(|l| {
+                cli::execute(
+                    l,
+                    &AdminCmd::KeyStage {
+                        key_id: 1,
+                        dir: keys_dir.clone(),
+                    },
+                )
+                .unwrap();
+                cli::execute(l, &AdminCmd::KeyActivate { key_id: 1 }).unwrap();
+                cli::execute(
+                    l,
+                    &AdminCmd::NodeAdd(NodeAdd {
+                        id: "fi-1".into(),
+                        fingerprint: fi_identity.fingerprint(),
+                        gsid: 10,
+                        tier: 1,
+                        max_seats: 64,
+                        lease_ttl_ms: 30_000,
+                        region: "eu-fi".into(),
+                        label: "Finland".into(),
+                        hub_endpoint: None,
+                        hub_fingerprint: None,
+                        bundle_out: None,
+                    }),
+                )
+                .unwrap();
+                cli::execute(
+                    l,
+                    &AdminCmd::NodeAdd(NodeAdd {
+                        id: "sirus-mint".into(),
+                        fingerprint: jp_identity.fingerprint(),
+                        gsid: 11,
+                        tier: 1,
+                        max_seats: 64,
+                        lease_ttl_ms: 30_000,
+                        region: "jp-ok".into(),
+                        label: "Okinawa".into(),
+                        hub_endpoint: None,
+                        hub_fingerprint: None,
+                        bundle_out: None,
+                    }),
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        let stop = StopHandle::default();
+        let link_serve = LinkServe {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            public_endpoint: None,
+            journal_dir,
+            journal_mirror,
+            restore_generation: None,
+            ticket_key_dir: Some(keys_dir),
+            manifest: MANIFEST,
+            data_hash: None,
+            editions: 0b111,
+            dev_menu_accounts: BTreeSet::new(),
+        };
+        let hub_identity = Identity::generate_self_signed(&["hub.test".into()]).unwrap();
+        let runtime = LinkRuntime::start(&link_serve, service.link(), hub_identity, 1, &stop)
+            .unwrap();
+        let hub_fp = runtime.hub.hub_fp().expect("hub_fp configured");
+        let hub_addr: SocketAddr = runtime
+            .hub
+            .hub_endpoint()
+            .expect("hub_endpoint configured")
+            .parse()
+            .unwrap();
+
+        let gw_config = Config {
+            characters: None,
+            rotw_enabled: true,
+            policy: TransportPolicy::QuicOnly,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mcp_bind: "127.0.0.1:0".parse().unwrap(),
+            store_addr: "127.0.0.1:0".parse().unwrap(),
+            claims: service.claims(),
+            link_hub: Some(runtime.hub.clone()),
+            game_port: NonZeroU16::new(4000).unwrap(),
+            realm: REALM.into(),
+            advertise: Vec::new(),
+            quic: Some(super::super::QuicConfig {
+                identity: Identity::generate_self_signed(&["gateway.test".into()]).unwrap(),
+                threads: 1,
+                congestion: d2_transport::quic::CongestionControl::Cubic,
+            }),
+        };
+        let gw_serving = Serving::bind_with_store(
+            gw_config,
+            stop.clone(),
+            IdentityPolicy::with_verifier(
+                IdentityVerifier::with_backend(fake::FakeVm),
+                service.link(),
+            ),
+            Some(service.store_handle()),
+        )
+        .unwrap();
+        let gw_addr = gw_serving.quic().local_addr().unwrap();
+        let gw_fp = gw_serving.quic().fingerprint();
+        let gw_thread = thread::spawn(move || gw_serving.run());
+
+        // 1. Official nodes connect over real QUIC d2-node/1 mTLS and receive D7 reflexive echo.
+        let fi_cand: SocketAddr = "127.0.0.1:4101".parse().unwrap();
+        let jp_cand: SocketAddr = "127.0.0.1:4102".parse().unwrap();
+        let fi_node = LiveNode::connect(
+            &runtime.hub,
+            hub_addr,
+            hub_fp,
+            "fi-1",
+            [0x11; 16],
+            &fi_identity,
+            fi_cand,
+            64,
+            1,
+        );
+        let jp_node = LiveNode::connect(
+            &runtime.hub,
+            hub_addr,
+            hub_fp,
+            "sirus-mint",
+            [0x22; 16],
+            &jp_identity,
+            jp_cand,
+            64,
+            1,
+        );
+        for (name, node) in [("fi-1", &fi_node), ("sirus-mint", &jp_node)] {
+            let observed = node
+                .welcome
+                .observed_addr
+                .unwrap_or_else(|| panic!("{name} Welcome must echo observed_addr"));
+            assert_eq!(observed.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_ne!(observed.port(), 0);
+            assert_eq!(
+                node.heartbeat_ack.observed_addr,
+                Some(observed),
+                "{name} HeartbeatAck must echo observed_addr"
+            );
+        }
+
+        // 2. BNCS 0xE7 enrollment: refused before 0xE6 proof, succeeds after proof, live cert reload.
+        let client_ep = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            connect_timeout: TIMEOUT,
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap();
+        let client_udp_addr = client_ep.local_addr().unwrap();
+        let mut client_cfg = ClientConfig::new(gw_addr)
+            .with_policy(TransportPolicy::QuicOnly)
+            .with_trust(ServerTrust::Pinned { fingerprint: gw_fp });
+        client_cfg.timeout = TIMEOUT;
+        client_cfg.quic_endpoint = Some(client_ep);
+        let mut bncs = BncsSession::connect(client_cfg).unwrap();
+        bncs.create_account("wave2c", "fixture-secret").unwrap();
+        bncs.logon("wave2c", "fixture-secret").unwrap();
+        let BncsServer::RealmIdentityProof(bs::RealmIdentityProof::Challenge { challenge }) = bncs
+            .wait_for("identity challenge", bs::REALM_IDENTITY_PROOF_ID, TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected 0xE6 challenge");
+        };
+
+        let comm_identity = Identity::generate_self_signed(&["comm-node.test".into()]).unwrap();
+        let enroll_req = bc::EnrollCommunityNode {
+            node_fp: comm_identity.fingerprint(),
+            region: "eu-fi".into(),
+            label: "Wave2C Host".into(),
+            max_seats: 8,
+            mod_manifest_sha256: MANIFEST,
+        };
+        bncs.send(bc::BncsClient::EnrollCommunityNode(enroll_req.clone()))
+            .unwrap();
+        let BncsServer::EnrollCommunityNode(bs::EnrollCommunityNode::Err {
+            code: EnrollCommunityNodeError::IdentityRequired,
+            ..
+        }) = bncs
+            .wait_for("enroll before proof", bs::ENROLL_COMMUNITY_NODE_ID, TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected IdentityRequired when enrolling before 0xE6 proof");
+        };
+
+        let proof = fake::present(&challenge, exporter(&bncs), USER, 5);
+        bncs.send(bc::BncsClient::RealmIdentityProof(proof))
+            .unwrap();
+        assert_eq!(verdict(&mut bncs), RealmIdentityResult::Ok);
+
+        bncs.send(bc::BncsClient::EnrollCommunityNode(enroll_req))
+            .unwrap();
+        let BncsServer::EnrollCommunityNode(bs::EnrollCommunityNode::Ok {
+            node_id: comm_node_id,
+            gsid: comm_gsid,
+            expires_at_unix,
+            hub_endpoint: got_hub_endpoint,
+            hub_fp: got_hub_fp,
+            ticket_verify_key,
+            bundle,
+        }) = bncs
+            .wait_for("enroll after proof", bs::ENROLL_COMMUNITY_NODE_ID, TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected EnrollCommunityNode::Ok after 0xE6 proof");
+        };
+        assert!(comm_gsid > 0);
+        assert!(expires_at_unix > 0);
+        assert_eq!(got_hub_endpoint, hub_addr.to_string());
+        assert_eq!(got_hub_fp, hub_fp);
+        assert_eq!(
+            ticket_verify_key,
+            runtime.hub.active_ticket_verify_key().unwrap()
+        );
+        let parsed_bundle = LinkBundle::decode_text(&bundle).unwrap();
+        assert_eq!(parsed_bundle.node_id, comm_node_id);
+        assert_eq!(parsed_bundle.gsid, u32::from(comm_gsid));
+        assert_eq!(parsed_bundle.hub_cert_sha256, hub_fp);
+        assert_eq!(parsed_bundle.node_cert_sha256, comm_identity.fingerprint());
+        assert_eq!(parsed_bundle.hub_addrs, vec![hub_addr]);
+
+        // Connect the new tier-2 community node over live QUIC without restarting the gateway.
+        let comm_boot_id = [0x33; 16];
+        let comm_cand: SocketAddr = "127.0.0.1:4103".parse().unwrap();
+        let comm_node = LiveNode::connect(
+            &runtime.hub,
+            parsed_bundle.hub_addrs[0],
+            parsed_bundle.hub_cert_sha256,
+            &parsed_bundle.node_id,
+            comm_boot_id,
+            &comm_identity,
+            comm_cand,
+            8,
+            1,
+        );
+        let comm_online = runtime
+            .hub
+            .online_nodes()
+            .into_iter()
+            .find(|n| n.node_id == comm_node_id)
+            .expect("community node online");
+        assert_eq!(comm_online.tier, 2);
+        assert!(
+            comm_online.endpoint.player_hosted,
+            "hub must force player_hosted=true for tier 2 even when Hello sent false"
+        );
+
+        // 3. MCP 0xE5 unconditional startup push, catalog buckets, and Auto official-only scheduler.
+        let realm_ticket = bncs.logon_realm(REALM).unwrap();
+        let mut mcp = McpSession::connect_via(&bncs, &realm_ticket).unwrap();
+        let ms::McpServer::RealmRegions(ms::RealmRegions::RegionsCatalog { regions }) = mcp
+            .wait_for("startup regions catalog", mc::REALM_REGIONS_ID, TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected unconditional 0xE5 RegionsCatalog immediately after MCP Startup");
+        };
+        let eu_bucket = regions
+            .iter()
+            .find(|r| r.region_id == "eu-fi")
+            .expect("eu-fi official bucket");
+        assert_eq!(eu_bucket.label, "Finland");
+        assert!(!eu_bucket.player_hosted);
+        let jp_bucket = regions
+            .iter()
+            .find(|r| r.region_id == "jp-ok")
+            .expect("jp-ok official bucket");
+        assert_eq!(jp_bucket.label, "Okinawa");
+        assert!(!jp_bucket.player_hosted);
+        let comm_bucket = regions
+            .iter()
+            .find(|r| r.region_id == comm_node_id)
+            .expect("community tier-2 bucket");
+        assert_eq!(comm_bucket.tier, ms::REGION_TIER_COMMUNITY);
+        assert!(comm_bucket.player_hosted);
+        assert_eq!(comm_bucket.host_name, "wave2c");
+        assert_eq!(comm_bucket.probe_addrs, vec![comm_cand]);
+        assert_eq!(comm_bucket.free_seats, 8);
+
+        mcp.char_create(class::AMAZON, char_flags::EXPANSION, "WaveHero")
+            .unwrap();
+        mcp.char_logon("WaveHero").unwrap();
+
+        let auto_req_id = mcp.next_request_id();
+        mcp.send_create_game_preference(
+            auto_req_id,
+            None,
+            true,
+            vec![
+                ("jp-ok".into(), 8),
+                ("eu-fi".into(), 240),
+                (comm_node_id.clone(), 1),
+            ],
+        )
+        .unwrap();
+        mcp.create_game(&NewGame::normal("AutoOfficial", ""))
+            .unwrap();
+        assert_eq!(jp_node.creates().len(), 1);
+        assert_eq!(jp_node.creates()[0].name, "AutoOfficial");
+        assert!(fi_node.creates().is_empty());
+        assert!(
+            comm_node.creates().is_empty(),
+            "Auto scheduling must never route to a tier-2 community node"
+        );
+
+        // 4. Explicit community routing, GameList + GameMeta, and JoinGame PunchHint verification.
+        let comm_req_id = mcp.next_request_id();
+        mcp.send_create_game_preference(comm_req_id, Some(comm_node_id.clone()), true, Vec::new())
+            .unwrap();
+        mcp.create_game(&NewGame::normal("CommGame", "")).unwrap();
+        assert_eq!(comm_node.creates().len(), 1);
+        assert_eq!(comm_node.creates()[0].name, "CommGame");
+
+        let listed = mcp.game_list_filtered(mc::difficulty::NORMAL, "").unwrap();
+        assert!(listed.iter().any(|g| g.game_name.as_deref() == Some("CommGame")));
+        let ms::McpServer::RealmRegions(ms::RealmRegions::GameMeta { entries }) = mcp
+            .wait_for("game list meta", mc::REALM_REGIONS_ID, TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected 0xE5 GameMeta after GameList");
+        };
+        let comm_meta = entries
+            .iter()
+            .find(|e| e.game_name == "CommGame")
+            .expect("CommGame in GameMeta");
+        assert!(comm_meta.player_hosted);
+        assert_eq!(comm_meta.host_name, "wave2c");
+
+        let (_game_ticket, join_ep) = mcp.join_game_with_endpoint("CommGame", "").unwrap();
+        let join_ep = join_ep.expect("0xE4 JoinGameEndpoint");
+        assert!(join_ep.player_hosted);
+        assert_eq!(join_ep.reach, JoinReach::Punch);
+        let raw_ticket = join_ep.ticket.expect("signed join ticket");
+        let verifier = VerifierKeys::from_public_entries(&runtime.hub.public_keys()).unwrap();
+        let verify_ctx = VerifyContext::new(
+            encode_node_id(&comm_node_id).unwrap(),
+            comm_identity.fingerprint(),
+            u32::from(comm_gsid),
+            comm_node.welcome.incarnation,
+            runtime.hub.hub_unix_ms(),
+        );
+        let verified_ticket = verify_ticket(&raw_ticket, &verifier, &verify_ctx).unwrap();
+        let hint = comm_node.wait_punch_hint();
+        assert_eq!(hint.ticket_nonce_hash, sha256(&verified_ticket.body().nonce));
+        assert_eq!(hint.punch_peer, client_udp_addr);
+
+        // 5. D10 D2JR hash chain persistence and tamper disconnect on real PG16.
+        let mut chain = AuditChainBuilder::new();
+        let mut ev0 = AuditEvent::new(AuditEventKind::ItemDrop, 1_700_000_000_100, hint.game_uid);
+        ev0.lease_id = hint.lease_id;
+        ev0.character = "WaveHero".into();
+        ev0.item_fingerprint = 0xfeed_face;
+        ev0.amount_delta = 1;
+        ev0.detail = b"soj".to_vec();
+        let (_, wire0, _) = chain.push(&ev0).unwrap();
+        comm_node.send_uni(&wire0);
+        wait_until("first PG16 audit event", || {
+            service
+                .link()
+                .with(|l| l.audit_events(&comm_node_id, comm_boot_id))
+                .unwrap()
+                .len()
+                == 1
+        });
+
+        let mut ev1 = AuditEvent::new(AuditEventKind::GoldDelta, 1_700_000_000_200, hint.game_uid);
+        ev1.lease_id = hint.lease_id;
+        ev1.character = "WaveHero".into();
+        ev1.amount_delta = 25_000;
+        let (_, wire1, _) = chain.push(&ev1).unwrap();
+        comm_node.send_uni(&wire1);
+        wait_until("second PG16 audit event", || {
+            service
+                .link()
+                .with(|l| l.audit_events(&comm_node_id, comm_boot_id))
+                .unwrap()
+                .len()
+                == 2
+        });
+
+        let persisted = service
+            .link()
+            .with(|l| l.audit_events(&comm_node_id, comm_boot_id))
+            .unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].seq, 0);
+        assert_eq!(persisted[0].character_name, "WaveHero");
+        assert_eq!(persisted[0].item_fingerprint, 0xfeed_face);
+        assert_eq!(persisted[0].detail, b"soj");
+        assert_eq!(persisted[1].seq, 1);
+        assert_eq!(persisted[1].amount_delta, 25_000);
+
+        let mut tampered = AuditChainBuilder::from_checkpoint(2, [0x99; 32]);
+        let (_, bad_wire, _) = tampered
+            .push(&AuditEvent::new(
+                AuditEventKind::XpGain,
+                1_700_000_000_300,
+                hint.game_uid,
+            ))
+            .unwrap();
+        comm_node.send_uni(&bad_wire);
+        assert_eq!(comm_node.wait_close_code(), Close::Lpro.code());
+        wait_until("tampered community node offline", || {
+            runtime.hub.online_node(&comm_node_id).is_none()
+        });
+        let alerts = service
+            .link()
+            .with(|l| l.audit_alerts(Some(&comm_node_id)))
+            .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].alert_kind, "audit_chain_broken");
+        assert_eq!(alerts[0].severity, "critical");
+        assert_eq!(alerts[0].boot_id, Some(comm_boot_id));
+        assert!(alerts[0].detail.contains("PrevHashMismatch"));
+
+        drop(mcp);
+        drop(bncs);
+        drop(comm_node);
+        drop(jp_node);
+        drop(fi_node);
+        runtime.shutdown();
+        gw_thread.join().unwrap().unwrap();
+        drop(service);
+    }
 }

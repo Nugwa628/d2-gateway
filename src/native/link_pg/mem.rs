@@ -24,6 +24,9 @@ pub(crate) struct MemState {
     pub dev_menu: BTreeMap<String, DevMenuAccount>,
     pub keys: BTreeMap<i16, TicketKey>,
     pub key_acks: BTreeMap<(String, i16), Ts>,
+    pub audit_events: BTreeMap<(String, Id16, u64), AuditEventRow>,
+    pub audit_alerts: BTreeMap<i64, AuditAlertRow>,
+    pub next_alert_id: i64,
     pub db: Db,
 }
 
@@ -56,6 +59,9 @@ impl MemState {
             dev_menu: BTreeMap::new(),
             keys: BTreeMap::new(),
             key_acks: BTreeMap::new(),
+            audit_events: BTreeMap::new(),
+            audit_alerts: BTreeMap::new(),
+            next_alert_id: 1,
             db: Db::new(),
         }
     }
@@ -216,6 +222,11 @@ impl LinkStore for MemStore<'_> {
 
     fn delete_cert(&mut self, fp: &[u8; 32]) -> TxResult<()> {
         self.state.certs.remove(fp);
+        Ok(())
+    }
+
+    fn delete_node_certs(&mut self, node_id: &str) -> TxResult<()> {
+        self.state.certs.retain(|_, c| c.node_id != node_id);
         Ok(())
     }
 
@@ -606,6 +617,84 @@ impl LinkStore for MemStore<'_> {
     fn clear_key_acks(&mut self, node_id: &str) -> TxResult<()> {
         self.state.key_acks.retain(|(node, _), _| node != node_id);
         Ok(())
+    }
+
+    fn put_audit_event(&mut self, row: &AuditEventRow) -> TxResult<()> {
+        if !self.state.nodes.contains_key(&row.node_id) {
+            return Err(TxError::Invalid("audit_events node foreign key violation"));
+        }
+        for value in [row.seq, row.hub_unix_ms, row.game_uid, row.lease_id] {
+            i64::try_from(value)
+                .map_err(|_| TxError::Invalid("u64 value exceeds bigint range"))?;
+        }
+        self.state
+            .audit_events
+            .entry((row.node_id.clone(), row.boot_id, row.seq))
+            .or_insert_with(|| row.clone());
+        Ok(())
+    }
+
+    fn latest_audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+    ) -> TxResult<Option<AuditEventRow>> {
+        let start = (node_id.to_owned(), boot_id, 0);
+        let end = (node_id.to_owned(), boot_id, u64::MAX);
+        Ok(self
+            .state
+            .audit_events
+            .range(start..=end)
+            .next_back()
+            .map(|(_, row)| row.clone()))
+    }
+
+    fn audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+        seq: u64,
+    ) -> TxResult<Option<AuditEventRow>> {
+        i64::try_from(seq).map_err(|_| TxError::Invalid("u64 value exceeds bigint range"))?;
+        Ok(self
+            .state
+            .audit_events
+            .get(&(node_id.to_owned(), boot_id, seq))
+            .cloned())
+    }
+
+    fn list_audit_events(&mut self, node_id: &str, boot_id: Id16) -> TxResult<Vec<AuditEventRow>> {
+        let start = (node_id.to_owned(), boot_id, 0);
+        let end = (node_id.to_owned(), boot_id, u64::MAX);
+        Ok(self
+            .state
+            .audit_events
+            .range(start..=end)
+            .map(|(_, row)| row.clone())
+            .collect())
+    }
+
+    fn put_audit_alert(&mut self, alert: &AuditAlertRow) -> TxResult<()> {
+        if let Some(game_uid) = alert.game_uid {
+            i64::try_from(game_uid)
+                .map_err(|_| TxError::Invalid("u64 value exceeds bigint range"))?;
+        }
+        let alert_id = self.state.next_alert_id;
+        self.state.next_alert_id += 1;
+        let mut row = alert.clone();
+        row.alert_id = alert_id;
+        self.state.audit_alerts.insert(alert_id, row);
+        Ok(())
+    }
+
+    fn list_audit_alerts(&mut self, node_id: Option<&str>) -> TxResult<Vec<AuditAlertRow>> {
+        Ok(self
+            .state
+            .audit_alerts
+            .values()
+            .filter(|a| node_id.is_none_or(|n| a.node_id == n))
+            .cloned()
+            .collect())
     }
 
     fn savepoint(&mut self, name: &str) -> TxResult<()> {

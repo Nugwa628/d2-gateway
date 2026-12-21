@@ -86,6 +86,8 @@ impl Net {
                     max_seats: 64,
                     lease_ttl_ms: 30_000,
                     fingerprint: identity.fingerprint(),
+                    region: String::new(),
+                    label: String::new(),
                 })
             })
             .unwrap();
@@ -408,4 +410,78 @@ fn nothing_is_committed_after_a_terminal_close_even_for_a_valid_group() {
     assert!(sent.is_err());
     thread::sleep(Duration::from_millis(200));
     assert_eq!(net.rig.dump(), before);
+}
+
+#[test]
+fn welcome_and_heartbeat_ack_echo_observed_peer_address() {
+    let net = Net::new();
+    let peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (_conn, mut stream, answer) = peer.greet(&net, 1);
+    let ControlFrame::Welcome(welcome) = answer else {
+        panic!("expected Welcome, got {answer:?}");
+    };
+    let observed = welcome.observed_addr.expect("Welcome echoes observed_addr");
+    assert_eq!(observed.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    assert_ne!(observed.port(), 0);
+    assert_eq!(
+        net.rig.hub.online_node("node-a").unwrap().observed_addr,
+        Some(observed)
+    );
+
+    let mut ep = endpoint(0);
+    ep.node_cert_sha256 = peer.identity.fingerprint();
+    send(
+        &mut stream,
+        &ControlFrame::Heartbeat(d2_link::control::Heartbeat {
+            hb_seq: 1,
+            flags: 0,
+            games: Vec::new(),
+            seats: Vec::new(),
+            endpoint: ep,
+        }),
+    )
+    .unwrap();
+    let ack = until(&mut stream, |frame| match frame {
+        ControlFrame::HeartbeatAck(ack) => Some(ack),
+        _ => None,
+    })
+    .expect("HeartbeatAck on control stream");
+    assert_eq!(ack.observed_addr, Some(observed));
+}
+
+#[test]
+fn send_punch_hint_delivers_frame_over_live_quic() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (_conn, mut stream) = peer.join(&net, 1);
+    let hint = d2_link::PunchHint {
+        lease_id: 42,
+        lease_epoch: 1,
+        game_uid: 77,
+        ticket_nonce_hash: [0x5a; 32],
+        punch_peer: "198.51.100.9:51234".parse().unwrap(),
+        punch_start_hub_ms: 1_700_000_000_500,
+    };
+    assert!(net.rig.hub.send_punch_hint("node-a", hint));
+    let got = until(&mut stream, |frame| match frame {
+        ControlFrame::PunchHint(h) => Some(h),
+        _ => None,
+    })
+    .expect("PunchHint delivered over QUIC");
+    assert_eq!(got, hint);
+}
+
+#[test]
+fn reload_certs_disconnects_active_revoked_quic_session() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (conn, mut stream) = peer.join(&net, 1);
+    assert_eq!(net.rig.hub.online_nodes().len(), 1);
+    net.rig.link(|l| l.node_revoke("node-a")).unwrap();
+    net.rig.hub.reload_certs().unwrap();
+    assert_eq!(closed_with(&conn, &mut stream), Some(Close::Lrev.code()));
+    assert!(net.rig.hub.online_nodes().is_empty());
 }

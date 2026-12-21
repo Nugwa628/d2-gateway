@@ -66,6 +66,8 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
                         --require-identity; needs --postgres, --link-journal-dir,
                         --link-journal-mirror, a QUIC identity and a build
                         with the quic feature)
+  --link-public-endpoint HOST:PORT
+                        Public hub endpoint advertised in community enrollment bundles (link mode)
   --require-identity    Require a Battle.net identity proof at logon (link mode only; --link-bind implies it)
   --link-journal-dir PATH
                         Write-ahead authority journal of the link (link mode)
@@ -312,6 +314,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
                 db.flag(flag, &mut raw_value)?;
             }
             "--link-bind"
+            | "--link-public-endpoint"
             | "--require-identity"
             | "--link-journal-dir"
             | "--link-journal-mirror"
@@ -580,6 +583,7 @@ mod tests {
     fn serve_with(accounts: &[&str]) -> LinkServe {
         LinkServe {
             bind: "127.0.0.1:6114".parse().unwrap(),
+            public_endpoint: None,
             journal_dir: "j".into(),
             journal_mirror: "m".into(),
             restore_generation: None,
@@ -636,6 +640,60 @@ mod tests {
         let mut serve = serve_with(&[]);
         let bytes = OsString::from_vec(vec![0x64, 0xff]);
         assert!(union_dev_menu_env(Some(&mut serve), Some(bytes)).is_err());
+    }
+
+    #[test]
+    fn link_public_endpoint_flag_parses_in_link_mode_only() {
+        assert!(
+            parse(&[
+                "--database",
+                "a",
+                "--link-public-endpoint",
+                "hub.example:6114"
+            ])
+            .is_err()
+        );
+        #[cfg(feature = "quic")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let id = dir.path().join("gw");
+            let j = dir.path().join("j");
+            let m = dir.path().join("m");
+            let Command::Serve { link, .. } = parse(&[
+                "--postgres",
+                "--db-host",
+                "localhost",
+                "--db-user",
+                "u",
+                "--db-name",
+                "n",
+                "--profile",
+                "3.4",
+                "--server-exe",
+                "d2-server",
+                "--data-dir",
+                "data",
+                "--quic-only",
+                "--quic-identity",
+                id.to_str().unwrap(),
+                "--link-bind",
+                "127.0.0.1:6114",
+                "--link-public-endpoint",
+                "hub.example:6114",
+                "--link-journal-dir",
+                j.to_str().unwrap(),
+                "--link-journal-mirror",
+                m.to_str().unwrap(),
+            ])
+            .unwrap()
+            else {
+                panic!("expected serve command");
+            };
+            assert_eq!(
+                link.unwrap().public_endpoint.as_deref(),
+                Some("hub.example:6114")
+            );
+        }
     }
 
     #[test]

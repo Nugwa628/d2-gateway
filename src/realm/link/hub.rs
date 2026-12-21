@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, RwLock},
     thread::{self, JoinHandle},
@@ -10,13 +11,15 @@ use std::{
 };
 
 use d2_link::SeatRecord;
-use d2_link::control::{ControlFrame, LinkEvent, REQUEST_KIND_CREATE_GAME, RpcBody, SeatOffer};
+use d2_link::control::{
+    ControlFrame, LinkEvent, PunchHint, REQUEST_KIND_CREATE_GAME, RpcBody, SeatOffer,
+};
 use d2_realm::GsEndpoint;
 use d2_tickets::{SignedTicket, TicketBody, TicketError};
 
 use super::{
     keys::Keys,
-    session::{LiveSession, Outbound},
+    session::{Close, LiveSession, Outbound},
 };
 use crate::{
     host::StopHandle,
@@ -24,7 +27,7 @@ use crate::{
         LinkHandle,
         link_pg::{
             TxError, TxResult,
-            model::{Game, Id16, Lease},
+            model::{Game, Id16, Lease, Node, Ts},
             tx::{games::SnapshotEntry, hello::SweepReport},
         },
         sha256::sha256,
@@ -168,6 +171,12 @@ pub(crate) struct OnlineNode {
     pub endpoint: GsEndpoint,
     pub cert_sha256: [u8; 32],
     pub acked_key_ids: Vec<u8>,
+    pub tier: u8,
+    pub region: String,
+    pub label: String,
+    pub host_name: String,
+    pub expires_at: Option<Ts>,
+    pub observed_addr: Option<SocketAddr>,
 }
 
 /// A session of generation `G` tried to register while `G` or a newer generation is already live.
@@ -320,11 +329,19 @@ struct LiveSessions {
     highest_gen: BTreeMap<String, i64>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PublicInfo {
+    endpoint: Option<String>,
+    fp: Option<[u8; 32]>,
+    addrs: Vec<SocketAddr>,
+}
+
 struct Inner {
     link: LinkHandle,
     config: HubConfig,
     key_dir: Option<PathBuf>,
     keys: RwLock<Keys>,
+    public: RwLock<PublicInfo>,
     live: Mutex<LiveSessions>,
     lobby: Mutex<VecDeque<LobbyEvent>>,
     waiters: Mutex<Waiters>,
@@ -349,6 +366,7 @@ impl LinkHub {
             config,
             key_dir,
             keys: RwLock::new(Keys::empty()),
+            public: RwLock::new(PublicInfo::default()),
             live: Mutex::default(),
             lobby: Mutex::default(),
             waiters: Mutex::default(),
@@ -402,15 +420,57 @@ impl LinkHub {
     }
 
     pub(crate) fn online_nodes(&self) -> Vec<OnlineNode> {
+        let now = self.auth_now();
         lock(&self.0.live)
             .active
             .values()
             .map(|s| s.online())
+            .filter(|node| !node.expires_at.is_some_and(|exp| now.is_none_or(|t| exp <= t)))
             .collect()
     }
 
     pub(crate) fn online_node(&self, node_id: &str) -> Option<OnlineNode> {
-        self.session(node_id).map(|live| live.online())
+        let now = self.auth_now();
+        self.session(node_id)
+            .map(|live| live.online())
+            .filter(|node| !node.expires_at.is_some_and(|exp| now.is_none_or(|t| exp <= t)))
+    }
+
+    pub(crate) fn set_public_info(&self, endpoint: String, fp: [u8; 32], addrs: Vec<SocketAddr>) {
+        let mut info = self
+            .0
+            .public
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        info.endpoint = Some(endpoint);
+        info.fp = Some(fp);
+        info.addrs = addrs;
+    }
+
+    pub(crate) fn hub_endpoint(&self) -> Option<String> {
+        self.0
+            .public
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .endpoint
+            .clone()
+    }
+
+    pub(crate) fn hub_fp(&self) -> Option<[u8; 32]> {
+        self.0
+            .public
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fp
+    }
+
+    pub(crate) fn hub_addrs(&self) -> Vec<SocketAddr> {
+        self.0
+            .public
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .addrs
+            .clone()
     }
 
     /// Whether the operator's static list allows `account_key` the dev menu.
@@ -447,11 +507,38 @@ impl LinkHub {
 
     /// Re-read the certificates of every enrolled, unrevoked node into the live mTLS allowlist.
     pub(crate) fn reload_certs(&self) -> TxResult<()> {
-        let certs = self.0.link.with(|l| l.certs())?;
+        let (certs, nodes) = self.0.link.with(|l| Ok((l.certs()?, l.nodes()?)))?;
         #[cfg(feature = "quic")]
         self.0.allowlist.replace(certs.iter().map(|cert| cert.fp));
-        #[cfg(not(feature = "quic"))]
-        drop(certs);
+        let allowed: BTreeSet<(&str, [u8; 32])> = certs
+            .iter()
+            .map(|cert| (cert.node_id.as_str(), cert.fp))
+            .collect();
+        let by_id: BTreeMap<&str, &Node> = nodes
+            .iter()
+            .map(|node| (node.node_id.as_str(), node))
+            .collect();
+        let (stale, active): (Vec<Arc<LiveSession>>, Vec<Arc<LiveSession>>) = {
+            let sessions = lock(&self.0.live);
+            let mut stale = Vec::new();
+            let mut active = Vec::new();
+            for live in sessions.active.values() {
+                if allowed.contains(&(live.node_id(), live.cert_sha256())) {
+                    active.push(Arc::clone(live));
+                } else {
+                    stale.push(Arc::clone(live));
+                }
+            }
+            (stale, active)
+        };
+        for live in stale {
+            live.force_close(Close::Lrev);
+        }
+        for live in active {
+            if let Some(node) = by_id.get(live.node_id()) {
+                live.update_meta(node);
+            }
+        }
         Ok(())
     }
 
@@ -481,8 +568,17 @@ impl LinkHub {
         self.read_keys().sign(key_id, body)
     }
 
-    pub(super) fn public_keys(&self) -> Vec<d2_tickets::PublicKeyEntry> {
+    pub(crate) fn public_keys(&self) -> Vec<d2_tickets::PublicKeyEntry> {
         self.read_keys().public_entries().to_vec()
+    }
+
+    pub(crate) fn active_ticket_verify_key(&self) -> Option<[u8; 32]> {
+        let keys = self.read_keys();
+        let active_id = keys.active_key_id()?;
+        keys.public_entries()
+            .iter()
+            .find(|entry| entry.key_id == active_id)
+            .map(|entry| entry.verifying_key)
     }
 
     fn read_keys(&self) -> std::sync::RwLockReadGuard<'_, Keys> {
@@ -726,6 +822,17 @@ impl LinkHub {
         };
         lock(&self.0.waiters).offers.remove(&key);
         result
+    }
+
+    pub(crate) fn send_punch_hint(&self, node_id: &str, hint: PunchHint) -> bool {
+        self.session(node_id)
+            .is_some_and(|live| live.try_send(ControlFrame::PunchHint(hint)))
+    }
+
+    pub(crate) fn disconnect_node(&self, node_id: &str) {
+        if let Some(live) = self.session(node_id) {
+            live.force_close(Close::Lrev);
+        }
     }
 
     /// Tell the lease's owner it is gone, if that owner's current session is the one that held it.

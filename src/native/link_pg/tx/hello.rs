@@ -128,11 +128,14 @@ pub(crate) fn t_hello(
         return refuse(Refusal::Naut);
     };
     let cert = s.cert_by_fp(&req.fingerprint)?;
-    if cert.is_none_or(|cert| cert.node_id != req.node_id) || node.tier != 1 {
+    if cert.is_none_or(|cert| cert.node_id != req.node_id) || !matches!(node.tier, 1 | 2) {
         return refuse(Refusal::Naut);
     }
     if node.revoked_at.is_some() {
         return refuse(Refusal::Lrev);
+    }
+    if node.is_expired(now) {
+        return refuse(Refusal::Naut);
     }
 
     // §R5.1: a foreign lease anywhere in Held ends the Hello before any branch.

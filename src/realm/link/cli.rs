@@ -271,6 +271,7 @@ impl DbArgs {
 #[derive(Default)]
 pub(crate) struct LinkArgs {
     pub bind: Option<SocketAddr>,
+    pub public_endpoint: Option<String>,
     pub require_identity: bool,
     pub journal_dir: Option<PathBuf>,
     pub journal_mirror: Option<PathBuf>,
@@ -291,6 +292,18 @@ impl LinkArgs {
                 let address: SocketAddr = text(raw()?, flag)?.parse()?;
                 d2_transport::udp::validate_endpoint_ip(address.ip())?;
                 set_once(&mut self.bind, address, flag)?;
+            }
+            "--link-public-endpoint" => {
+                let endpoint = text(raw()?, flag)?;
+                let (host, port) = d2_transport::udp::parse_host_port(&endpoint, 0)
+                    .map_err(|_| "--link-public-endpoint requires a host:port")?;
+                if port == 0
+                    || endpoint != endpoint.trim()
+                    || host.chars().any(char::is_control)
+                {
+                    return Err("--link-public-endpoint requires a host:port".into());
+                }
+                set_once(&mut self.public_endpoint, endpoint, flag)?;
             }
             "--require-identity" if self.require_identity => {
                 return Err("duplicate --require-identity".into());
@@ -349,7 +362,8 @@ impl LinkArgs {
                         .into(),
                 );
             }
-            if self.journal_dir.is_some()
+            if self.public_endpoint.is_some()
+                || self.journal_dir.is_some()
                 || self.journal_mirror.is_some()
                 || self.restore_recovery
                 || self.restore_generation.is_some()
@@ -412,6 +426,7 @@ impl LinkArgs {
         };
         Ok(Some(LinkServe {
             bind,
+            public_endpoint: self.public_endpoint,
             journal_dir,
             journal_mirror,
             restore_generation,
@@ -427,6 +442,7 @@ impl LinkArgs {
 /// Link mode: the hub, its `:6114` endpoint and the journal. It makes the gateway identity proof mandatory.
 pub(crate) struct LinkServe {
     pub bind: SocketAddr,
+    pub public_endpoint: Option<String>,
     pub journal_dir: PathBuf,
     pub journal_mirror: PathBuf,
     pub restore_generation: Option<i64>,
@@ -501,6 +517,42 @@ impl LinkServe {
     }
 }
 
+#[cfg(feature = "quic")]
+pub(super) fn resolve_hub_addrs(
+    public_endpoint: Option<&str>,
+    local_addr: SocketAddr,
+) -> Vec<SocketAddr> {
+    if let Some(ep) = public_endpoint {
+        let Ok((host, port)) = d2_transport::udp::parse_host_port(ep, local_addr.port()) else {
+            return Vec::new();
+        };
+        if port == 0 {
+            return Vec::new();
+        }
+        let Ok(addrs) = d2_transport::udp::resolve_host_port(&host, port) else {
+            return Vec::new();
+        };
+        return addrs
+            .into_iter()
+            .map(d2_transport::udp::canonical_addr)
+            .filter(|a| {
+                a.port() != 0
+                    && !a.ip().is_unspecified()
+                    && d2_transport::udp::validate_endpoint_ip(a.ip()).is_ok()
+            })
+            .collect();
+    }
+    let local = d2_transport::udp::canonical_addr(local_addr);
+    if local.port() != 0
+        && !local.ip().is_unspecified()
+        && d2_transport::udp::validate_endpoint_ip(local.ip()).is_ok()
+    {
+        vec![local]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The running hub: its endpoint and maintenance threads end with `shutdown`.
 #[cfg(feature = "quic")]
 pub(crate) struct LinkRuntime {
@@ -523,14 +575,19 @@ impl LinkRuntime {
         if link.ticket_key_dir.is_none() {
             eprintln!("link: no --ticket-key-dir, no join tickets can be signed");
         }
-        let fingerprint = d2_transport::format_fingerprint_hex(&identity.fingerprint());
+        let hub_fp = identity.fingerprint();
+        let fingerprint = d2_transport::format_fingerprint_hex(&hub_fp);
         let endpoint = std::sync::Arc::new(super::endpoint::Endpoint::bind(
             link.bind, identity, threads, &hub,
         )?);
-        eprintln!(
-            "link endpoint listening {} {fingerprint}",
-            endpoint.local_addr()?
-        );
+        let local_addr = endpoint.local_addr()?;
+        let hub_endpoint = link
+            .public_endpoint
+            .clone()
+            .unwrap_or_else(|| local_addr.to_string());
+        let hub_addrs = resolve_hub_addrs(link.public_endpoint.as_deref(), local_addr);
+        hub.set_public_info(hub_endpoint, hub_fp, hub_addrs);
+        eprintln!("link endpoint listening {local_addr} {fingerprint}");
         eprintln!(
             "link mod manifest sha256 {}{}",
             d2_transport::format_fingerprint_hex(&link.manifest),
@@ -584,6 +641,8 @@ pub(crate) struct NodeAdd {
     pub tier: i16,
     pub max_seats: i32,
     pub lease_ttl_ms: i32,
+    pub region: String,
+    pub label: String,
     pub hub_endpoint: Option<String>,
     pub hub_fingerprint: Option<[u8; 32]>,
     pub bundle_out: Option<PathBuf>,
@@ -742,6 +801,28 @@ fn node_add(opts: &mut Opts) -> Result<NodeAdd> {
         Some("community") => 2,
         Some(_) => return Err("--tier must be operator or community".into()),
     };
+    let region = match opts.take("--region") {
+        Some(value) if !value.is_empty() => {
+            if !d2_bnet::mcp_client::is_valid_region_id(&value) {
+                return Err(
+                    "--region requires 1..=16 lowercase ASCII letters, digits or hyphens".into(),
+                );
+            }
+            value
+        }
+        _ => String::new(),
+    };
+    let label = match opts.take("--label") {
+        Some(value) if !value.is_empty() => {
+            if value.len() > 48 || value.chars().any(char::is_control) {
+                return Err(
+                    "--label requires 1..=48 UTF-8 bytes without control characters".into(),
+                );
+            }
+            value
+        }
+        _ => String::new(),
+    };
     let add = NodeAdd {
         id: node_id(opts)?,
         fingerprint: opts.fingerprint("--fp")?.ok_or("--fp is required")?,
@@ -751,6 +832,8 @@ fn node_add(opts: &mut Opts) -> Result<NodeAdd> {
         lease_ttl_ms: opts
             .number("--lease-ttl-ms")?
             .unwrap_or(d2_link::REMOTE_LEASE_TTL_MS as i32),
+        region,
+        label,
         hub_endpoint: opts.take("--hub-endpoint"),
         hub_fingerprint: opts.fingerprint("--hub-fp")?,
         bundle_out: opts.take("--bundle-out").map(PathBuf::from),
@@ -904,6 +987,8 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
                 max_seats: add.max_seats,
                 lease_ttl_ms: add.lease_ttl_ms,
                 fingerprint: add.fingerprint,
+                region: add.region.clone(),
+                label: add.label.clone(),
             })?;
             format!("node {} added", add.id)
         }

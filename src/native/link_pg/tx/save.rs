@@ -327,6 +327,151 @@ fn check_seats(
     Ok(None)
 }
 
+fn parse_save_level(bytes: &[u8]) -> Result<u8, &'static str> {
+    if bytes.len() < 16 || bytes[0..4] != d2_save::save_header::MAGIC {
+        return Err("invalid save magic or truncated header");
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    if version == d2_save::save_header::VERSION {
+        let header = d2_save::save_header::SaveHeader::parse(bytes)
+            .map_err(|_| "invalid v96 save header")?;
+        return Ok(header.level);
+    }
+    if !(d2_save::d2r::FIRST_VERSION..=d2_save::d2r::LAST_VERSION).contains(&version)
+        && version != d2_save::EXTENDED_VERSION
+    {
+        return Err("unsupported save version");
+    }
+    let mut reader = d2_save::layout::d2r_head::Reader::new(bytes);
+    let header = d2_save::layout::d2r_head::Header::read(
+        &mut reader,
+        &d2_save::layout::d2r_head::Params {},
+    )
+    .map_err(|_| "invalid d2r save header")?;
+    if header.size as usize != bytes.len() {
+        return Err("save size mismatch");
+    }
+    if header.checksum != d2_save::save_header::checksum(bytes) {
+        return Err("save checksum mismatch");
+    }
+    Ok(header.level)
+}
+
+fn parse_stash_totals(bytes: &[u8]) -> Result<(u64, u64), &'static str> {
+    let parts: Vec<&[u8]> = match d2_save::stash::sections_any(bytes) {
+        Ok((sections, _)) => sections.into_iter().collect(),
+        Err(_) => d2_save::stash::ExtendedStash::sections(bytes)
+            .map_err(|_| "invalid stash sections")?,
+    };
+    let mut total_gold = 0u64;
+    let mut total_items = 0u64;
+    for part in parts {
+        let section = d2_save::layout::d2r_stash::D2rStash::decode(part)
+            .map_err(|_| "invalid stash section")?;
+        total_gold = total_gold.saturating_add(u64::from(section.header.gold));
+        if let Some(items) = section.items {
+            total_items = total_items.saturating_add(u64::from(items.count));
+        }
+    }
+    Ok((total_gold, total_items))
+}
+
+fn read_prior_blob(s: &mut dyn LinkStore, key: &[u8]) -> TxResult<Option<Bytes>> {
+    let cmd = [b"GET".to_vec(), key.to_vec()];
+    Ok(match s.kv_read(&cmd)? {
+        Ok(Reply::Bulk(bytes)) => Some(bytes),
+        _ => None,
+    })
+}
+
+fn check_tier2_save_anomalies(
+    session: &Session,
+    game_uid: i64,
+    lease: &Lease,
+    seat: &SeatSave,
+    prior_char: Option<&[u8]>,
+    prior_stash: Option<&[u8]>,
+    now: Ts,
+) -> Vec<AuditAlertRow> {
+    let mut alerts = Vec::new();
+    let boot_id = session.boot_id.as_slice().try_into().ok();
+    let game_uid = u64::try_from(game_uid).ok();
+    let make_alert = |alert_kind: &str, severity: &str, detail: String| AuditAlertRow {
+        alert_id: 0,
+        node_id: session.node_id.clone(),
+        boot_id,
+        game_uid,
+        account: Some(lease.account_key.clone()),
+        character_name: Some(lease.character_name.clone()),
+        alert_kind: alert_kind.to_owned(),
+        severity: severity.to_owned(),
+        detail,
+        created_at: now,
+    };
+
+    let new_level = match parse_save_level(&seat.char_image) {
+        Ok(level) => Some(level),
+        Err(reason) => {
+            alerts.push(make_alert("invalid_save_header", "high", reason.to_owned()));
+            None
+        }
+    };
+
+    if let (Some(old_bytes), Some(new_level)) = (prior_char, new_level)
+        && let Ok(old_level) = parse_save_level(old_bytes)
+        && new_level > old_level.saturating_add(20)
+    {
+        alerts.push(make_alert(
+            "level_jump",
+            "high",
+            format!(
+                "level jumped from {old_level} to {new_level} (+{})",
+                new_level - old_level
+            ),
+        ));
+    }
+
+    if let Some(old_bytes) = prior_char
+        && seat.char_image.len() > old_bytes.len().saturating_add(16_384)
+    {
+        alerts.push(make_alert(
+            "save_size_surge",
+            "warn",
+            format!(
+                "save bytes grew from {} to {}",
+                old_bytes.len(),
+                seat.char_image.len()
+            ),
+        ));
+    }
+
+    if let Some(stash) = &seat.stash {
+        match parse_stash_totals(&stash.image) {
+            Ok((new_gold, new_items)) => {
+                let (old_gold, old_items) = prior_stash
+                    .and_then(|bytes| parse_stash_totals(bytes).ok())
+                    .unwrap_or((0, 0));
+                if new_gold > old_gold.saturating_add(5_000_000)
+                    || new_items > old_items.saturating_add(64)
+                {
+                    alerts.push(make_alert(
+                        "stash_surge",
+                        "warn",
+                        format!(
+                            "stash grew from gold={old_gold}, items={old_items} to gold={new_gold}, items={new_items}"
+                        ),
+                    ));
+                }
+            }
+            Err(reason) => {
+                alerts.push(make_alert("invalid_stash_format", "high", reason.to_owned()));
+            }
+        }
+    }
+
+    alerts
+}
+
 pub(crate) fn t_save(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
@@ -343,7 +488,7 @@ pub(crate) fn t_save(
         return Ok(prior);
     }
     // 2-3. Session, then ownership of the game: neither may change anything on failure.
-    p_session(s, session)?;
+    let node = p_session(s, session)?;
     let mut game = own_game(s, session, group.game_uid)?;
     // 4. Everything below can be undone back to here, after the locks are held.
     s.savepoint("pre")?;
@@ -393,12 +538,30 @@ pub(crate) fn t_save(
     let mut seats: Vec<&SeatSave> = group.seats.iter().collect();
     seats.sort_by_key(|seat| seat.lease);
     let mut receipts = Vec::with_capacity(seats.len());
+    let mut pending_alerts = Vec::new();
     for seat in &seats {
         let lease = &leases[&seat.lease];
         let Some(cmd) = pair_command(lease, seat) else {
             s.rollback_to("kv")?;
             return reject(s, &mut game, RejectReason::Shape);
         };
+        if node.tier == 2 {
+            let prior_char = read_prior_blob(s, &cmd[1])?;
+            let prior_stash = if !cmd[10].is_empty() {
+                read_prior_blob(s, &cmd[5])?
+            } else {
+                None
+            };
+            pending_alerts.extend(check_tier2_save_anomalies(
+                session,
+                group.game_uid,
+                lease,
+                seat,
+                prior_char.as_deref(),
+                prior_stash.as_deref(),
+                now,
+            ));
+        }
         match s.kv(&token, &cmd)? {
             Ok(Reply::Array(revs)) => {
                 let rev = |reply: &Reply| match reply {
@@ -446,7 +609,11 @@ pub(crate) fn t_save(
             }
             Err(_) => {
                 s.rollback_to("kv")?;
-                return reject(s, &mut game, RejectReason::Kv);
+                let outcome = reject(s, &mut game, RejectReason::Kv)?;
+                for alert in &pending_alerts {
+                    s.put_audit_alert(alert)?;
+                }
+                return Ok(outcome);
             }
         }
     }
@@ -464,6 +631,9 @@ pub(crate) fn t_save(
     })?;
     for receipt in &receipts {
         s.insert_receipt(receipt)?;
+    }
+    for alert in &pending_alerts {
+        s.put_audit_alert(alert)?;
     }
     game.last_group_seq = group.group_seq;
     game.last_group_id = group.group_id;

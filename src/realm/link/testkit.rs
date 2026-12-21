@@ -139,14 +139,28 @@ impl Rig {
     }
 
     pub(crate) fn enroll(&self, id: &str, gsid: i32, fp: u8) {
+        self.enroll_with(id, gsid, fp, 1, "", "");
+    }
+
+    pub(crate) fn enroll_with(
+        &self,
+        id: &str,
+        gsid: i32,
+        fp: u8,
+        tier: i16,
+        region: &str,
+        label: &str,
+    ) {
         self.link(|l| {
             l.node_add(&NodeSpec {
                 node_id: id.to_owned(),
                 gsid,
-                tier: 1,
+                tier,
                 max_seats: 64,
                 lease_ttl_ms: 30_000,
                 fingerprint: [fp; 32],
+                region: region.to_owned(),
+                label: label.to_owned(),
             })
         })
         .unwrap();

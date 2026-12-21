@@ -22,11 +22,13 @@ use crate::{
 };
 
 mod accounts;
+pub(super) mod enroll;
 mod identity;
 #[cfg(test)]
 mod tests;
 mod tickets;
 
+pub(super) use enroll::EnrollContext;
 #[cfg(test)]
 pub(super) use identity::fake;
 use identity::{IDENTITY_TIMEOUT, PendingIdentity};
@@ -105,6 +107,7 @@ pub(super) struct Session<'a> {
     verdicts: AddrVerdicts,
     // Set when the realm requires a verified Battle.net identity after the password.
     identity: Option<IdentityGate<'a>>,
+    enroll: Option<&'a EnrollContext>,
 }
 
 impl<'a> Session<'a> {
@@ -114,6 +117,7 @@ impl<'a> Session<'a> {
             origin: None,
             verdicts: AddrVerdicts::default(),
             identity: None,
+            enroll: None,
         }
     }
 
@@ -129,6 +133,13 @@ impl<'a> Session<'a> {
         Self {
             origin: Some(origin),
             ..Self::new()
+        }
+    }
+
+    pub(super) fn with_enroll(self, enroll: &'a EnrollContext) -> Self {
+        Self {
+            enroll: Some(enroll),
+            ..self
         }
     }
 
@@ -194,6 +205,12 @@ impl<'a> Session<'a> {
     ) -> io::Result<Step> {
         match (&self.phase, &message) {
             (Phase::Closed, _) => Err(invalid_request()),
+            (Phase::AwaitingIdentity { .. }, Client::EnrollCommunityNode(_)) => {
+                if let Some(step) = self.expire() {
+                    return Ok(step);
+                }
+                Ok(Step::replies(vec![enroll::identity_required().into()]))
+            }
             (Phase::AwaitingIdentity { .. }, _) => self.answer_identity(message),
             (Phase::SignedIn { .. }, Client::RealmIdentityProof(_)) => {
                 // A connection that had to prove its identity may not do so twice.
@@ -484,6 +501,22 @@ impl<'a> Session<'a> {
             // A game ending leaves the account signed in for the next MCP handoff.
             (SignedIn { .. }, Client::LeaveGame(_) | Client::Other { .. }) => {
                 return Ok(Vec::new());
+            }
+            (
+                SignedIn {
+                    account, identity, ..
+                },
+                Client::EnrollCommunityNode(req),
+            ) => enroll::handle(
+                req,
+                Some(account),
+                identity.as_ref(),
+                self.origin.is_some(),
+                self.enroll,
+            )
+            .into(),
+            (_, Client::EnrollCommunityNode(req)) => {
+                enroll::handle(req, None, None, self.origin.is_some(), self.enroll).into()
             }
             _ => return Err(invalid_request()),
         };

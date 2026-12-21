@@ -3,8 +3,9 @@
 //! The handler is transport-free: it returns what to close with and queues every reply on an ordered outbox.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
+    net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -14,13 +15,14 @@ use std::{
 };
 
 use d2_link::{
-    LinkError, LinkResult, SaveGroup as WireGroup,
+    AuditChainError, AuditChainVerifier, JournalRecord, LinkError, LinkResult,
+    SaveGroup as WireGroup,
     control::{
         self as ctl, ControlFrame, GameVerdict, GameVerdictKind, SeatClaimVerdict, SeatTakeVerdict,
     },
-    streams::JournalRecord,
 };
 use d2_realm::GsEndpoint;
+use subtle::ConstantTimeEq;
 
 use super::{
     convert::{self, uint},
@@ -29,7 +31,7 @@ use super::{
 use crate::native::link_pg::{
     TxError, TxResult,
     link::Link,
-    model::{Refusal, refuse},
+    model::{AuditAlertRow, AuditEventRow, Id16, Node, Refusal, Ts, refuse},
     tx::{
         Session,
         games::{CloseOutcome, GameVerdict as StoredVerdict, OpenOutcome},
@@ -44,6 +46,7 @@ use crate::native::link_pg::{
 const STRIKE_WINDOW: Duration = Duration::from_secs(60);
 const STRIKES_TO_CLOSE: usize = 2;
 const OUTBOUND_DEPTH: usize = 256;
+const MAX_JOURNAL_REORDER: usize = 8;
 
 /// The 32-bit ASCII close tags (`d2_transport::quic::LINK_*_ERROR_CODE`), usable without the `quic` feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,15 +386,46 @@ impl Drop for DisconnectGuard {
     }
 }
 
+fn normalize_endpoint(mut endpoint: GsEndpoint, tier: u8) -> GsEndpoint {
+    if tier == 2 {
+        endpoint.player_hosted = true;
+    }
+    endpoint
+}
+
+#[derive(Clone)]
+struct NodeMeta {
+    region: String,
+    label: String,
+    host_name: String,
+    max_seats: u16,
+    expires_at: Option<Ts>,
+}
+
+struct AuditState {
+    verifier: AuditChainVerifier,
+    pending: BTreeMap<u64, (JournalRecord, [u8; 32])>,
+}
+
+enum AuditStepErr {
+    Chain(String),
+    Persist(TxError),
+}
+
 /// A welcomed node link: shared by the control loop and the uni-stream workers, registered with the hub.
 pub(crate) struct LiveSession {
     hub: LinkHub,
     session: Session,
+    boot_id: Id16,
     gsid: i32,
-    max_seats: u16,
+    tier: u8,
+    hello_max_seats: u16,
+    meta: Mutex<NodeMeta>,
+    observed_addr: Option<SocketAddr>,
     cert_sha256: [u8; 32],
     endpoint: Mutex<GsEndpoint>,
     acked: Mutex<BTreeSet<u8>>,
+    audit: Mutex<AuditState>,
     outbox: Outbox,
     strikes: Mutex<VecDeque<Instant>>,
     guard: DisconnectGuard,
@@ -417,20 +451,47 @@ impl LiveSession {
         self.gsid
     }
 
+    pub(super) fn cert_sha256(&self) -> [u8; 32] {
+        self.cert_sha256
+    }
+
+    pub(super) fn update_meta(&self, node: &Node) {
+        let mut meta = lock(&self.meta);
+        meta.region = node.region.clone();
+        meta.label = node.label.clone();
+        meta.host_name = node.host_name.clone();
+        meta.max_seats = self
+            .hello_max_seats
+            .min(u16::try_from(node.max_seats).unwrap_or(u16::MAX));
+        meta.expires_at = node.expires_at;
+    }
+
     pub(super) fn online(&self) -> OnlineNode {
+        let meta = lock(&self.meta).clone();
         OnlineNode {
             node_id: self.session.node_id.clone(),
             gsid: self.gsid,
             generation: self.session.generation,
-            max_seats: self.max_seats,
+            max_seats: meta.max_seats,
             endpoint: lock(&self.endpoint).clone(),
             cert_sha256: self.cert_sha256,
             acked_key_ids: lock(&self.acked).iter().copied().collect(),
+            tier: self.tier,
+            region: meta.region,
+            label: meta.label,
+            host_name: meta.host_name,
+            expires_at: meta.expires_at,
+            observed_addr: self.observed_addr,
         }
     }
 
     pub(super) fn supersede(&self) {
         self.outbox.force_close(Close::Lsup);
+    }
+
+    pub(super) fn force_close(&self, close: Close) {
+        self.outbox.force_close(close);
+        self.teardown();
     }
 
     pub(super) fn try_send(&self, frame: ControlFrame) -> bool {
@@ -528,7 +589,11 @@ impl LiveSession {
         let node = || self.node_id().to_owned();
         match frame {
             ControlFrame::Heartbeat(beat) => {
-                *lock(&self.endpoint) = beat.endpoint.clone();
+                let expires_at = lock(&self.meta).expires_at;
+                if expires_at.is_some_and(|exp| self.hub.auth_now().is_none_or(|now| exp <= now)) {
+                    return self.close(Close::Lrev);
+                }
+                *lock(&self.endpoint) = normalize_endpoint(beat.endpoint.clone(), self.tier);
                 let Ok(req) = convert::heartbeat(&beat) else {
                     return self.close(Close::Lpro);
                 };
@@ -553,6 +618,7 @@ impl LiveSession {
                         hub_unix_ms: self.hub.hub_unix_ms(),
                         granted_ttl_ms: u32::try_from(out.granted_ttl_ms).unwrap_or(0),
                         verdicts,
+                        observed_addr: self.observed_addr,
                     }));
                 })
             }
@@ -819,6 +885,7 @@ impl LiveSession {
             | ControlFrame::SojAnswer { .. }
             | ControlFrame::KeysUpdate { .. }
             | ControlFrame::Drain { .. }
+            | ControlFrame::PunchHint(_)
             | ControlFrame::GoodbyeAck => self.close(Close::Lpro),
         }
     }
@@ -883,14 +950,149 @@ impl LiveSession {
         }
     }
 
-    /// One `D2JR` stream: checked and accepted, kept nowhere yet.
+    fn fail_audit_chain(&self, detail: String) -> Flow {
+        eprintln!(
+            "d2-gateway: link audit chain violation from node {} (tier {}): {detail}",
+            self.node_id(),
+            self.tier
+        );
+        let alert = AuditAlertRow {
+            alert_id: 0,
+            node_id: self.node_id().to_owned(),
+            boot_id: Some(self.boot_id),
+            game_uid: None,
+            account: None,
+            character_name: None,
+            alert_kind: "audit_chain_broken".to_owned(),
+            severity: if self.tier == 2 {
+                "critical".to_owned()
+            } else {
+                "warn".to_owned()
+            },
+            detail,
+            created_at: Ts::default(),
+        };
+        let _ = self.tx(|l| l.record_audit_alert(&alert));
+        self.close(Close::Lpro)
+    }
+
+    fn verify_and_persist_audit(
+        &self,
+        verifier: &mut AuditChainVerifier,
+        record: &JournalRecord,
+        digest: [u8; 32],
+    ) -> Result<(), AuditStepErr> {
+        let verified = verifier
+            .verify_decoded(record, digest)
+            .map_err(|err| AuditStepErr::Chain(format!("{err:?}")))?;
+        let row = AuditEventRow {
+            node_id: self.node_id().to_owned(),
+            boot_id: self.boot_id,
+            seq: verified.seq,
+            prev_hash: verified.prev_hash,
+            event_hash: verified.event_hash,
+            record_digest: verified.record_digest,
+            kind: verified.event.kind.code(),
+            hub_unix_ms: verified.event.hub_unix_ms,
+            game_uid: verified.event.game_uid,
+            lease_id: verified.event.lease_id,
+            account_ref: verified.event.account_ref,
+            character_name: verified.event.character,
+            item_fingerprint: verified.event.item_fingerprint,
+            amount_delta: verified.event.amount_delta,
+            detail: verified.event.detail,
+            recorded_at: Ts::default(),
+        };
+        self.tx(|l| l.record_audit_event(&row))
+            .map_err(AuditStepErr::Persist)
+    }
+
+    /// Verify and persist one D10 `D2JR` audit journal record; a chain violation raises an alert and closes.
     pub(crate) fn on_journal(&self, bytes: &[u8]) -> Flow {
         if let Some(ended) = self.ended() {
             return ended;
         }
-        match JournalRecord::decode(bytes) {
-            Ok(_) => Flow::Continue,
-            Err(_) => self.on_bad_stream(),
+        let (record, digest) = match JournalRecord::decode_with_digest(bytes) {
+            Ok(decoded) => decoded,
+            Err(err) => return self.fail_audit_chain(format!("{:?}", AuditChainError::Wire(err))),
+        };
+        let mut state = lock(&self.audit);
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
+        let expected = state.verifier.next_seq();
+        if record.seq < expected {
+            match self.tx(|l| l.audit_event(self.node_id(), self.boot_id, record.seq)) {
+                Ok(Some(existing)) if bool::from(existing.record_digest.ct_eq(&digest)) => {
+                    return Flow::Continue;
+                }
+                Ok(_) => {
+                    drop(state);
+                    return self.fail_audit_chain(format!(
+                        "equivocation or missing record at seq {}",
+                        record.seq
+                    ));
+                }
+                Err(error) => {
+                    drop(state);
+                    if let Some(ended) = self.ended() {
+                        return ended;
+                    }
+                    eprintln!(
+                        "d2-gateway: link audit event lookup failure on node {}: {error}",
+                        self.node_id()
+                    );
+                    return self.close(Close::Lref);
+                }
+            }
+        }
+        if record.seq > expected {
+            if record.seq - expected > MAX_JOURNAL_REORDER as u64 {
+                let err = AuditChainError::SeqMismatch {
+                    expected,
+                    got: record.seq,
+                };
+                drop(state);
+                return self.fail_audit_chain(format!("{err:?}"));
+            }
+            if let Some((_, existing_digest)) = state.pending.get(&record.seq) {
+                if bool::from(existing_digest.ct_eq(&digest)) {
+                    return Flow::Continue;
+                }
+                drop(state);
+                return self.fail_audit_chain(format!(
+                    "equivocation in pending buffer at seq {}",
+                    record.seq
+                ));
+            }
+            state.pending.insert(record.seq, (record, digest));
+            return Flow::Continue;
+        }
+        let mut step = self.verify_and_persist_audit(&mut state.verifier, &record, digest);
+        while step.is_ok() {
+            let next = state.verifier.next_seq();
+            let Some((next_rec, next_dig)) = state.pending.remove(&next) else {
+                break;
+            };
+            step = self.verify_and_persist_audit(&mut state.verifier, &next_rec, next_dig);
+        }
+        match step {
+            Ok(()) => Flow::Continue,
+            Err(AuditStepErr::Chain(detail)) => {
+                drop(state);
+                self.fail_audit_chain(detail)
+            }
+            Err(AuditStepErr::Persist(error)) => {
+                drop(state);
+                if let Some(ended) = self.ended() {
+                    return ended;
+                }
+                eprintln!(
+                    "d2-gateway: link audit event persist failure on node {}: {error}",
+                    self.node_id()
+                );
+                self.close(Close::Lref)
+            }
         }
     }
 
@@ -940,6 +1142,7 @@ impl Admitted {
 pub(crate) struct Handler {
     hub: LinkHub,
     fingerprint: Option<[u8; 32]>,
+    observed_addr: Option<SocketAddr>,
     outbox: Outbox,
     gate: Arc<HelloGate>,
     live: Option<Arc<LiveSession>>,
@@ -1010,13 +1213,14 @@ impl Handler {
     #[cfg(test)]
     pub(crate) fn new(hub: LinkHub, fingerprint: Option<[u8; 32]>) -> (Self, Inbox) {
         let deadline = Instant::now() + hub.config().hello_deadline;
-        Self::with_deadline(hub, fingerprint, deadline)
+        Self::with_deadline(hub, fingerprint, None, deadline)
     }
 
-    /// As [`Handler::new`], with the connection's absolute `Hello` deadline.
+    /// As [`Handler::new`], with the peer's reflexive address and the connection's absolute `Hello` deadline.
     pub(crate) fn with_deadline(
         hub: LinkHub,
         fingerprint: Option<[u8; 32]>,
+        observed_addr: Option<SocketAddr>,
         deadline: Instant,
     ) -> (Self, Inbox) {
         let (outbox, inbox) = outbox();
@@ -1024,6 +1228,7 @@ impl Handler {
             Self {
                 hub,
                 fingerprint,
+                observed_addr,
                 outbox,
                 gate: HelloGate::new(deadline),
                 live: None,
@@ -1145,30 +1350,54 @@ impl Handler {
                         acked.insert(id);
                     }
                 }
-                Ok((node, acked))
+                let latest_audit = s.latest_audit_event(&hello.node_id, hello.boot_id)?;
+                Ok((node, acked, latest_audit))
             })
         });
-        let Ok((Some(node), acked)) = read else {
+        let Ok((Some(node), acked, latest_audit)) = read else {
             return self.refuse(hello, Close::Lref, "hub store unavailable");
         };
         if !self.gate.admits() {
             return self.refuse(hello, Close::Lpro, "hello deadline passed");
         }
+        let tier = u8::try_from(node.tier).unwrap_or(1);
+        let audit_verifier = match latest_audit {
+            Some(last) => AuditChainVerifier::from_checkpoint(
+                last.seq.saturating_add(1),
+                last.record_digest,
+            ),
+            None => AuditChainVerifier::new(),
+        };
         let Admitted {
             guard,
             generation,
             welcome,
         } = admitted;
+        let max_seats = hello
+            .max_seats
+            .min(u16::try_from(node.max_seats).unwrap_or(u16::MAX));
         let live = Arc::new(LiveSession {
             hub: self.hub.clone(),
             session: guard.session.clone(),
+            boot_id: hello.boot_id,
             gsid: node.gsid,
-            max_seats: hello
-                .max_seats
-                .min(u16::try_from(node.max_seats).unwrap_or(u16::MAX)),
+            tier,
+            hello_max_seats: hello.max_seats,
+            meta: Mutex::new(NodeMeta {
+                region: node.region,
+                label: node.label,
+                host_name: node.host_name,
+                max_seats,
+                expires_at: node.expires_at,
+            }),
+            observed_addr: self.observed_addr,
             cert_sha256: fingerprint,
-            endpoint: Mutex::new(hello.endpoint.clone()),
+            endpoint: Mutex::new(normalize_endpoint(hello.endpoint.clone(), tier)),
             acked: Mutex::new(acked),
+            audit: Mutex::new(AuditState {
+                verifier: audit_verifier,
+                pending: BTreeMap::new(),
+            }),
             outbox: self.outbox.clone(),
             strikes: Mutex::new(VecDeque::new()),
             guard,
@@ -1185,6 +1414,7 @@ impl Handler {
             margin_ms: self.hub.margin_ms(),
             keys: self.hub.public_keys(),
             verdicts: convert::welcome_verdicts(&welcome.verdicts),
+            observed_addr: self.observed_addr,
         });
         // `Welcome` is queued as the session becomes visible, so nothing the hub pushes can overtake it.
         let outbox = self.outbox.clone();

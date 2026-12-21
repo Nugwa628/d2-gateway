@@ -1,6 +1,9 @@
 //! Row and message types shared by the store seam and the transactions.
 
-use std::{fmt, io, time::Duration};
+use std::{
+    fmt, io,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 pub(crate) type Bytes = Vec<u8>;
 pub(crate) type Id16 = [u8; 16];
@@ -30,6 +33,22 @@ impl Ts {
 
     pub(crate) fn millis(self, delta: i64) -> Self {
         Self(self.0.saturating_add(delta.saturating_mul(1000)))
+    }
+
+    pub(crate) fn from_system_time(time: SystemTime) -> Self {
+        let micros = time
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros().min(i64::MAX as u128) as i64);
+        Self(micros)
+    }
+
+    pub(crate) fn to_system_time(self) -> Option<SystemTime> {
+        let micros = u64::try_from(self.0).ok()?;
+        UNIX_EPOCH.checked_add(Duration::from_micros(micros))
+    }
+
+    pub(crate) fn unix_secs(self) -> Option<u64> {
+        u64::try_from(self.0).ok().map(|us| us / 1_000_000)
     }
 }
 
@@ -177,6 +196,11 @@ pub(crate) struct Node {
     pub enrolled_at: Ts,
     pub revoked_at: Option<Ts>,
     pub last_seen_at: Option<Ts>,
+    pub region: String,
+    pub label: String,
+    pub host_name: String,
+    pub owner_identity_hash: Option<[u8; 32]>,
+    pub expires_at: Option<Ts>,
 }
 
 impl Node {
@@ -195,11 +219,20 @@ impl Node {
             enrolled_at: Ts::default(),
             revoked_at: None,
             last_seen_at: None,
+            region: String::new(),
+            label: String::new(),
+            host_name: String::new(),
+            owner_identity_hash: None,
+            expires_at: None,
         }
     }
 
     pub(crate) fn ttl(&self) -> Duration {
         Duration::from_millis(self.lease_ttl_ms as u64)
+    }
+
+    pub(crate) fn is_expired(&self, now: Ts) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now)
     }
 }
 
@@ -393,6 +426,40 @@ pub(crate) struct DevMenuAccount {
     pub note: Option<String>,
     pub granted_at: Ts,
     pub updated_at: Ts,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuditEventRow {
+    pub node_id: String,
+    pub boot_id: Id16,
+    pub seq: u64,
+    pub prev_hash: [u8; 32],
+    pub event_hash: [u8; 32],
+    pub record_digest: [u8; 32],
+    pub kind: u8,
+    pub hub_unix_ms: u64,
+    pub game_uid: u64,
+    pub lease_id: u64,
+    pub account_ref: Id16,
+    pub character_name: String,
+    pub item_fingerprint: u64,
+    pub amount_delta: i64,
+    pub detail: Bytes,
+    pub recorded_at: Ts,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuditAlertRow {
+    pub alert_id: i64,
+    pub node_id: String,
+    pub boot_id: Option<Id16>,
+    pub game_uid: Option<u64>,
+    pub account: Option<String>,
+    pub character_name: Option<String>,
+    pub alert_kind: String,
+    pub severity: String,
+    pub detail: String,
+    pub created_at: Ts,
 }
 
 /// Matches the `dev_menu_accounts.note` CHECK plus the no-control-character rule.

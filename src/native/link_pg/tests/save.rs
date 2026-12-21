@@ -742,6 +742,159 @@ fn character_only_seats_save_without_the_stash<R: Rig>(rig: &mut R) {
     );
 }
 
+fn padded_image(name: &[u8], level: u8, extra_trailing: usize) -> Bytes {
+    use d2_bnet::mcp_client::char_flags;
+    use d2_save::{
+        d2r::game_version,
+        layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+        save_header::{MAGIC, checksum},
+    };
+    let mut blank = vec![0; 403 + 298 + 80 + 52];
+    blank[..4].copy_from_slice(&MAGIC);
+    blank[4..8].copy_from_slice(&105u32.to_le_bytes());
+    blank[403..407].copy_from_slice(b"Woo!");
+    blank[701..703].copy_from_slice(b"WS");
+    blank[781..783].copy_from_slice(&[1, 119]);
+    let mut head = D2rHead::read(&mut Reader::new(&blank), &Params {}).unwrap();
+    let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
+        panic!()
+    };
+    ladder.game_version = game_version::WARLOCK;
+    head.header.preview_name[..name.len()].copy_from_slice(name);
+    head.header.status = (char_flags::HARDCORE | char_flags::LADDER) as u8;
+    head.header.level = level;
+    head.trailing = b"gf\0".to_vec();
+    head.trailing.resize(3 + extra_trailing, 0);
+    head.header.size = head.encode().len() as u32;
+    head.header.checksum = checksum(&head.encode());
+    head.encode()
+}
+
+fn tier2_save_anomaly_guard_alerts_without_blocking<R: Rig>(rig: &mut R) {
+    let (enrolled, s) = link_community_node(rig, 0x71, 0x81, 0x11, secs(24 * 3600));
+    let g = open_game(rig, &s, 1);
+    let empty_stash = valid_stash_image([0; 5], 0);
+    rig.seed(
+        b"realmd:char:alice:Iris",
+        crate::native::Value::Blob(image(b"Iris", 10)),
+    );
+    rig.seed(
+        b"realmd:charver:alice/Iris",
+        crate::native::Value::Blob(b"1".to_vec()),
+    );
+    rig.seed(
+        b"realmd:chars:alice",
+        crate::native::Value::Set([b"Iris".to_vec()].into()),
+    );
+    rig.seed(
+        format!("realmd:stash:alice:{MODE}").as_bytes(),
+        crate::native::Value::Blob(empty_stash.clone()),
+    );
+    rig.seed(
+        format!("realmd:stashver:alice:{MODE}").as_bytes(),
+        crate::native::Value::Blob(b"1".to_vec()),
+    );
+    bind(rig, "alice");
+    let lease = grant(rig, &grant_req(&enrolled.node_id, g, "alice", "Iris", 1));
+    activate(rig, &s, &lease, 1);
+    let inc = meta(rig).incarnation;
+
+    // Normal level 10 -> 15 save produces 0 alerts.
+    let mut seat1 = next_seat(rig, &lease, 1, 15, false);
+    seat1.stash.as_mut().unwrap().image = empty_stash.clone();
+    let g1 = group(g, 1, 1, ZERO_ID, 0xE1, inc, vec![seat1]);
+    committed(save_group(rig, &s, &g1));
+    assert!(
+        rig.link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Level jump 15 -> 50 (+35 > +20) commits normally and records a level_jump alert.
+    let mut seat2 = next_seat(rig, &lease, 2, 50, false);
+    seat2.stash.as_mut().unwrap().image = empty_stash.clone();
+    let g2 = group(g, 1, 2, g1.group_id, 0xE2, inc, vec![seat2]);
+    committed(save_group(rig, &s, &g2));
+    assert_eq!(kv(rig, "realmd:char:alice:Iris"), Some(image(b"Iris", 50)));
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].alert_kind, "level_jump");
+    assert_eq!(alerts[0].severity, "high");
+    assert_eq!(alerts[0].account.as_deref(), Some("alice"));
+    assert_eq!(alerts[0].character_name.as_deref(), Some("Iris"));
+    assert_eq!(alerts[0].game_uid, Some(g as u64));
+    assert_eq!(alerts[0].boot_id, Some([0x11; 16]));
+    assert!(alerts[0].detail.contains("15 to 50 (+35)"), "{}", alerts[0].detail);
+
+    // Save byte-size surge (> 16 KiB) commits normally and records save_size_surge.
+    let mut seat3 = next_seat(rig, &lease, 3, 55, false);
+    seat3.char_image = padded_image(b"Iris", 55, 20_000);
+    seat3.stash.as_mut().unwrap().image = empty_stash.clone();
+    let g3 = group(g, 1, 3, g2.group_id, 0xE3, inc, vec![seat3]);
+    committed(save_group(rig, &s, &g3));
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.last().unwrap().alert_kind, "save_size_surge");
+    assert_eq!(alerts.last().unwrap().severity, "warn");
+
+    // Shared stash gold surge (+6_000_000 > +5_000_000) commits normally and records stash_surge.
+    let mut seat4 = next_seat(rig, &lease, 4, 56, false);
+    seat4.stash.as_mut().unwrap().image =
+        valid_stash_image([2_000_000, 2_000_000, 2_000_000, 0, 0], 0);
+    let g4 = group(g, 1, 4, g3.group_id, 0xE4, inc, vec![seat4]);
+    committed(save_group(rig, &s, &g4));
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.last().unwrap().alert_kind, "stash_surge");
+    assert_eq!(alerts.last().unwrap().severity, "warn");
+
+    // Invalid stash format commits normally and records invalid_stash_format.
+    let mut seat5 = next_seat(rig, &lease, 5, 57, false);
+    seat5.stash.as_mut().unwrap().image = stash_image(57);
+    let g5 = group(g, 1, 5, g4.group_id, 0xE5, inc, vec![seat5]);
+    committed(save_group(rig, &s, &g5));
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.last().unwrap().alert_kind, "invalid_stash_format");
+    assert_eq!(alerts.last().unwrap().severity, "high");
+
+    // Corrupt character checksum emits invalid_save_header even when Native34 KV rejects it.
+    let mut seat6 = next_seat(rig, &lease, 6, 58, false);
+    seat6.char_image[12] ^= 0xFF;
+    seat6.stash.as_mut().unwrap().image = empty_stash;
+    let g6 = group(g, 1, 6, g5.group_id, 0xE6, inc, vec![seat6]);
+    assert_eq!(
+        save_group(rig, &s, &g6),
+        SaveOutcome::Rejected(RejectReason::Kv)
+    );
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.last().unwrap().alert_kind, "invalid_save_header");
+    assert_eq!(alerts.last().unwrap().severity, "high");
+
+    // Official tier-1 nodes produce zero alerts even for large level jumps.
+    let official = link_node(rig, "off", 1, 1, 1);
+    let og = open_game(rig, &official, 1);
+    let olease = seat(rig, &official, og, "bob", "Bo", 9);
+    let ogroup = group(
+        og,
+        1,
+        1,
+        ZERO_ID,
+        0xE7,
+        inc,
+        vec![seat_save(rig, &olease, 1, 60, false)],
+    );
+    committed(save_group(rig, &official, &ogroup));
+    assert!(rig.link(|l| l.audit_alerts(Some("off"))).unwrap().is_empty());
+}
+
 scenarios!(
     a_group_commits_replays_and_goes_stale,
     the_barrier_and_genesis_reject_durably,
@@ -758,6 +911,7 @@ scenarios!(
     a_sale_commits_with_its_ledger_and_the_group,
     damaged_soj_ledgers_are_rejected,
     character_only_seats_save_without_the_stash,
+    tier2_save_anomaly_guard_alerts_without_blocking,
 );
 
 #[test]
@@ -838,4 +992,174 @@ fn link_t_save_accepts_extended_save_version_and_rejects_cross_version() {
         save_group(&mut rig, &s, &two),
         SaveOutcome::Rejected(RejectReason::Kv)
     );
+}
+
+#[test]
+fn tier2_save_anomaly_guard_handles_v96_and_extended_versions() {
+    use d2_save::{
+        d2r::{EXTENDED_VERSION, game_version},
+        layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+        save_header::{HEADER_LEN, MAGIC, VERSION as V96_VERSION, checksum},
+    };
+
+    let ext_image = |name: &[u8], level: u8| -> Bytes {
+        let mut blank = vec![0; 403 + 298 + 80 + 52];
+        blank[..4].copy_from_slice(&MAGIC);
+        blank[4..8].copy_from_slice(&EXTENDED_VERSION.to_le_bytes());
+        blank[403..407].copy_from_slice(b"Woo!");
+        blank[701..703].copy_from_slice(b"WS");
+        blank[781..783].copy_from_slice(&[1, 119]);
+        let mut head = D2rHead::read(&mut Reader::new(&blank), &Params {}).unwrap();
+        let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
+            panic!()
+        };
+        ladder.game_version = game_version::WARLOCK;
+        head.header.preview_name[..name.len()].copy_from_slice(name);
+        head.header.status =
+            (d2_bnet::mcp_client::char_flags::HARDCORE | d2_bnet::mcp_client::char_flags::LADDER)
+                as u8;
+        head.header.level = level;
+        head.trailing = b"gf\0".to_vec();
+        head.header.size = head.encode().len() as u32;
+        head.header.checksum = checksum(&head.encode());
+        head.encode()
+    };
+
+    let v96_image = |name: &[u8], level: u8| -> Bytes {
+        let mut bytes = vec![0u8; HEADER_LEN];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4..8].copy_from_slice(&V96_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        bytes[0x14..0x14 + name.len()].copy_from_slice(name);
+        bytes[0x2b] = level;
+        let sum = checksum(&bytes);
+        bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    };
+
+    // Part A: D2R EXTENDED_VERSION (0x5844_0069) on tier-2 node.
+    let mut rig = MemRig::new();
+    rig.backend.state.expected_save_version = EXTENDED_VERSION;
+    let (enrolled, s) = link_community_node(&mut rig, 0x91, 0x92, 0x22, secs(24 * 3600));
+    let g = open_game(&mut rig, &s, 1);
+    let initial = ext_image(b"Iris", 10);
+    let empty_ext_stash = d2_save::stash::Stash::empty_extended_bytes();
+    rig.seed(
+        b"realmd:char:alice:Iris",
+        crate::native::Value::Blob(initial.clone()),
+    );
+    rig.seed(
+        b"realmd:charver:alice/Iris",
+        crate::native::Value::Blob(b"1".to_vec()),
+    );
+    rig.seed(
+        b"realmd:chars:alice",
+        crate::native::Value::Set([b"Iris".to_vec()].into()),
+    );
+    rig.seed(
+        format!("realmd:stash:alice:{MODE}").as_bytes(),
+        crate::native::Value::Blob(empty_ext_stash.clone()),
+    );
+    rig.seed(
+        format!("realmd:stashver:alice:{MODE}").as_bytes(),
+        crate::native::Value::Blob(b"1".to_vec()),
+    );
+    bind(&mut rig, "alice");
+    let lease = grant(&mut rig, &grant_req(&enrolled.node_id, g, "alice", "Iris", 1));
+    activate(&mut rig, &s, &lease, 1);
+    let inc = meta(&mut rig).incarnation;
+
+    let mut jump = next_seat(&mut rig, &lease, 1, 45, false);
+    jump.char_image = ext_image(b"Iris", 45);
+    jump.stash.as_mut().unwrap().image = empty_ext_stash.clone();
+    let g1 = group(g, 1, 1, ZERO_ID, 0xF1, inc, vec![jump]);
+    committed(save_group(&mut rig, &s, &g1));
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].alert_kind, "level_jump");
+    assert!(alerts[0].detail.contains("10 to 45 (+35)"), "{}", alerts[0].detail);
+
+    // Normal 45 -> 50 save with item surge (+70 > +64 items) triggers stash_surge only.
+    let mut item_surge = next_seat(&mut rig, &lease, 2, 50, false);
+    item_surge.char_image = ext_image(b"Iris", 50);
+    item_surge.stash.as_mut().unwrap().image = valid_stash_image([0; 5], 70);
+    let g2 = group(g, 1, 2, g1.group_id, 0xF2, inc, vec![item_surge]);
+    committed(save_group(&mut rig, &s, &g2));
+    let alerts = rig
+        .link(|l| l.audit_alerts(Some(&enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].alert_kind, "stash_surge");
+    assert_eq!(alerts[1].severity, "warn");
+
+    // Part B: Classic v96 on Namespace::Legacy tier-2 node (character-only).
+    let mut legacy = MemRig::new();
+    legacy.backend.state.namespace = crate::native::Namespace::Legacy;
+    let (l_enrolled, ls) = link_community_node(&mut legacy, 0x93, 0x94, 0x23, secs(24 * 3600));
+    let lg = open_game(&mut legacy, &ls, 1);
+    let v96_start = v96_image(b"Hero", 10);
+    legacy.seed(
+        b"realmd:char:bob:Hero",
+        crate::native::Value::Blob(v96_start.clone()),
+    );
+    legacy.seed(
+        b"realmd:charver:bob/Hero",
+        crate::native::Value::Blob(b"1".to_vec()),
+    );
+    legacy.seed(
+        b"realmd:chars:bob",
+        crate::native::Value::Set([b"Hero".to_vec()].into()),
+    );
+    bind(&mut legacy, "bob");
+    let mut lreq = grant_req(&l_enrolled.node_id, lg, "bob", "Hero", 1);
+    lreq.requires_stash = false;
+    let llease = grant(&mut legacy, &lreq);
+    activate(&mut legacy, &ls, &llease, 1);
+    let linc = meta(&mut legacy).incarnation;
+
+    let v96_jump = v96_image(b"Hero", 45);
+    let s1 = SeatSave {
+        lease: llease.lease_id,
+        epoch: llease.lease_epoch,
+        save_seq: 1,
+        is_final: false,
+        attached_mgen: 1,
+        base_char_rev: 1,
+        base_char_sha256: sha(&v96_start),
+        char_image: v96_jump.clone(),
+        stash: None,
+        sale: None,
+    };
+    let lg1 = group(lg, 1, 1, ZERO_ID, 0xF3, linc, vec![s1]);
+    committed(save_group(&mut legacy, &ls, &lg1));
+    let alerts = legacy
+        .link(|l| l.audit_alerts(Some(&l_enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].alert_kind, "level_jump");
+
+    let mut corrupt = v96_image(b"Hero", 46);
+    corrupt[12] ^= 0xFF;
+    let s2 = SeatSave {
+        lease: llease.lease_id,
+        epoch: llease.lease_epoch,
+        save_seq: 2,
+        is_final: false,
+        attached_mgen: 1,
+        base_char_rev: 2,
+        base_char_sha256: sha(&v96_jump),
+        char_image: corrupt,
+        stash: None,
+        sale: None,
+    };
+    let lg2 = group(lg, 1, 2, lg1.group_id, 0xF4, linc, vec![s2]);
+    committed(save_group(&mut legacy, &ls, &lg2));
+    let alerts = legacy
+        .link(|l| l.audit_alerts(Some(&l_enrolled.node_id)))
+        .unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].alert_kind, "invalid_save_header");
+    assert_eq!(alerts[1].severity, "high");
 }

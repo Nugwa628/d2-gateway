@@ -20,6 +20,8 @@ use super::{
 };
 use crate::native::{FenceToken, GatewayFence, fence::GatewayScopes};
 
+pub(crate) use super::tx::admin::{CommunityEnrollResult, CommunityEnrollSpec};
+
 pub(crate) struct Link<'a> {
     pub hub: &'a mut Hub,
     pub backend: &'a mut dyn Backend,
@@ -228,6 +230,74 @@ impl Link<'_> {
         self.run(|s, c| admin::t_node_add(s, c, spec))
     }
 
+    pub(crate) fn enroll_community_node(
+        &mut self,
+        spec: &CommunityEnrollSpec,
+    ) -> TxResult<CommunityEnrollResult> {
+        let result = self.run(|s, c| admin::t_enroll_community_node(s, c, spec))?;
+        if result.cert_rotated {
+            self.hub.clear_connected(&result.node_id);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn node(&mut self, node_id: &str) -> TxResult<Option<Node>> {
+        self.run(|s, _| s.node(node_id))
+    }
+
+    pub(crate) fn nodes(&mut self) -> TxResult<Vec<Node>> {
+        self.run(|s, _| s.nodes())
+    }
+
+    pub(crate) fn record_audit_event(&mut self, row: &AuditEventRow) -> TxResult<()> {
+        self.run(|s, c| {
+            let mut stamped = row.clone();
+            if stamped.recorded_at == Ts::default() {
+                stamped.recorded_at = c.now;
+            }
+            s.put_audit_event(&stamped)
+        })
+    }
+
+    pub(crate) fn record_audit_alert(&mut self, alert: &AuditAlertRow) -> TxResult<()> {
+        self.run(|s, c| {
+            let mut stamped = alert.clone();
+            if stamped.created_at == Ts::default() {
+                stamped.created_at = c.now;
+            }
+            s.put_audit_alert(&stamped)
+        })
+    }
+
+    pub(crate) fn latest_audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+    ) -> TxResult<Option<AuditEventRow>> {
+        self.run(|s, _| s.latest_audit_event(node_id, boot_id))
+    }
+
+    pub(crate) fn audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+        seq: u64,
+    ) -> TxResult<Option<AuditEventRow>> {
+        self.run(|s, _| s.audit_event(node_id, boot_id, seq))
+    }
+
+    pub(crate) fn audit_events(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+    ) -> TxResult<Vec<AuditEventRow>> {
+        self.run(|s, _| s.list_audit_events(node_id, boot_id))
+    }
+
+    pub(crate) fn audit_alerts(&mut self, node_id: Option<&str>) -> TxResult<Vec<AuditAlertRow>> {
+        self.run(|s, _| s.list_audit_alerts(node_id))
+    }
+
     pub(crate) fn node_rekey(&mut self, node_id: &str, fingerprint: [u8; 32]) -> TxResult<()> {
         self.run(|s, c| admin::t_node_rekey(s, c, node_id, fingerprint))
     }
@@ -263,10 +333,10 @@ impl Link<'_> {
     /// Read-only snapshots for the node certificate verifier and the lobby rebuild.
     pub(crate) fn certs(&mut self) -> TxResult<Vec<Cert>> {
         let mut certs = Vec::new();
-        self.run(|s, _| {
+        self.run(|s, c| {
             certs.clear();
             for node in s.nodes()? {
-                if node.revoked_at.is_none() {
+                if node.revoked_at.is_none() && !node.is_expired(c.now) {
                     certs.extend(s.certs(&node.node_id)?);
                 }
             }

@@ -86,6 +86,7 @@ fn seat(conn: u64) -> Seat {
     Seat {
         identity: Some(identity()),
         conn: Some(conn),
+        peer_addr: None,
     }
 }
 
@@ -541,6 +542,7 @@ fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_di
             entitlements: 7,
         }),
         conn: Some(8),
+        peer_addr: None,
     };
     let empty_pw = Access::Shared(&w.games)
         .join(&rival, &join_req("Arena", ""), true, true, &rival_seat)
@@ -1148,6 +1150,7 @@ fn tickets_are_refused_without_an_identity_an_acknowledged_key_or_a_live_node() 
     let anonymous = Seat {
         identity: None,
         conn: Some(7),
+        peer_addr: None,
     };
     let refused = w.join("Arena", "", &anonymous);
     assert_eq!(refused.reply.result, result::LOGON_FAILED);
@@ -1284,6 +1287,7 @@ fn a_failed_same_connection_retry_clears_its_superseded_predecessor_reservation(
             entitlements: 7,
         }),
         conn: Some(9),
+        peer_addr: None,
     };
     let joined = Access::Shared(&w.games)
         .join(&rival, &join_req("Solo", ""), true, true, &rival_seat)
@@ -1766,6 +1770,7 @@ fn linked_gateway_offers_remote_public_dual_stack_node_and_excludes_unallowed_pr
             entitlements: 7,
         }),
         conn: Some(8),
+        peer_addr: None,
     };
     let lan_created = Access::Shared(&games)
         .create(&bob, &create_req("LanGame", ""), None, true, true)
@@ -1784,4 +1789,839 @@ fn linked_gateway_offers_remote_public_dual_stack_node_and_excludes_unallowed_pr
 
     let _ = pub_sim.finish();
     let _ = lan_sim.finish();
+}
+
+// ---- 0xE5 region catalog, opt-in scheduler & D7 PunchHint ----------------------------------------------------------
+
+#[derive(Default)]
+struct PunchSeen {
+    creates: Vec<d2_link::control::CreateGameRequest>,
+    offers: Vec<(SeatOffer, d2_link::SeatRecord)>,
+    punch_hints: Vec<d2_link::PunchHint>,
+}
+
+struct PunchSim {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<Mutex<PunchSeen>>,
+    thread: Option<thread::JoinHandle<Conn>>,
+}
+
+impl PunchSim {
+    fn start(mut conn: Conn) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(PunchSeen::default()));
+        let thread = {
+            let (stop, seen) = (stop.clone(), seen.clone());
+            thread::spawn(move || {
+                let mut next_local: u16 = 1;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let Ok(out) = conn.inbox.recv(Duration::from_millis(10)) else {
+                        continue;
+                    };
+                    match out {
+                        Outbound::Frame(ControlFrame::Request(body)) => {
+                            let req =
+                                d2_link::control::CreateGameRequest::decode_payload(&body.payload)
+                                    .unwrap();
+                            lock(&seen).creates.push(req.clone());
+                            let local = next_local;
+                            next_local += 1;
+                            let _ = conn.handler.on_frame(ControlFrame::GameOpen(ctl::GameOpen {
+                                game_uid: req.game_uid,
+                                local_id: local,
+                                mgen: 0,
+                                name: req.name,
+                                difficulty: req.difficulty,
+                                game_flags: req.game_flags,
+                                creator_level: req.creator_level,
+                                level_difference: req.level_difference,
+                                max_players: req.max_players,
+                            }));
+                            let _ = conn.handler.on_frame(ControlFrame::Reply(ctl::RpcBody {
+                                request_id: body.request_id,
+                                kind: ctl::REQUEST_KIND_CREATE_GAME,
+                                payload: Vec::new(),
+                            }));
+                        }
+                        Outbound::Offer {
+                            frame: ControlFrame::SeatOffer(offer),
+                            record,
+                        } => {
+                            let decoded = d2_link::SeatRecord::decode(&record).unwrap();
+                            lock(&seen).offers.push((offer.clone(), decoded));
+                            let _ = conn.handler.on_frame(ControlFrame::SeatOfferAck {
+                                lease_id: offer.lease_id,
+                                lease_epoch: offer.lease_epoch,
+                                ok: true,
+                            });
+                        }
+                        Outbound::Frame(ControlFrame::PunchHint(hint)) => {
+                            lock(&seen).punch_hints.push(hint);
+                        }
+                        _ => {}
+                    }
+                }
+                conn
+            })
+        };
+        Self {
+            stop,
+            seen,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(&mut self) -> Conn {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let conn = self.thread.take().unwrap().join().unwrap();
+        for out in conn.inbox.drain() {
+            if let Outbound::Frame(ControlFrame::PunchHint(hint)) = out {
+                lock(&self.seen).punch_hints.push(hint);
+            }
+        }
+        conn
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn up_official(
+    rig: &Rig,
+    id: &str,
+    gsid: i32,
+    fp: u8,
+    region: &str,
+    label: &str,
+    candidates: Vec<SocketAddr>,
+    observed_addr: Option<SocketAddr>,
+    key: u8,
+) -> (Node, Conn) {
+    rig.enroll_with(id, gsid, fp, 1, region, label);
+    let mut node = Node::new(id, fp, 1);
+    node.nonce = node.nonce.wrapping_add(1);
+    let (handler, inbox) = crate::realm::link::Handler::with_deadline(
+        rig.hub.clone(),
+        Some([fp; 32]),
+        observed_addr,
+        Instant::now() + Duration::from_secs(10),
+    );
+    let mut conn = Conn { handler, inbox };
+    let ControlFrame::Hello(mut hello) = node.hello(node.generation, node.nonce, 1, Vec::new())
+    else {
+        panic!("expected Hello");
+    };
+    hello.endpoint.candidates = candidates;
+    assert_eq!(
+        conn.handler.on_frame(ControlFrame::Hello(hello)),
+        Flow::Continue
+    );
+    let w = welcome(&frames(conn.inbox.drain()));
+    node.generation = w.gen_;
+    node.incarnation = w.incarnation;
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    rig.secs(11);
+    (node, conn)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn up_community(
+    rig: &Rig,
+    owner_tag: u8,
+    host_name: &str,
+    fp: u8,
+    region: &str,
+    label: &str,
+    max_seats: u16,
+    candidates: Vec<SocketAddr>,
+    observed_addr: Option<SocketAddr>,
+    key: u8,
+) -> (Node, Conn) {
+    use crate::native::link_pg::tx::admin::CommunityEnrollSpec;
+    let enrolled = rig
+        .link(|l| {
+            l.enroll_community_node(&CommunityEnrollSpec {
+                owner_identity_hash: [owner_tag; 32],
+                host_name: host_name.to_owned(),
+                node_fp: [fp; 32],
+                region: region.to_owned(),
+                label: label.to_owned(),
+                max_seats,
+                lease_duration: Duration::from_secs(3600),
+            })
+        })
+        .unwrap();
+    rig.hub.reload_certs().unwrap();
+    let mut node = Node::new(&enrolled.node_id, fp, 1);
+    node.nonce = node.nonce.wrapping_add(1);
+    let (handler, inbox) = crate::realm::link::Handler::with_deadline(
+        rig.hub.clone(),
+        Some([fp; 32]),
+        observed_addr,
+        Instant::now() + Duration::from_secs(10),
+    );
+    let mut conn = Conn { handler, inbox };
+    let ControlFrame::Hello(mut hello) = node.hello(node.generation, node.nonce, 1, Vec::new())
+    else {
+        panic!("expected Hello");
+    };
+    hello.max_seats = max_seats;
+    hello.endpoint.player_hosted = false;
+    hello.endpoint.candidates = candidates;
+    assert_eq!(
+        conn.handler.on_frame(ControlFrame::Hello(hello)),
+        Flow::Continue
+    );
+    let w = welcome(&frames(conn.inbox.drain()));
+    node.generation = w.gen_;
+    node.incarnation = w.incarnation;
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    rig.secs(11);
+    (node, conn)
+}
+
+#[test]
+fn regions_catalog_groups_official_regions_and_lists_distinct_community_hosts() {
+    let legacy = Games::new("127.0.0.1:1".parse().unwrap(), 4000);
+    assert!(legacy.regions_catalog().is_none());
+
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    assert_eq!(lock(&games).regions_catalog(), Some(Vec::new()));
+
+    let (_fi1, fi1_conn) = up_official(
+        &rig,
+        "fi-1",
+        10,
+        0x31,
+        "eu-fi",
+        "Finland\x07",
+        vec!["198.51.100.11:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (_fi2, fi2_conn) = up_official(
+        &rig,
+        "fi-2",
+        11,
+        0x32,
+        "eu-fi",
+        "Finland Backup",
+        vec!["198.51.100.12:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (_jp1, jp1_conn) = up_official(
+        &rig,
+        "jp-1",
+        12,
+        0x33,
+        "jp-ok",
+        "Okinawa",
+        vec!["198.51.100.21:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (comm_a, comm_a_conn) = up_community(
+        &rig,
+        0xA1,
+        "AliceHost",
+        0x41,
+        "eu-fi",
+        "Alice EU",
+        6,
+        vec!["198.51.100.31:4001".parse().unwrap()],
+        None,
+        key,
+    );
+    let (comm_b, comm_b_conn) = up_community(
+        &rig,
+        0xB2,
+        "BobHost",
+        0x42,
+        "eu-fi",
+        "Bob EU",
+        12,
+        vec!["198.51.100.32:4002".parse().unwrap()],
+        None,
+        key,
+    );
+    let mut sims = [
+        PunchSim::start(fi1_conn),
+        PunchSim::start(fi2_conn),
+        PunchSim::start(jp1_conn),
+        PunchSim::start(comm_a_conn),
+        PunchSim::start(comm_b_conn),
+    ];
+
+    let catalog = lock(&games).regions_catalog().unwrap();
+    assert_eq!(catalog.len(), 4);
+    assert_eq!(catalog[0].region_id, "eu-fi");
+    assert_eq!(catalog[0].label, "Finland");
+    assert_eq!(catalog[0].tier, ms::REGION_TIER_OFFICIAL);
+    assert!(!catalog[0].player_hosted);
+    assert!(catalog[0].host_name.is_empty());
+    assert_eq!(catalog[0].free_seats, 16);
+    assert_eq!(
+        catalog[0].probe_addrs,
+        vec![
+            "198.51.100.11:4000".parse().unwrap(),
+            "198.51.100.12:4000".parse().unwrap()
+        ]
+    );
+
+    assert_eq!(catalog[1].region_id, "jp-ok");
+    assert_eq!(catalog[1].label, "Okinawa");
+    assert_eq!(catalog[1].tier, ms::REGION_TIER_OFFICIAL);
+    assert_eq!(catalog[1].free_seats, 8);
+
+    // Community nodes appear after official regions, distinct per node_id, sorted by free_seats desc.
+    assert_eq!(catalog[2].region_id, comm_b.id);
+    assert_eq!(catalog[2].tier, ms::REGION_TIER_COMMUNITY);
+    assert!(catalog[2].player_hosted);
+    assert_eq!(catalog[2].host_name, "BobHost");
+    assert_eq!(catalog[2].free_seats, 12);
+
+    assert_eq!(catalog[3].region_id, comm_a.id);
+    assert_eq!(catalog[3].tier, ms::REGION_TIER_COMMUNITY);
+    assert!(catalog[3].player_hosted);
+    assert_eq!(catalog[3].host_name, "AliceHost");
+    assert_eq!(catalog[3].free_seats, 6);
+
+    let wire = ms::McpServer::RealmRegions(ms::RealmRegions::RegionsCatalog {
+        regions: catalog.clone(),
+    })
+    .encode_body()
+    .unwrap();
+    assert_eq!(
+        ms::McpServer::decode(mc::REALM_REGIONS_ID, &wire).unwrap(),
+        ms::McpServer::RealmRegions(ms::RealmRegions::RegionsCatalog { regions: catalog })
+    );
+
+    for sim in &mut sims {
+        let _ = sim.finish();
+    }
+}
+
+#[test]
+fn auto_scheduler_picks_lowest_rtt_official_region_and_strictly_excludes_community() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    seed_character(&rig, "alice", "Iris");
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+
+    let (_fi, fi_conn) = up_official(
+        &rig,
+        "fi-1",
+        10,
+        0x31,
+        "eu-fi",
+        "Finland",
+        vec!["198.51.100.11:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (_jp, jp_conn) = up_official(
+        &rig,
+        "jp-1",
+        11,
+        0x32,
+        "jp-ok",
+        "Okinawa",
+        vec!["198.51.100.21:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (comm, comm_conn) = up_community(
+        &rig,
+        0xC1,
+        "FastComm",
+        0x41,
+        "jp-ok",
+        "Fast Community",
+        8,
+        vec!["198.51.100.31:4001".parse().unwrap()],
+        None,
+        key,
+    );
+    let mut fi_sim = PunchSim::start(fi_conn);
+    let mut jp_sim = PunchSim::start(jp_conn);
+    let mut comm_sim = PunchSim::start(comm_conn);
+
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    let pref = CreatePreference {
+        preferred_region: None,
+        allow_community: true,
+        client_rtts: vec![
+            (comm.id.clone(), 1),
+            ("jp-ok".into(), 22),
+            ("eu-fi".into(), 190),
+        ],
+    };
+    let created = Access::Shared(&games)
+        .create_with_preference(&hero(), &create_req("FastAuto", ""), None, true, true, &pref)
+        .unwrap();
+    assert_eq!(created.result, result::OK);
+    assert_eq!(lock(&jp_sim.seen).creates.len(), 1);
+    assert!(lock(&fi_sim.seen).creates.is_empty());
+    assert!(lock(&comm_sim.seen).creates.is_empty());
+
+    // Even when only a community node is online, Auto MUST refuse rather than schedule onto tier 2.
+    let _ = fi_sim.finish();
+    let _ = jp_sim.finish();
+    let mut bob = hero();
+    bob.account = "bob".into();
+    bob.name = "Nova".into();
+    let refused = Access::Shared(&games)
+        .create_with_preference(&bob, &create_req("NoCommAuto", ""), None, true, true, &pref)
+        .unwrap();
+    assert_eq!(refused.result, DOWN);
+    assert!(lock(&comm_sim.seen).creates.is_empty());
+
+    let _ = comm_sim.finish();
+}
+
+#[test]
+fn explicit_region_selection_enforces_allow_community_and_never_silently_falls_back() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    seed_character(&rig, "alice", "Iris");
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+
+    let (_fi, fi_conn) = up_official(
+        &rig,
+        "fi-1",
+        10,
+        0x31,
+        "eu-fi",
+        "Finland",
+        vec!["198.51.100.11:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (comm, comm_conn) = up_community(
+        &rig,
+        0xC2,
+        "AliceHost",
+        0x42,
+        "eu-fi",
+        "Alice EU",
+        8,
+        vec!["198.51.100.32:4001".parse().unwrap()],
+        None,
+        key,
+    );
+    let mut fi_sim = PunchSim::start(fi_conn);
+    let mut comm_sim = PunchSim::start(comm_conn);
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+
+    // Community node refused when allow_community == false.
+    let denied_comm = CreatePreference {
+        preferred_region: Some(comm.id.clone()),
+        allow_community: false,
+        client_rtts: Vec::new(),
+    };
+    assert_eq!(
+        Access::Shared(&games)
+            .create_with_preference(
+                &hero(),
+                &create_req("NoOptIn", ""),
+                None,
+                true,
+                true,
+                &denied_comm
+            )
+            .unwrap()
+            .result,
+        DOWN
+    );
+    assert!(lock(&fi_sim.seen).creates.is_empty());
+    assert!(lock(&comm_sim.seen).creates.is_empty());
+
+    // Unknown/unavailable region refuses cleanly without falling back to eu-fi.
+    let missing_region = CreatePreference {
+        preferred_region: Some("us-west".into()),
+        allow_community: true,
+        client_rtts: Vec::new(),
+    };
+    assert_eq!(
+        Access::Shared(&games)
+            .create_with_preference(
+                &hero(),
+                &create_req("NoFallback", ""),
+                None,
+                true,
+                true,
+                &missing_region
+            )
+            .unwrap()
+            .result,
+        DOWN
+    );
+    assert!(lock(&fi_sim.seen).creates.is_empty());
+    assert!(lock(&comm_sim.seen).creates.is_empty());
+
+    // Opt-in community creation routes to the community node and forces player_hosted = true.
+    let allow_comm = CreatePreference {
+        preferred_region: Some(comm.id.clone()),
+        allow_community: true,
+        client_rtts: Vec::new(),
+    };
+    let created = Access::Shared(&games)
+        .create_with_preference(
+            &hero(),
+            &create_req("CommGame", ""),
+            None,
+            true,
+            true,
+            &allow_comm,
+        )
+        .unwrap();
+    assert_eq!(created.result, result::OK);
+    assert_eq!(lock(&comm_sim.seen).creates.len(), 1);
+    assert!(lock(&fi_sim.seen).creates.is_empty());
+
+    let joined = Access::Shared(&games)
+        .join(&hero(), &join_req("CommGame", ""), true, true, &seat(7))
+        .unwrap();
+    assert_eq!(joined.reply.result, result::OK);
+    let ep = joined.endpoint.unwrap();
+    assert!(ep.player_hosted);
+
+    let meta = lock(&games).game_region_meta(&["CommGame"]);
+    assert_eq!(
+        meta,
+        vec![ms::GameRegionMeta {
+            game_name: "CommGame".into(),
+            region_id: "eu-fi".into(),
+            player_hosted: true,
+            host_name: "AliceHost".into(),
+        }]
+    );
+
+    let _ = fi_sim.finish();
+    let _ = comm_sim.finish();
+}
+
+#[test]
+fn explicit_official_region_prefers_official_node_over_idle_community_node() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    seed_character(&rig, "alice", "Iris");
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+    seed_character(&rig, "bob", "Nova");
+    rig.link(|l| l.bind("bob", [0xBB; 32])).unwrap();
+
+    let (fi, fi_conn) = up_official(
+        &rig,
+        "fi-1",
+        10,
+        0x31,
+        "eu-fi",
+        "Finland",
+        vec!["198.51.100.11:4000".parse().unwrap()],
+        None,
+        key,
+    );
+    let (comm, comm_conn) = up_community(
+        &rig,
+        0xC4,
+        "HijackHost",
+        0x44,
+        "eu-fi",
+        "Idle Community",
+        8,
+        vec!["198.51.100.34:4001".parse().unwrap()],
+        None,
+        key,
+    );
+    assert!(comm.id < fi.id, "expected {} < {}", comm.id, fi.id);
+
+    let mut fi_sim = PunchSim::start(fi_conn);
+    let mut comm_sim = PunchSim::start(comm_conn);
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+
+    let official_only = CreatePreference {
+        preferred_region: Some("eu-fi".into()),
+        allow_community: false,
+        client_rtts: Vec::new(),
+    };
+    let seeded = Access::Shared(&games)
+        .create_with_preference(
+            &hero(),
+            &create_req("SeedLoad", ""),
+            None,
+            true,
+            true,
+            &official_only,
+        )
+        .unwrap();
+    assert_eq!(seeded.result, result::OK);
+    let joined = Access::Shared(&games)
+        .join(&hero(), &join_req("SeedLoad", ""), true, true, &seat(7))
+        .unwrap();
+    assert_eq!(joined.reply.result, result::OK);
+    {
+        let guard = lock(&games);
+        let handle = guard.find("SeedLoad").unwrap();
+        assert_eq!(guard.games[&handle].held_seats(), 1);
+    }
+
+    let mut bob = hero();
+    bob.account = "bob".into();
+    bob.name = "Nova".into();
+    let allow_comm = CreatePreference {
+        preferred_region: Some("eu-fi".into()),
+        allow_community: true,
+        client_rtts: Vec::new(),
+    };
+    let placed = Access::Shared(&games)
+        .create_with_preference(
+            &bob,
+            &create_req("OfficialWins", ""),
+            None,
+            true,
+            true,
+            &allow_comm,
+        )
+        .unwrap();
+    assert_eq!(placed.result, result::OK);
+    assert_eq!(lock(&fi_sim.seen).creates.len(), 2);
+    assert!(lock(&comm_sim.seen).creates.is_empty());
+
+    let meta = lock(&games).game_region_meta(&["OfficialWins"]);
+    assert_eq!(
+        meta,
+        vec![ms::GameRegionMeta {
+            game_name: "OfficialWins".into(),
+            region_id: "eu-fi".into(),
+            player_hosted: false,
+            host_name: String::new(),
+        }]
+    );
+
+    let _ = fi_sim.finish();
+    let _ = comm_sim.finish();
+}
+
+#[test]
+fn join_emits_punch_hint_for_community_and_reflexive_ipv4_nodes_only() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    let mk_player = |account: &str, name: &str, user_byte: u8| {
+        seed_character(&rig, account, name);
+        rig.link(|l| l.bind(account, [user_byte; 32])).unwrap();
+        let mut h = hero();
+        h.account = account.into();
+        h.name = name.into();
+        h
+    };
+    let alice = mk_player("alice", "Iris", 0x77);
+    let bob = mk_player("bob", "Nova", 0x78);
+    let carol = mk_player("carol", "Vex", 0x79);
+    let dave = mk_player("dave", "Tal", 0x7A);
+
+    let advertised_addr: SocketAddr = format!("{ADVERTISED}:4000").parse().unwrap();
+    let reflexive_addr: SocketAddr = "198.51.100.88:4000".parse().unwrap();
+    let comm_addr: SocketAddr = "198.51.100.99:4001".parse().unwrap();
+    let client_addr: SocketAddr = "198.51.100.42:51820".parse().unwrap();
+
+    let (_direct_node, direct_conn) = up_official(
+        &rig,
+        "fi-direct",
+        10,
+        0x31,
+        "eu-fi",
+        "Finland Direct",
+        vec![advertised_addr],
+        Some(advertised_addr),
+        key,
+    );
+    let (_refl_node, refl_conn) = up_official(
+        &rig,
+        "jp-refl",
+        11,
+        0x32,
+        "jp-ok",
+        "Okinawa Reflexive",
+        vec![reflexive_addr],
+        Some(reflexive_addr),
+        key,
+    );
+    let (comm_node, comm_conn) = up_community(
+        &rig,
+        0xC3,
+        "PunchHost",
+        0x43,
+        "eu-fi",
+        "Punch Comm",
+        8,
+        vec![comm_addr],
+        Some(comm_addr),
+        key,
+    );
+    let comm_gsid = rig.hub.online_node(&comm_node.id).unwrap().gsid as u32;
+    let mut direct_sim = PunchSim::start(direct_conn);
+    let mut refl_sim = PunchSim::start(refl_conn);
+    let mut comm_sim = PunchSim::start(comm_conn);
+
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    let mk_seat = |user_byte: u8, conn: u64, peer_addr: Option<SocketAddr>| Seat {
+        identity: Some(VerifiedIdentity {
+            user_hash: [user_byte; 32],
+            entitlements: 7,
+        }),
+        conn: Some(conn),
+        peer_addr,
+    };
+
+    // 1. Community tier-2 node emits 0x0093 PunchHint with SHA-256(ticket.nonce) and JoinReach::Punch.
+    let comm_pref = CreatePreference {
+        preferred_region: Some(comm_node.id.clone()),
+        allow_community: true,
+        client_rtts: Vec::new(),
+    };
+    assert_eq!(
+        Access::Shared(&games)
+            .create_with_preference(
+                &alice,
+                &create_req("PunchComm", ""),
+                None,
+                true,
+                true,
+                &comm_pref
+            )
+            .unwrap()
+            .result,
+        result::OK
+    );
+    let joined_comm = Access::Shared(&games)
+        .join(
+            &alice,
+            &join_req("PunchComm", ""),
+            true,
+            true,
+            &mk_seat(0x77, 11, Some(client_addr)),
+        )
+        .unwrap();
+    assert_eq!(joined_comm.reply.result, result::OK);
+    let ep_comm = joined_comm.endpoint.unwrap();
+    assert_eq!(ep_comm.reach, JoinReach::Punch);
+    assert!(ep_comm.player_hosted);
+    let ctx_comm = VerifyContext::new(
+        d2_tickets::encode_node_id(&comm_node.id).unwrap(),
+        [0x43; 32],
+        comm_gsid,
+        rig.incarnation(),
+        rig.hub.hub_unix_ms(),
+    );
+    let ticket_comm = verify_ticket(&ep_comm.ticket, &rig.verifier(), &ctx_comm).unwrap();
+    let body_comm = ticket_comm.body();
+    let expected_hash = crate::native::sha256::sha256(&body_comm.nonce);
+    let expected_start_ms = rig.hub.hub_unix_ms() + 100;
+
+    // 2. Community tier-2 node with unknown client UDP port stays JoinReach::Direct (no extra PunchHint).
+    let joined_no_port = Access::Shared(&games)
+        .join(
+            &dave,
+            &join_req("PunchComm", ""),
+            true,
+            true,
+            &mk_seat(0x7A, 14, None),
+        )
+        .unwrap();
+    assert_eq!(joined_no_port.reply.result, result::OK);
+    let ep_no_port = joined_no_port.endpoint.unwrap();
+    assert_eq!(ep_no_port.reach, JoinReach::Direct);
+    assert!(ep_no_port.player_hosted);
+
+    // 3. Tier-1 node with unadvertised reflexive IPv4 candidate emits PunchHint + JoinReach::Punch.
+    let refl_pref = CreatePreference {
+        preferred_region: Some("jp-ok".into()),
+        allow_community: false,
+        client_rtts: Vec::new(),
+    };
+    assert_eq!(
+        Access::Shared(&games)
+            .create_with_preference(
+                &bob,
+                &create_req("PunchRefl", ""),
+                None,
+                true,
+                true,
+                &refl_pref
+            )
+            .unwrap()
+            .result,
+        result::OK
+    );
+    let joined_refl = Access::Shared(&games)
+        .join(
+            &bob,
+            &join_req("PunchRefl", ""),
+            true,
+            true,
+            &mk_seat(0x78, 12, Some(client_addr)),
+        )
+        .unwrap();
+    assert_eq!(joined_refl.reply.result, result::OK);
+    let ep_refl = joined_refl.endpoint.unwrap();
+    assert_eq!(ep_refl.reach, JoinReach::Punch);
+    assert!(!ep_refl.player_hosted);
+
+    // 4. Official directly-advertised tier-1 node stays JoinReach::Direct with NO PunchHint.
+    let direct_pref = CreatePreference {
+        preferred_region: Some("eu-fi".into()),
+        allow_community: false,
+        client_rtts: Vec::new(),
+    };
+    assert_eq!(
+        Access::Shared(&games)
+            .create_with_preference(
+                &carol,
+                &create_req("DirectRun", ""),
+                None,
+                true,
+                true,
+                &direct_pref
+            )
+            .unwrap()
+            .result,
+        result::OK
+    );
+    let joined_direct = Access::Shared(&games)
+        .join(
+            &carol,
+            &join_req("DirectRun", ""),
+            true,
+            true,
+            &mk_seat(0x79, 13, Some(client_addr)),
+        )
+        .unwrap();
+    assert_eq!(joined_direct.reply.result, result::OK);
+    let ep_direct = joined_direct.endpoint.unwrap();
+    assert_eq!(ep_direct.reach, JoinReach::Direct);
+    assert!(!ep_direct.player_hosted);
+
+    // Finish sims so all queued PunchHint frames are deterministically drained before asserting.
+    let _ = comm_sim.finish();
+    let _ = refl_sim.finish();
+    let _ = direct_sim.finish();
+
+    let comm_hints = lock(&comm_sim.seen).punch_hints.clone();
+    assert_eq!(comm_hints.len(), 1);
+    let hint = comm_hints[0];
+    assert_eq!(hint.lease_id, body_comm.lease_id);
+    assert_eq!(hint.lease_epoch, body_comm.lease_epoch);
+    assert_eq!(hint.game_uid, body_comm.game_uid);
+    assert_eq!(hint.ticket_nonce_hash, expected_hash);
+    assert_ne!(&hint.ticket_nonce_hash[..16], &body_comm.nonce[..]);
+    assert_eq!(hint.punch_peer, client_addr);
+    assert_eq!(hint.punch_start_hub_ms, expected_start_ms);
+    assert!(ControlFrame::PunchHint(hint).encode().is_ok());
+
+    let refl_hints = lock(&refl_sim.seen).punch_hints.clone();
+    assert_eq!(refl_hints.len(), 1);
+    assert_eq!(refl_hints[0].punch_peer, client_addr);
+
+    assert!(lock(&direct_sim.seen).punch_hints.is_empty());
 }

@@ -117,6 +117,11 @@ const NODES: Table = Table {
         ("enrolled_at", true),
         ("revoked_at", true),
         ("last_seen_at", true),
+        ("region", false),
+        ("label", false),
+        ("host_name", false),
+        ("owner_identity_hash", false),
+        ("expires_at", true),
     ],
 };
 
@@ -270,6 +275,46 @@ const KEYS: Table = Table {
     ],
 };
 
+const AUDIT_EVENTS: Table = Table {
+    name: "audit_events",
+    key: "node_id, boot_id, seq",
+    cols: &[
+        ("node_id", false),
+        ("boot_id", false),
+        ("seq", false),
+        ("prev_hash", false),
+        ("event_hash", false),
+        ("record_digest", false),
+        ("kind", false),
+        ("hub_unix_ms", false),
+        ("game_uid", false),
+        ("lease_id", false),
+        ("account_ref", false),
+        ("character_name", false),
+        ("item_fingerprint", false),
+        ("amount_delta", false),
+        ("detail", false),
+        ("recorded_at", true),
+    ],
+};
+
+const AUDIT_ALERTS: Table = Table {
+    name: "audit_alerts",
+    key: "alert_id",
+    cols: &[
+        ("alert_id", false),
+        ("node_id", false),
+        ("boot_id", false),
+        ("game_uid", false),
+        ("account", false),
+        ("character_name", false),
+        ("alert_kind", false),
+        ("severity", false),
+        ("detail", false),
+        ("created_at", true),
+    ],
+};
+
 /// Reads columns in order, so a row type mirrors its table's column list.
 struct Cursor<'a> {
     row: &'a Row,
@@ -305,6 +350,41 @@ impl<'a> Cursor<'a> {
             .try_into()
             .map_err(|_| TxError::Invalid("stored id has the wrong length"))
     }
+
+    fn opt_id16(&mut self) -> TxResult<Option<Id16>> {
+        self.get::<Option<Vec<u8>>>()?
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map_err(|_| TxError::Invalid("stored id has the wrong length"))
+            })
+            .transpose()
+    }
+
+    fn id32(&mut self) -> TxResult<[u8; 32]> {
+        self.get::<Vec<u8>>()?
+            .try_into()
+            .map_err(|_| TxError::Invalid("stored digest has the wrong length"))
+    }
+
+    fn opt_id32(&mut self) -> TxResult<Option<[u8; 32]>> {
+        self.get::<Option<Vec<u8>>>()?
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map_err(|_| TxError::Invalid("stored digest has the wrong length"))
+            })
+            .transpose()
+    }
+
+    fn nonneg_u64(&mut self) -> TxResult<u64> {
+        u64::try_from(self.get::<i64>()?)
+            .map_err(|_| TxError::Invalid("stored unsigned integer is negative"))
+    }
+}
+
+fn nonneg_i64(value: u64) -> TxResult<i64> {
+    i64::try_from(value).map_err(|_| TxError::Invalid("u64 value exceeds bigint range"))
 }
 
 fn ts_param(ts: Ts) -> i64 {
@@ -327,6 +407,11 @@ fn node_from(row: &Row) -> TxResult<Node> {
         enrolled_at: c.ts()?,
         revoked_at: c.opt_ts()?,
         last_seen_at: c.opt_ts()?,
+        region: c.get()?,
+        label: c.get()?,
+        host_name: c.get()?,
+        owner_identity_hash: c.opt_id32()?,
+        expires_at: c.opt_ts()?,
     })
 }
 
@@ -514,6 +599,11 @@ fn node_params(n: &Node) -> Vec<Param> {
         Some(ts_param(n.enrolled_at)),
         n.revoked_at.map(ts_param),
         n.last_seen_at.map(ts_param),
+        n.region.clone(),
+        n.label.clone(),
+        n.host_name.clone(),
+        n.owner_identity_hash.map(|h| h.to_vec()),
+        n.expires_at.map(ts_param),
     ])
 }
 
@@ -752,6 +842,14 @@ impl LinkStore for PgStore<'_, '_> {
         self.exec(
             "DELETE FROM d2link.node_certs WHERE fp = $1",
             &params![fp.to_vec()],
+        )
+        .map(drop)
+    }
+
+    fn delete_node_certs(&mut self, node_id: &str) -> TxResult<()> {
+        self.exec(
+            "DELETE FROM d2link.node_certs WHERE node_id = $1",
+            &params![node_id.to_owned()],
         )
         .map(drop)
     }
@@ -1121,6 +1219,115 @@ impl LinkStore for PgStore<'_, '_> {
         .map(drop)
     }
 
+    fn put_audit_event(&mut self, row: &AuditEventRow) -> TxResult<()> {
+        // Bit-preserving cast for `item_fingerprint` because fingerprints use all 64 bits.
+        let p = params![
+            row.node_id.clone(),
+            row.boot_id.to_vec(),
+            nonneg_i64(row.seq)?,
+            row.prev_hash.to_vec(),
+            row.event_hash.to_vec(),
+            row.record_digest.to_vec(),
+            i16::from(row.kind),
+            nonneg_i64(row.hub_unix_ms)?,
+            nonneg_i64(row.game_uid)?,
+            nonneg_i64(row.lease_id)?,
+            row.account_ref.to_vec(),
+            row.character_name.clone(),
+            row.item_fingerprint as i64,
+            row.amount_delta,
+            row.detail.clone(),
+            Some(ts_param(row.recorded_at)),
+        ];
+        self.exec(
+            &AUDIT_EVENTS.insert("ON CONFLICT (node_id, boot_id, seq) DO NOTHING"),
+            &p,
+        )
+        .map(drop)
+    }
+
+    fn latest_audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+    ) -> TxResult<Option<AuditEventRow>> {
+        let sql = format!(
+            "{} WHERE node_id = $1 AND boot_id = $2 ORDER BY seq DESC LIMIT 1",
+            AUDIT_EVENTS.select()
+        );
+        self.one(
+            &sql,
+            &params![node_id.to_owned(), boot_id.to_vec()],
+            audit_event_from,
+        )
+    }
+
+    fn audit_event(
+        &mut self,
+        node_id: &str,
+        boot_id: Id16,
+        seq: u64,
+    ) -> TxResult<Option<AuditEventRow>> {
+        let sql = format!(
+            "{} WHERE node_id = $1 AND boot_id = $2 AND seq = $3",
+            AUDIT_EVENTS.select()
+        );
+        self.one(
+            &sql,
+            &params![node_id.to_owned(), boot_id.to_vec(), nonneg_i64(seq)?],
+            audit_event_from,
+        )
+    }
+
+    fn list_audit_events(&mut self, node_id: &str, boot_id: Id16) -> TxResult<Vec<AuditEventRow>> {
+        let sql = format!(
+            "{} WHERE node_id = $1 AND boot_id = $2 ORDER BY seq ASC",
+            AUDIT_EVENTS.select()
+        );
+        self.many(
+            &sql,
+            &params![node_id.to_owned(), boot_id.to_vec()],
+            audit_event_from,
+        )
+    }
+
+    fn put_audit_alert(&mut self, alert: &AuditAlertRow) -> TxResult<()> {
+        let game_uid = alert.game_uid.map(nonneg_i64).transpose()?;
+        self.exec(
+            "INSERT INTO d2link.audit_alerts
+               (node_id, boot_id, game_uid, account, character_name, alert_kind, severity, detail, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, d2link.from_us($9::bigint))",
+            &params![
+                alert.node_id.clone(),
+                alert.boot_id.map(|b| b.to_vec()),
+                game_uid,
+                alert.account.clone(),
+                alert.character_name.clone(),
+                alert.alert_kind.clone(),
+                alert.severity.clone(),
+                alert.detail.clone(),
+                Some(ts_param(alert.created_at)),
+            ],
+        )
+        .map(drop)
+    }
+
+    fn list_audit_alerts(&mut self, node_id: Option<&str>) -> TxResult<Vec<AuditAlertRow>> {
+        match node_id {
+            Some(node_id) => {
+                let sql = format!(
+                    "{} WHERE node_id = $1 ORDER BY alert_id ASC",
+                    AUDIT_ALERTS.select()
+                );
+                self.many(&sql, &params![node_id.to_owned()], audit_alert_from)
+            }
+            None => {
+                let sql = format!("{} ORDER BY alert_id ASC", AUDIT_ALERTS.select());
+                self.many(&sql, &[], audit_alert_from)
+            }
+        }
+    }
+
     fn savepoint(&mut self, name: &str) -> TxResult<()> {
         self.tx
             .batch_execute(&format!("SAVEPOINT {name}"))
@@ -1265,5 +1472,50 @@ fn key_from(row: &Row) -> TxResult<TicketKey> {
         public_key: c.get()?,
         state: c.text(KeyState::parse)?,
         changed_at: c.ts()?,
+    })
+}
+
+fn audit_event_from(row: &Row) -> TxResult<AuditEventRow> {
+    let mut c = Cursor::new(row);
+    Ok(AuditEventRow {
+        node_id: c.get()?,
+        boot_id: c.id16()?,
+        seq: c.nonneg_u64()?,
+        prev_hash: c.id32()?,
+        event_hash: c.id32()?,
+        record_digest: c.id32()?,
+        kind: u8::try_from(c.get::<i16>()?)
+            .map_err(|_| TxError::Invalid("stored audit kind out of range"))?,
+        hub_unix_ms: c.nonneg_u64()?,
+        game_uid: c.nonneg_u64()?,
+        lease_id: c.nonneg_u64()?,
+        account_ref: c.id16()?,
+        character_name: c.get()?,
+        item_fingerprint: c.get::<i64>()? as u64,
+        amount_delta: c.get()?,
+        detail: c.get()?,
+        recorded_at: c.ts()?,
+    })
+}
+
+fn audit_alert_from(row: &Row) -> TxResult<AuditAlertRow> {
+    let mut c = Cursor::new(row);
+    Ok(AuditAlertRow {
+        alert_id: c.get()?,
+        node_id: c.get()?,
+        boot_id: c.opt_id16()?,
+        game_uid: c
+            .get::<Option<i64>>()?
+            .map(|v| {
+                u64::try_from(v)
+                    .map_err(|_| TxError::Invalid("stored audit alert game_uid is negative"))
+            })
+            .transpose()?,
+        account: c.get()?,
+        character_name: c.get()?,
+        alert_kind: c.get()?,
+        severity: c.get()?,
+        detail: c.get()?,
+        created_at: c.ts()?,
     })
 }
