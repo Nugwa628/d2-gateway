@@ -136,12 +136,12 @@ pub(crate) fn t_grant(
     let character_key = req.character.to_ascii_lowercase();
     let stash_scope = format!("{}:{}", req.account, req.stash_mode);
 
-    // Dead rows, and an unclaimed offer from the same connection, make way first.
+    // Dead rows expire first regardless of whether this grant admits.
     let holders = s.live_leases_for(
         std::slice::from_ref(&req.account),
         std::slice::from_ref(&character_key),
     )?;
-    let mut superseded_ids = Vec::new();
+    let mut to_supersede = Vec::new();
     for mut holder in holders {
         let dead = !holder.live(now);
         let superseded = req.offer_conn.is_some()
@@ -151,9 +151,18 @@ pub(crate) fn t_grant(
         if dead {
             end_lease(s, ctx, &mut holder, EndState::Expired)?;
         } else if superseded {
-            superseded_ids.push(holder.lease_id);
-            end_lease(s, ctx, &mut holder, EndState::Revoked)?;
+            to_supersede.push(holder);
         }
+    }
+
+    // Same-connection supersession is atomic with a successful replacement: if a fence hold,
+    // startup hold, or concurrent seat prevents the new grant, roll back the revocation so
+    // the predecessor offer stays live and valid.
+    s.savepoint("grant_supersede")?;
+    let mut superseded_ids = Vec::with_capacity(to_supersede.len());
+    for mut holder in to_supersede {
+        superseded_ids.push(holder.lease_id);
+        end_lease(s, ctx, &mut holder, EndState::Revoked)?;
     }
 
     for scope in [char_scope(&character_key), stash_scope_name(&stash_scope)] {
@@ -161,6 +170,8 @@ pub(crate) fn t_grant(
             continue;
         };
         if now < fence.hold_until {
+            s.rollback_to("grant_supersede")?;
+            s.release_savepoint("grant_supersede")?;
             return Ok(GrantOutcome::Busy(Busy::CharacterBusy));
         }
         if ctx.startup_active
@@ -169,6 +180,8 @@ pub(crate) fn t_grant(
                 Some(EndState::Expired | EndState::Revoked)
             )
         {
+            s.rollback_to("grant_supersede")?;
+            s.release_savepoint("grant_supersede")?;
             return Ok(GrantOutcome::Busy(Busy::RealmStarting));
         }
     }
@@ -203,8 +216,11 @@ pub(crate) fn t_grant(
         end_reason: None,
     };
     if !s.insert_lease(&lease)? {
+        s.rollback_to("grant_supersede")?;
+        s.release_savepoint("grant_supersede")?;
         return Ok(GrantOutcome::Busy(Busy::CharacterBusy));
     }
+    s.release_savepoint("grant_supersede")?;
     // Both fences must take the new epoch: a newer one means a successor already holds the scope.
     for scope in [lease.char_scope(), lease.stash_scope_key()] {
         if !s.install_fence(&scope, lease_epoch, lease_id)? {

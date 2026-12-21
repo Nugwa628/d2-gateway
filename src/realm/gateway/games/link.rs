@@ -130,6 +130,12 @@ impl LinkGame {
         self.attempts.iter().map(|attempt| &attempt.owner)
     }
 
+    /// Drop reservation metadata whose pending seat has expired or entered the game.
+    pub(super) fn retain_reservations(&mut self, pending: &[(RealmIdentity, Option<Instant>)]) {
+        self.reservations
+            .retain(|(owner, _, _)| pending.iter().any(|(who, _)| who == owner));
+    }
+
     /// Joiners with an offer in flight and no reservation yet: each takes one seat, however many connections retry.
     pub(super) fn unreserved_attempts(
         &self,
@@ -379,6 +385,8 @@ impl Games {
                         game.last_event = kept.last_event;
                         if let (Some(link), Some(kept)) = (game.link.as_mut(), kept.link) {
                             link.attempts = kept.attempts;
+                            link.reservations = kept.reservations;
+                            link.retain_reservations(&game.pending);
                         }
                         self.games.insert(handle, game);
                     }

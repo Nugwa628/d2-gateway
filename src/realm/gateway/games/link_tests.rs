@@ -1161,19 +1161,42 @@ fn a_join_needs_a_quic_lobby_a_known_game_and_a_character_nobody_holds() {
 
 #[test]
 fn a_failed_same_connection_retry_clears_its_superseded_predecessor_reservation() {
-    let w = world();
+    let mut w = world();
     // Leave the real-time startup window so same-connection supersession commits cleanly.
     w.rig.secs(130);
     assert_eq!(w.create_sized("Solo", 1).result, result::OK);
     // First JOIN on connection 7 reserves the game's only seat.
     assert_eq!(w.join("Solo", "", &seat(7)).reply.result, result::OK);
+    // A GamesSnapshot rebuild between the first JOIN and the failed retry must preserve reservation ownership.
+    let open = w.rig.hub.open_games().unwrap();
+    let row = open.iter().find(|g| g.name == "Solo").unwrap();
+    let mut conn = w.sim.finish();
+    conn.send(ControlFrame::GamesSnapshot {
+        games: vec![ctl::SnapshotGame {
+            game_uid: u64::try_from(row.game_uid).unwrap(),
+            local_id: u16::try_from(row.local_id.unwrap()).unwrap(),
+            mgen: u64::try_from(row.membership_gen).unwrap(),
+            name: row.name.clone(),
+            password_digest: [0; 32],
+            difficulty: u8::try_from(row.difficulty).unwrap(),
+            game_flags: u32::try_from(row.game_flags).unwrap(),
+            creator_level: u8::try_from(row.creator_level).unwrap(),
+            level_difference: u8::try_from(row.level_difference).unwrap(),
+            max_players: u8::try_from(row.max_players).unwrap(),
+            seats: Vec::new(),
+        }],
+    });
+    let sim = Sim::start(conn);
+    lock(&w.games).tick().unwrap();
     // Retry on the SAME connection 7, but the node rejects the replacement SeatOffer.
     // T-GRANT already revoked the predecessor lease, and cancel_offer releases the replacement.
-    lock(&w.sim.script).ack = false;
-    let retry = w.join("Solo", "", &seat(7));
+    lock(&sim.script).ack = false;
+    let retry = Access::Shared(&w.games)
+        .join(&hero(), &join_req("Solo", ""), true, true, &seat(7))
+        .unwrap();
     assert_eq!(retry.reply.result, DOWN);
     assert!(retry.endpoint.is_none());
-    lock(&w.sim.script).ack = true;
+    lock(&sim.script).ack = true;
     // The predecessor reservation must NOT remain as a phantom slot: a second player can now join.
     assert!(!lock(&w.games).account_busy("alice").unwrap());
     let mut rival = hero();
@@ -1193,6 +1216,36 @@ fn a_failed_same_connection_retry_clears_its_superseded_predecessor_reservation(
         .unwrap();
     assert_eq!(joined.reply.result, result::OK);
     assert!(joined.endpoint.is_some());
+    drop(sim);
+}
+
+#[test]
+fn a_same_connection_retry_blocked_by_startup_hold_keeps_the_predecessor_offer_live() {
+    // Stay inside the real-time startup window (do NOT advance past 130s).
+    let w = world();
+    assert_eq!(w.create_sized("Solo", 1).result, result::OK);
+    // First JOIN on connection 7 succeeds and creates an Offered lease.
+    assert_eq!(w.join("Solo", "", &seat(7)).reply.result, result::OK);
+    let first = w.offered_lease(0);
+    assert_eq!(first.state, LeaseState::Offered);
+    // Same-connection retry during startup hits the startup hold and is refused atomically:
+    // the predecessor lease stays Offered (NOT revoked) and the lobby reservation stays valid.
+    let retry = w.join("Solo", "", &seat(7));
+    assert_eq!(retry.reply.result, result::LOGON_FAILED);
+    assert!(retry.endpoint.is_none());
+    assert_eq!(
+        w.rig.lease(first.lease_id).state,
+        LeaseState::Offered,
+        "a refused retry must roll back supersession so the first offer remains live"
+    );
+    assert!(lock(&w.games).account_busy("alice").unwrap());
+    let mut rival = hero();
+    rival.account = "bob".into();
+    rival.name = "Rival".into();
+    let full = Access::Shared(&w.games)
+        .join(&rival, &join_req("Solo", ""), true, true, &seat(9))
+        .unwrap();
+    assert_eq!(full.reply.result, result::JOIN_GAME_FULL);
 }
 
 #[test]

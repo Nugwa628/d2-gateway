@@ -309,6 +309,9 @@ impl Game {
                 }
             }
             self.pending.retain(|(who, _)| *who != owner);
+            if let Some(link) = self.link.as_mut() {
+                link.retain_reservations(&self.pending);
+            }
         }
         // A population notification normally precedes ENTER/LEAVE. Never add the
         // delta twice, and never count a PRESENT refresh as another player.
@@ -510,6 +513,9 @@ impl Games {
                 }
                 false
             });
+            if let Some(link) = game.link.as_mut() {
+                link.retain_reservations(&game.pending);
+            }
             let (_, endpoint) = active[&game.gsid];
             endpoint == Some(game.ip)
         });
