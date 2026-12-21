@@ -121,7 +121,6 @@ const NODES: Table = Table {
         ("label", false),
         ("host_name", false),
         ("owner_identity_hash", false),
-        ("expires_at", true),
     ],
 };
 
@@ -260,6 +259,19 @@ const DEV_MENU: Table = Table {
         ("account_key", false),
         ("note", false),
         ("granted_at", true),
+        ("updated_at", true),
+    ],
+};
+
+const HOSTING_BLOCKS: Table = Table {
+    name: "hosting_blocks",
+    key: "subject",
+    cols: &[
+        ("subject", false),
+        ("accounts", false),
+        ("identities", false),
+        ("note", false),
+        ("revoked_at", true),
         ("updated_at", true),
     ],
 };
@@ -411,7 +423,6 @@ fn node_from(row: &Row) -> TxResult<Node> {
         label: c.get()?,
         host_name: c.get()?,
         owner_identity_hash: c.opt_id32()?,
-        expires_at: c.opt_ts()?,
     })
 }
 
@@ -603,7 +614,6 @@ fn node_params(n: &Node) -> Vec<Param> {
         n.label.clone(),
         n.host_name.clone(),
         n.owner_identity_hash.map(|h| h.to_vec()),
-        n.expires_at.map(ts_param),
     ])
 }
 
@@ -887,6 +897,15 @@ impl LinkStore for PgStore<'_, '_> {
         .map(drop)
     }
 
+    fn supersede_node_boots(&mut self, node_id: &str, at: Ts) -> TxResult<()> {
+        self.exec(
+            "UPDATE d2link.node_boots SET state = 'superseded', changed_at = d2link.from_us($1::bigint)
+             WHERE node_id = $2",
+            &params![at.0, node_id.to_owned()],
+        )
+        .map(drop)
+    }
+
     fn game(&mut self, game_uid: i64) -> TxResult<Option<Game>> {
         let sql = format!("{} WHERE game_uid = $1 FOR UPDATE", GAMES.select());
         self.one(&sql, &params![game_uid], game_from)
@@ -1124,6 +1143,14 @@ impl LinkStore for PgStore<'_, '_> {
         self.one(&sql, &params![account_key.to_owned()], binding_from)
     }
 
+    fn bindings_by_user_hash(&mut self, user_hash: &[u8; 32]) -> TxResult<Vec<Binding>> {
+        let sql = format!(
+            "{} WHERE user_hash = $1 ORDER BY account_key ASC",
+            BINDINGS.select()
+        );
+        self.many(&sql, &params![user_hash.to_vec()], binding_from)
+    }
+
     fn put_binding(&mut self, binding: &Binding) -> TxResult<()> {
         self.exec(
             &BINDINGS.upsert(),
@@ -1172,6 +1199,38 @@ impl LinkStore for PgStore<'_, '_> {
             "DELETE FROM d2link.dev_menu_accounts WHERE account_key = $1",
             &params![account_key.to_owned()],
         )? > 0)
+    }
+
+    fn hosting_blocks(&mut self) -> TxResult<Vec<HostingBlock>> {
+        let sql = format!("{} ORDER BY subject ASC", HOSTING_BLOCKS.select());
+        self.many(&sql, &[], hosting_block_from)
+    }
+
+    fn put_hosting_block(&mut self, block: &HostingBlock) -> TxResult<()> {
+        self.exec(
+            &HOSTING_BLOCKS.upsert(),
+            &params![
+                block.subject.clone(),
+                block.accounts.iter().cloned().collect::<Vec<String>>(),
+                block
+                    .identities
+                    .iter()
+                    .map(|id| id.to_vec())
+                    .collect::<Vec<Vec<u8>>>(),
+                block.note.clone(),
+                Some(block.revoked_at.0),
+                Some(block.updated_at.0),
+            ],
+        )
+        .map(drop)
+    }
+
+    fn delete_hosting_block(&mut self, subject: &str) -> TxResult<()> {
+        self.exec(
+            "DELETE FROM d2link.hosting_blocks WHERE subject = $1",
+            &params![subject.to_owned()],
+        )
+        .map(drop)
     }
 
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>> {
@@ -1461,6 +1520,25 @@ fn dev_menu_from(row: &Row) -> TxResult<DevMenuAccount> {
         account_key: c.get()?,
         note: c.get()?,
         granted_at: c.ts()?,
+        updated_at: c.ts()?,
+    })
+}
+
+fn hosting_block_from(row: &Row) -> TxResult<HostingBlock> {
+    let mut c = Cursor::new(row);
+    Ok(HostingBlock {
+        subject: c.get()?,
+        accounts: c.get::<Vec<String>>()?.into_iter().collect(),
+        identities: c
+            .get::<Vec<Vec<u8>>>()?
+            .into_iter()
+            .map(|id| {
+                id.try_into()
+                    .map_err(|_| TxError::Invalid("stored identity has the wrong length"))
+            })
+            .collect::<TxResult<_>>()?,
+        note: c.get()?,
+        revoked_at: c.ts()?,
         updated_at: c.ts()?,
     })
 }

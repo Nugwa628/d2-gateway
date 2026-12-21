@@ -1,6 +1,7 @@
 //! Row and message types shared by the store seam and the transactions.
 
 use std::{
+    collections::BTreeSet,
     fmt, io,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -200,7 +201,6 @@ pub(crate) struct Node {
     pub label: String,
     pub host_name: String,
     pub owner_identity_hash: Option<[u8; 32]>,
-    pub expires_at: Option<Ts>,
 }
 
 impl Node {
@@ -223,16 +223,11 @@ impl Node {
             label: String::new(),
             host_name: String::new(),
             owner_identity_hash: None,
-            expires_at: None,
         }
     }
 
     pub(crate) fn ttl(&self) -> Duration {
         Duration::from_millis(self.lease_ttl_ms as u64)
-    }
-
-    pub(crate) fn is_expired(&self, now: Ts) -> bool {
-        self.expires_at.is_some_and(|exp| exp <= now)
     }
 }
 
@@ -425,6 +420,18 @@ pub(crate) struct DevMenuAccount {
     pub account_key: String,
     pub note: Option<String>,
     pub granted_at: Ts,
+    pub updated_at: Ts,
+}
+
+/// Realm accounts and Battle.net identities one admin command barred from hosting community nodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostingBlock {
+    /// The realm account the command named (or the node id, when its host account is unknown).
+    pub subject: String,
+    pub accounts: BTreeSet<String>,
+    pub identities: BTreeSet<[u8; 32]>,
+    pub note: Option<String>,
+    pub revoked_at: Ts,
     pub updated_at: Ts,
 }
 

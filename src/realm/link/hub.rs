@@ -27,8 +27,8 @@ use crate::{
         LinkHandle,
         link_pg::{
             TxError, TxResult,
-            model::{Game, Id16, Lease, Node, Ts},
-            tx::{games::SnapshotEntry, hello::SweepReport},
+            model::{Game, Id16, Lease, Node},
+            tx::{admin::Revoked, games::SnapshotEntry, hello::SweepReport},
         },
         sha256::sha256,
     },
@@ -175,7 +175,6 @@ pub(crate) struct OnlineNode {
     pub region: String,
     pub label: String,
     pub host_name: String,
-    pub expires_at: Option<Ts>,
     pub observed_addr: Option<SocketAddr>,
 }
 
@@ -346,6 +345,8 @@ struct Inner {
     lobby: Mutex<VecDeque<LobbyEvent>>,
     waiters: Mutex<Waiters>,
     permits: Arc<Permits>,
+    /// Held from reading the certificates to installing them, so an older read never replaces a newer one.
+    cert_sync: Mutex<()>,
     #[cfg(feature = "quic")]
     allowlist: d2_transport::quic::NodeCertAllowlist,
 }
@@ -370,6 +371,7 @@ impl LinkHub {
             live: Mutex::default(),
             lobby: Mutex::default(),
             waiters: Mutex::default(),
+            cert_sync: Mutex::default(),
             #[cfg(feature = "quic")]
             allowlist: d2_transport::quic::NodeCertAllowlist::new(),
         }));
@@ -420,20 +422,15 @@ impl LinkHub {
     }
 
     pub(crate) fn online_nodes(&self) -> Vec<OnlineNode> {
-        let now = self.auth_now();
         lock(&self.0.live)
             .active
             .values()
             .map(|s| s.online())
-            .filter(|node| !node.expires_at.is_some_and(|exp| now.is_none_or(|t| exp <= t)))
             .collect()
     }
 
     pub(crate) fn online_node(&self, node_id: &str) -> Option<OnlineNode> {
-        let now = self.auth_now();
-        self.session(node_id)
-            .map(|live| live.online())
-            .filter(|node| !node.expires_at.is_some_and(|exp| now.is_none_or(|t| exp <= t)))
+        self.session(node_id).map(|live| live.online())
     }
 
     pub(crate) fn set_public_info(&self, endpoint: String, fp: [u8; 32], addrs: Vec<SocketAddr>) {
@@ -507,6 +504,7 @@ impl LinkHub {
 
     /// Re-read the certificates of every enrolled, unrevoked node into the live mTLS allowlist.
     pub(crate) fn reload_certs(&self) -> TxResult<()> {
+        let _sync = lock(&self.0.cert_sync);
         let (certs, nodes) = self.0.link.with(|l| Ok((l.certs()?, l.nodes()?)))?;
         #[cfg(feature = "quic")]
         self.0.allowlist.replace(certs.iter().map(|cert| cert.fp));
@@ -829,10 +827,31 @@ impl LinkHub {
             .is_some_and(|live| live.try_send(ControlFrame::PunchHint(hint)))
     }
 
-    pub(crate) fn disconnect_node(&self, node_id: &str) {
-        if let Some(live) = self.session(node_id) {
+    /// Close the node's link with `LREV`; `false` when it had none.
+    pub(crate) fn disconnect_node(&self, node_id: &str) -> bool {
+        let live = self.session(node_id);
+        if let Some(live) = &live {
             live.force_close(Close::Lrev);
         }
+        live.is_some()
+    }
+
+    /// Carry a committed revocation out on this running hub: close the links, take the games off the lobby
+    /// and drop the certificates. Returns how many links were closed.
+    pub(crate) fn enforce(&self, revoked: &Revoked) -> TxResult<usize> {
+        let closed = revoked
+            .nodes
+            .iter()
+            .filter(|node_id| self.disconnect_node(node_id))
+            .count();
+        for (node_id, game_uid) in &revoked.games {
+            self.push_lobby(LobbyEvent::GameAborted {
+                node_id: node_id.clone(),
+                game_uid: *game_uid,
+            });
+        }
+        self.reload_certs()?;
+        Ok(closed)
     }
 
     /// Tell the lease's owner it is gone, if that owner's current session is the one that held it.

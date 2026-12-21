@@ -93,16 +93,13 @@ pub(crate) struct Session {
     pub boot_id: Bytes,
 }
 
-/// `P_SESSION`: the node exists, is not revoked or expired, and this is its current boot and generation.
+/// `P_SESSION`: the node exists, is not revoked, and this is its current boot and generation.
 pub(crate) fn p_session(s: &mut dyn LinkStore, session: &Session) -> TxResult<Node> {
     let Some(node) = s.node(&session.node_id)? else {
         return refuse(Refusal::Naut);
     };
     if node.revoked_at.is_some() {
         return refuse(Refusal::Lrev);
-    }
-    if node.expires_at.is_some() && node.is_expired(s.meta()?.auth_watermark) {
-        return refuse(Refusal::Naut);
     }
     let current = s.current_boot(&node.node_id)?;
     if node.link_epoch != session.generation

@@ -115,7 +115,6 @@ pub(crate) fn t_grant(
     };
     let boot = s.current_boot(&node.node_id)?;
     let live_session = node.revoked_at.is_none()
-        && !node.is_expired(now)
         && node.link_epoch > 0
         && node.link_epoch == req.expected_link_epoch
         && ctx.is_connected(&node.node_id, req.expected_link_epoch);

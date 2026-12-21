@@ -5,7 +5,10 @@ use super::{
     model::*,
     tx::{
         Ctx, Session,
-        admin::{self, BindOutcome, DevMenuGrant, NodeSpec},
+        admin::{
+            self, BindOutcome, DevMenuGrant, HostTarget, HostingRestored, HostingRevoked,
+            NodeSpec, Revoked,
+        },
         games::{
             self, CloseOutcome, OpenOutcome, ReserveOutcome, ReserveReq, SnapshotEntry,
             SnapshotOutcome,
@@ -308,10 +311,33 @@ impl Link<'_> {
         Ok(())
     }
 
-    pub(crate) fn node_revoke(&mut self, node_id: &str) -> TxResult<Vec<i64>> {
+    pub(crate) fn node_revoke(&mut self, node_id: &str) -> TxResult<Revoked> {
         let revoked = self.run(|s, c| admin::t_node_revoke(s, c, node_id))?;
         self.hub.clear_connected(node_id);
         Ok(revoked)
+    }
+
+    pub(crate) fn hosting_revoke(
+        &mut self,
+        target: &HostTarget,
+        note: Option<&str>,
+    ) -> TxResult<HostingRevoked> {
+        let revoked = self.run(|s, c| admin::t_hosting_revoke(s, c, target, note))?;
+        for node_id in &revoked.ended.nodes {
+            self.hub.clear_connected(node_id);
+        }
+        Ok(revoked)
+    }
+
+    pub(crate) fn hosting_restore(
+        &mut self,
+        target: &HostTarget,
+    ) -> TxResult<Option<HostingRestored>> {
+        self.run(|s, c| admin::t_hosting_restore(s, c, target))
+    }
+
+    pub(crate) fn hosting_list(&mut self) -> TxResult<(Vec<HostingBlock>, Vec<Node>)> {
+        self.run(|s, _| admin::hosting_list(s))
     }
 
     pub(crate) fn key_stage(&mut self, key_id: i16, public_key: &[u8]) -> TxResult<()> {
@@ -333,10 +359,10 @@ impl Link<'_> {
     /// Read-only snapshots for the node certificate verifier and the lobby rebuild.
     pub(crate) fn certs(&mut self) -> TxResult<Vec<Cert>> {
         let mut certs = Vec::new();
-        self.run(|s, c| {
+        self.run(|s, _| {
             certs.clear();
             for node in s.nodes()? {
-                if node.revoked_at.is_none() && !node.is_expired(c.now) {
+                if node.revoked_at.is_none() {
                     certs.extend(s.certs(&node.node_id)?);
                 }
             }

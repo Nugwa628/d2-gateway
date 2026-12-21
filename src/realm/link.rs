@@ -2,6 +2,8 @@
 // The node endpoint is the hub's only caller outside the gateway lobby, and it is a quic feature.
 #![cfg_attr(not(feature = "quic"), allow(dead_code))]
 
+#[cfg(unix)]
+mod admin_socket;
 pub(crate) mod cli;
 mod convert;
 #[cfg(feature = "quic")]

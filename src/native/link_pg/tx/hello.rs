@@ -134,9 +134,6 @@ pub(crate) fn t_hello(
     if node.revoked_at.is_some() {
         return refuse(Refusal::Lrev);
     }
-    if node.is_expired(now) {
-        return refuse(Refusal::Naut);
-    }
 
     // §R5.1: a foreign lease anywhere in Held ends the Hello before any branch.
     let ids: Vec<i64> = req.held.iter().map(|h| h.lease).collect();
@@ -277,8 +274,12 @@ pub(crate) fn t_hello(
     }))
 }
 
-/// R2: revoke every live lease of the node and retire the games of its old process.
-fn retire_node(s: &mut dyn LinkStore, ctx: &Ctx<'_>, node_id: &str) -> TxResult<()> {
+/// R2 and revocation: revoke every live lease of the node and retire the games of its old process.
+pub(super) fn retire_node(
+    s: &mut dyn LinkStore,
+    ctx: &Ctx<'_>,
+    node_id: &str,
+) -> TxResult<()> {
     for mut lease in s.live_leases_of_node(node_id)? {
         end_lease(s, ctx, &mut lease, EndState::Revoked)?;
     }

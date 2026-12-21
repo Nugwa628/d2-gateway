@@ -17,7 +17,11 @@ use subtle::ConstantTimeEq;
 
 use super::VerifiedIdentity;
 use crate::{
-    native::link_pg::{TxError, link::CommunityEnrollSpec},
+    native::link_pg::{
+        TxError,
+        link::CommunityEnrollSpec,
+        tx::admin::{HOSTING_REVOKED, NODE_REVOKED},
+    },
     realm::link::LinkHub,
 };
 
@@ -25,7 +29,9 @@ const MAX_ENROLLS_PER_WINDOW: usize = 5;
 const RATE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_RATE_KEYS: usize = 16_384;
 const MAX_COMMUNITY_SEATS: u16 = 64;
-const COMMUNITY_LEASE_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+/// `expires_at_unix` of an enrollment that never expires. Launcher 1.1.0 schedules its next renewal from this
+/// value and treats one that is not in the future (`0` included) as "renew now", so it has to be the largest.
+const NEVER_EXPIRES_UNIX: u64 = u64::MAX;
 
 pub(in crate::realm::gateway) struct EnrollRateLimiter {
     window: Duration,
@@ -227,11 +233,13 @@ pub(super) fn handle(
         region: req.region,
         label: sanitized_label.to_owned(),
         max_seats: clamped_seats,
-        lease_duration: COMMUNITY_LEASE_DURATION,
     };
     let enrolled = match ctx.hub.link().with(|l| l.enroll_community_node(&spec)) {
         Ok(enrolled) => enrolled,
-        Err(TxError::Invalid(why)) if why.contains("revoked") => {
+        Err(TxError::Invalid(HOSTING_REVOKED)) => {
+            return err(EnrollCommunityNodeError::AccountBanned, HOSTING_REVOKED);
+        }
+        Err(TxError::Invalid(NODE_REVOKED)) => {
             return err(
                 EnrollCommunityNodeError::AccountBanned,
                 "community node has been revoked by an operator",
@@ -267,12 +275,6 @@ pub(super) fn handle(
         );
     }
 
-    let Some(expires_at_unix) = enrolled.expires_at.unix_secs() else {
-        return err(
-            EnrollCommunityNodeError::InternalError,
-            "invalid enrollment expiry",
-        );
-    };
     let max_sub = enrolled.lease_ttl_ms.saturating_sub(1).max(1);
     let bundle = LinkBundle {
         version: LINK_PROTOCOL_VERSION,
@@ -301,7 +303,7 @@ pub(super) fn handle(
     bs::EnrollCommunityNode::Ok {
         node_id: enrolled.node_id,
         gsid: enrolled.gsid,
-        expires_at_unix,
+        expires_at_unix: NEVER_EXPIRES_UNIX,
         hub_endpoint,
         hub_fp,
         ticket_verify_key,

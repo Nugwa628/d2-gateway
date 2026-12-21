@@ -1,8 +1,8 @@
 //! Journaled authority operations: nodes, ticket keys and account bindings and the dev-menu allowlist.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
-use super::{Ctx, end_lease};
+use super::{Ctx, end_lease, hello::retire_node, lease::account_key_ok};
 use crate::native::link_pg::{journal::JournalOp, model::*, store::LinkStore};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,14 +25,12 @@ pub(crate) struct CommunityEnrollSpec {
     pub region: String,
     pub label: String,
     pub max_seats: u16,
-    pub lease_duration: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommunityEnrollResult {
     pub node_id: String,
     pub gsid: u16,
-    pub expires_at: Ts,
     pub lease_ttl_ms: u32,
     pub cert_rotated: bool,
 }
@@ -87,14 +85,19 @@ pub(crate) fn t_enroll_community_node(
     ctx: &mut Ctx<'_>,
     req: &CommunityEnrollSpec,
 ) -> TxResult<CommunityEnrollResult> {
-    if req.lease_duration.is_zero() {
-        return Err(TxError::Invalid("community lease duration must be positive"));
+    // Checked in the enrolling transaction, so no enrollment can slip past a concurrent `hosting revoke`.
+    let links = host_links(
+        s,
+        [req.host_name.trim().to_ascii_lowercase()].into(),
+        [req.owner_identity_hash].into(),
+    )?;
+    if s.hosting_blocks()?.iter().any(|block| links.touch(block)) {
+        return Err(TxError::Invalid(HOSTING_REVOKED));
     }
     let max_seats = i32::from(req.max_seats.clamp(1, 64));
     let lease_ttl_ms = d2_link::REMOTE_LEASE_TTL_MS;
     let lease_ttl_i32 =
         i32::try_from(lease_ttl_ms).map_err(|_| TxError::Invalid("lease ttl out of range"))?;
-    let expires_at = ctx.now.plus(req.lease_duration);
 
     if let Some(cert) = s.cert_by_fp(&req.node_fp)? {
         let same_owner = s.node(&cert.node_id)?.is_some_and(|n| {
@@ -117,7 +120,7 @@ pub(crate) fn t_enroll_community_node(
             .node(&found.node_id)?
             .ok_or(TxError::Invalid("community node disappeared"))?;
         if locked.revoked_at.is_some() {
-            return Err(TxError::Invalid("community node is revoked"));
+            return Err(TxError::Invalid(NODE_REVOKED));
         }
         let gsid = u16::try_from(locked.gsid)
             .map_err(|_| TxError::Invalid("stored community gsid out of range"))?;
@@ -169,14 +172,12 @@ pub(crate) fn t_enroll_community_node(
             label: req.label.clone(),
             host_name: req.host_name.clone(),
             owner_identity_hash: req.owner_identity_hash,
-            expires_at,
         },
     )?;
 
     Ok(CommunityEnrollResult {
         node_id,
         gsid,
-        expires_at,
         lease_ttl_ms,
         cert_rotated,
     })
@@ -230,20 +231,38 @@ pub(crate) fn t_node_rekey_finish(
     )
 }
 
-/// Journaled first, then `revoked_at`, a generation bump and the revocation of every live lease.
+/// What a revocation ended, for the hub that has to drop the links and the lobby games.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Revoked {
+    pub nodes: Vec<String>,
+    /// `(node_id, game_uid)` of every open game that was retired.
+    pub games: Vec<(String, i64)>,
+    pub leases: Vec<i64>,
+}
+
+fn revocation_of(s: &mut dyn LinkStore, nodes: Vec<String>) -> TxResult<Revoked> {
+    let mut out = Revoked::default();
+    for node_id in &nodes {
+        let leases = s.live_leases_of_node(node_id)?;
+        out.leases.extend(leases.iter().map(|l| l.lease_id));
+        for game in s.games_of_node(node_id, &[GameState::Open])? {
+            out.games.push((node_id.clone(), game.game_uid));
+        }
+    }
+    out.nodes = nodes;
+    Ok(out)
+}
+
+/// Journaled first, then `revoked_at`, a generation bump and the end of every live lease and game.
 pub(crate) fn t_node_revoke(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     node_id: &str,
-) -> TxResult<Vec<i64>> {
+) -> TxResult<Revoked> {
     if s.node(node_id)?.is_none() {
         return Err(TxError::Invalid("unknown node"));
     }
-    let leases: Vec<i64> = s
-        .live_leases_of_node(node_id)?
-        .iter()
-        .map(|l| l.lease_id)
-        .collect();
+    let revoked = revocation_of(s, vec![node_id.to_owned()])?;
     journaled(
         s,
         ctx,
@@ -251,7 +270,228 @@ pub(crate) fn t_node_revoke(
             node_id: node_id.to_owned(),
         },
     )?;
-    Ok(leases)
+    Ok(revoked)
+}
+
+/// Why an enrollment was refused as revoked.
+pub(crate) const NODE_REVOKED: &str = "community node is revoked";
+pub(crate) const HOSTING_REVOKED: &str = "community hosting is revoked for this account";
+
+/// Whom a hosting command is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostTarget {
+    Account(String),
+    /// Whoever enrolled this community node.
+    Node(String),
+}
+
+/// The realm accounts and Battle.net identities known to belong to one host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HostLinks {
+    accounts: BTreeSet<String>,
+    identities: BTreeSet<[u8; 32]>,
+}
+
+impl HostLinks {
+    fn touch(&self, block: &HostingBlock) -> bool {
+        !self.accounts.is_disjoint(&block.accounts)
+            || !self.identities.is_disjoint(&block.identities)
+    }
+
+    fn owns(&self, node: &Node) -> bool {
+        node.tier == 2
+            && node.owner_identity_hash.is_some_and(|owner| {
+                self.identities.contains(&owner)
+                    || self
+                        .accounts
+                        .contains(&node.host_name.trim().to_ascii_lowercase())
+            })
+    }
+}
+
+/// Everything linked to these accounts and identities, through the account bindings and the enrolled nodes.
+///
+/// Enrollment, revocation and restoration all use this one closure, so a restore lifts exactly what would block.
+fn host_links(
+    s: &mut dyn LinkStore,
+    accounts: BTreeSet<String>,
+    identities: BTreeSet<[u8; 32]>,
+) -> TxResult<HostLinks> {
+    let nodes = s.nodes()?;
+    let mut links = HostLinks {
+        accounts,
+        identities,
+    };
+    loop {
+        let before = links.clone();
+        for account in &before.accounts {
+            links
+                .identities
+                .extend(s.binding(account)?.map(|b| b.user_hash));
+        }
+        for identity in &before.identities {
+            let bound = s.bindings_by_user_hash(identity)?;
+            links.accounts.extend(bound.into_iter().map(|b| b.account_key));
+        }
+        for node in nodes.iter().filter(|node| before.owns(node)) {
+            links.identities.extend(node.owner_identity_hash);
+            let host = node.host_name.trim().to_ascii_lowercase();
+            if account_key_ok(&host) {
+                links.accounts.insert(host);
+            }
+        }
+        if links == before {
+            return Ok(links);
+        }
+    }
+}
+
+/// The name a block is listed under and the links of the host it is about.
+fn resolve_host(s: &mut dyn LinkStore, target: &HostTarget) -> TxResult<(String, HostLinks)> {
+    match target {
+        HostTarget::Account(account) => {
+            canonical_key(account)?;
+            let links = host_links(s, [account.clone()].into(), BTreeSet::new())?;
+            Ok((account.clone(), links))
+        }
+        HostTarget::Node(node_id) => {
+            let node = s.node(node_id)?.ok_or(TxError::Invalid("unknown node"))?;
+            let owner = match node.owner_identity_hash {
+                Some(owner) if node.tier == 2 => owner,
+                _ => {
+                    return Err(TxError::Invalid(
+                        "that node was not enrolled by a community host, use node revoke",
+                    ));
+                }
+            };
+            let host = node.host_name.trim().to_ascii_lowercase();
+            let subject = if account_key_ok(&host) {
+                host
+            } else {
+                node_id.clone()
+            };
+            Ok((
+                subject,
+                host_links(s, BTreeSet::new(), [owner].into())?,
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostingRevoked {
+    pub subject: String,
+    pub accounts: Vec<String>,
+    /// How many Battle.net identities are blocked; none means the account was never bound.
+    pub identities: usize,
+    pub ended: Revoked,
+}
+
+/// Bar a host from community hosting and revoke the nodes it has.
+pub(crate) fn t_hosting_revoke(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    target: &HostTarget,
+    note: Option<&str>,
+) -> TxResult<HostingRevoked> {
+    if note.is_some_and(|n| !dev_menu_note_ok(n)) {
+        return Err(TxError::Invalid("hosting note is not valid"));
+    }
+    let (subject, links) = resolve_host(s, target)?;
+    let nodes = s
+        .nodes()?
+        .into_iter()
+        .filter(|node| links.owns(node))
+        .map(|node| node.node_id)
+        .collect();
+    let ended = revocation_of(s, nodes)?;
+    let accounts: Vec<String> = links.accounts.into_iter().collect();
+    let identities: Vec<[u8; 32]> = links.identities.into_iter().collect();
+    let out = HostingRevoked {
+        subject: subject.clone(),
+        accounts: accounts.clone(),
+        identities: identities.len(),
+        ended: ended.clone(),
+    };
+    journaled(
+        s,
+        ctx,
+        JournalOp::HostingRevoke {
+            subject,
+            accounts,
+            identities,
+            nodes: ended.nodes,
+            note: note.map(str::to_owned),
+        },
+    )?;
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostingRestored {
+    /// Accounts of the lifted blocks.
+    pub accounts: Vec<String>,
+    /// Community nodes whose revocation was lifted: their owner may enroll again.
+    pub nodes: Vec<String>,
+}
+
+/// Lift every block and node revocation that keeps this host from enrolling; `None` when there was none.
+pub(crate) fn t_hosting_restore(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    target: &HostTarget,
+) -> TxResult<Option<HostingRestored>> {
+    let (_, mut links) = resolve_host(s, target)?;
+    let blocks = s.hosting_blocks()?;
+    let mut lifted: BTreeSet<String> = BTreeSet::new();
+    let mut accounts: BTreeSet<String> = BTreeSet::new();
+    // A lifted block can name further accounts and identities, which other blocks may name too.
+    while let Some(block) = blocks
+        .iter()
+        .find(|block| !lifted.contains(&block.subject) && links.touch(block))
+    {
+        lifted.insert(block.subject.clone());
+        accounts.extend(block.accounts.iter().cloned());
+        links.accounts.extend(block.accounts.iter().cloned());
+        links.identities.extend(&block.identities);
+        links = host_links(s, links.accounts, links.identities)?;
+    }
+    let nodes: Vec<String> = s
+        .nodes()?
+        .into_iter()
+        .filter(|node| node.revoked_at.is_some() && links.owns(node))
+        .map(|node| node.node_id)
+        .collect();
+    if lifted.is_empty() && nodes.is_empty() {
+        return Ok(None);
+    }
+    journaled(
+        s,
+        ctx,
+        JournalOp::HostingRestore {
+            subjects: lifted.into_iter().collect(),
+            nodes: nodes.clone(),
+        },
+    )?;
+    Ok(Some(HostingRestored {
+        accounts: accounts.into_iter().collect(),
+        nodes,
+    }))
+}
+
+/// What keeps hosts from enrolling: the blocks, and revoked community nodes no block accounts for.
+pub(crate) fn hosting_list(
+    s: &mut dyn LinkStore,
+) -> TxResult<(Vec<HostingBlock>, Vec<Node>)> {
+    let blocks = s.hosting_blocks()?;
+    let mut nodes = s.nodes()?;
+    nodes.retain(|node| {
+        node.revoked_at.is_some()
+            && node.owner_identity_hash.is_some_and(|owner| {
+                !blocks.iter().any(|block| block.identities.contains(&owner))
+            })
+    });
+    Ok((blocks, nodes))
 }
 
 pub(crate) fn t_key_stage(
@@ -308,7 +548,7 @@ pub(crate) enum BindOutcome {
 }
 
 fn canonical_key(account_key: &str) -> TxResult<()> {
-    if super::lease::account_key_ok(account_key) {
+    if account_key_ok(account_key) {
         Ok(())
     } else {
         Err(TxError::Invalid("account key is not canonical"))
@@ -421,6 +661,23 @@ pub(crate) fn t_dev_menu_revoke(
     Ok(true)
 }
 
+fn revoke_node(
+    s: &mut dyn LinkStore,
+    ctx: &Ctx<'_>,
+    node_id: &str,
+    replay: bool,
+) -> TxResult<()> {
+    let Some(mut node) = s.node(node_id)? else {
+        return Ok(());
+    };
+    if node.revoked_at.is_none() || !replay {
+        node.revoked_at.get_or_insert(ctx.now);
+        node.link_epoch = s.next_seq(Seq::Epoch)?;
+        s.put_node(&node)?;
+    }
+    retire_node(s, ctx, node_id)
+}
+
 /// Apply one journaled operation.
 pub(crate) fn apply_op(
     s: &mut dyn LinkStore,
@@ -465,12 +722,11 @@ pub(crate) fn apply_op(
             label,
             host_name,
             owner_identity_hash,
-            expires_at,
         } => {
             let (mut node, existed) = match s.node(node_id)? {
                 Some(existing) => {
                     if existing.revoked_at.is_some() {
-                        return Err(TxError::Invalid("community node is revoked"));
+                        return Err(TxError::Invalid(NODE_REVOKED));
                     }
                     (existing, true)
                 }
@@ -489,7 +745,6 @@ pub(crate) fn apply_op(
             node.label = label.clone();
             node.host_name = host_name.clone();
             node.owner_identity_hash = Some(*owner_identity_hash);
-            node.expires_at = Some(*expires_at);
             if existed && !same {
                 node.link_epoch = s.next_seq(Seq::Epoch)?;
             }
@@ -534,17 +789,51 @@ pub(crate) fn apply_op(
                 s.put_node(&node)?;
             }
         }
-        JournalOp::NodeRevoke { node_id } => {
-            let Some(mut node) = s.node(node_id)? else {
-                return Ok(());
-            };
-            if node.revoked_at.is_none() || !replay {
-                node.revoked_at.get_or_insert(now);
+        JournalOp::NodeRevoke { node_id } => revoke_node(s, ctx, node_id, replay)?,
+        JournalOp::HostingRevoke {
+            subject,
+            accounts,
+            identities,
+            nodes,
+            note,
+        } => {
+            let existing = s
+                .hosting_blocks()?
+                .into_iter()
+                .find(|block| block.subject == *subject);
+            let mut block = existing.unwrap_or_else(|| HostingBlock {
+                subject: subject.clone(),
+                accounts: BTreeSet::new(),
+                identities: BTreeSet::new(),
+                note: None,
+                revoked_at: now,
+                updated_at: now,
+            });
+            block.accounts.extend(accounts.iter().cloned());
+            block.identities.extend(identities);
+            if note.is_some() {
+                block.note.clone_from(note);
+            }
+            block.updated_at = now;
+            s.put_hosting_block(&block)?;
+            for node_id in nodes {
+                revoke_node(s, ctx, node_id, replay)?;
+            }
+        }
+        JournalOp::HostingRestore { subjects, nodes } => {
+            for subject in subjects {
+                s.delete_hosting_block(subject)?;
+            }
+            for node_id in nodes {
+                let Some(mut node) = s.node(node_id)? else {
+                    continue;
+                };
+                // Only a new enrollment brings the node back: its old certificate, session and boots stay dead.
+                node.revoked_at = None;
                 node.link_epoch = s.next_seq(Seq::Epoch)?;
                 s.put_node(&node)?;
-            }
-            for mut lease in s.live_leases_of_node(node_id)? {
-                end_lease(s, ctx, &mut lease, EndState::Revoked)?;
+                s.delete_node_certs(node_id)?;
+                s.supersede_node_boots(node_id, now)?;
             }
         }
         JournalOp::KeyStage { key_id, public_key } => {

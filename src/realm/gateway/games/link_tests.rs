@@ -1945,7 +1945,6 @@ fn up_community(
                 region: region.to_owned(),
                 label: label.to_owned(),
                 max_seats,
-                lease_duration: Duration::from_secs(3600),
             })
         })
         .unwrap();

@@ -4,7 +4,7 @@ use super::rig::*;
 use crate::native::link_pg::{
     model::*,
     tx::{
-        admin::{BindOutcome, DevMenuGrant},
+        admin::{BindOutcome, DevMenuGrant, HOSTING_REVOKED, HostTarget, NODE_REVOKED, Revoked},
         hello::HelloOutcome,
         lease::GrantOutcome,
     },
@@ -113,8 +113,13 @@ fn revoking_a_node_ends_its_seats_and_its_hellos<R: Rig>(rig: &mut R) {
         .link_epoch;
     assert_eq!(
         rig.link(|l| l.node_revoke("a")).unwrap(),
-        vec![seated.lease_id]
+        Revoked {
+            nodes: vec!["a".into()],
+            games: vec![("a".into(), g)],
+            leases: vec![seated.lease_id],
+        }
     );
+    assert_eq!(game(rig, g).state, GameState::Retired);
     let node = rig.link(|l| l.read(|s| s.node("a"))).unwrap().unwrap();
     assert!(node.revoked_at.is_some() && node.link_epoch > before);
     assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Revoked);
@@ -129,7 +134,8 @@ fn revoking_a_node_ends_its_seats_and_its_hellos<R: Rig>(rig: &mut R) {
     ));
     invalid(rig.link(|l| l.node_revoke("zz")));
     // Revoking again changes no deadline and revokes nothing more.
-    assert!(rig.link(|l| l.node_revoke("a")).unwrap().is_empty());
+    let again = rig.link(|l| l.node_revoke("a")).unwrap();
+    assert!(again.leases.is_empty() && again.games.is_empty());
 }
 
 fn the_key_lifecycle_only_moves_forward<R: Rig>(rig: &mut R) {
@@ -321,15 +327,12 @@ fn a_grant_reports_whether_the_account_is_on_the_dev_menu_list<R: Rig>(rig: &mut
     assert_eq!(flags, [true, false]);
 }
 
-fn community_enrollment_renews_rotates_and_filters_expired_certs<R: Rig>(rig: &mut R) {
+fn community_enrollment_renews_rotates_and_never_expires<R: Rig>(rig: &mut R) {
     enroll(rig, "official", 1, 1);
-    let lease_24h = secs(24 * 3600);
-    let spec = community_spec(0x11, 0x21, "us-east", "Community East", "alice-host", lease_24h);
+    let spec = community_spec(0x11, 0x21, "us-east", "Community East", "alice-host");
     let first = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
     assert!(!first.cert_rotated);
     assert!(first.gsid >= 1000);
-    let enrolled_now = meta(rig).auth_watermark;
-    assert_eq!(first.expires_at, enrolled_now.plus(lease_24h));
 
     let node = rig.link(|l| l.node(&first.node_id)).unwrap().unwrap();
     assert_eq!(node.tier, 2);
@@ -337,18 +340,16 @@ fn community_enrollment_renews_rotates_and_filters_expired_certs<R: Rig>(rig: &m
     assert_eq!(node.label, "Community East");
     assert_eq!(node.host_name, "alice-host");
     assert_eq!(node.owner_identity_hash, Some([0x11; 32]));
-    assert_eq!(node.expires_at, Some(first.expires_at));
 
     rig.clock().advance(secs(3600));
     let renewed = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
     assert_eq!(renewed.node_id, first.node_id);
     assert_eq!(renewed.gsid, first.gsid);
     assert!(!renewed.cert_rotated);
-    assert!(renewed.expires_at > first.expires_at);
     assert_eq!(rig.link(|l| l.nodes()).unwrap().len(), 2);
 
     rig.clock().advance(secs(3600));
-    let rotated_spec = community_spec(0x11, 0x22, "eu-west", "Community EU", "alice-host", lease_24h);
+    let rotated_spec = community_spec(0x11, 0x22, "eu-west", "Community EU", "alice-host");
     let rotated = rig.link(|l| l.enroll_community_node(&rotated_spec)).unwrap();
     assert_eq!(rotated.node_id, first.node_id);
     assert_eq!(rotated.gsid, first.gsid);
@@ -358,9 +359,9 @@ fn community_enrollment_renews_rotates_and_filters_expired_certs<R: Rig>(rig: &m
     assert_eq!(certs[0].fp, [0x22; 32]);
     assert_eq!(certs[0].role, CertRole::Current);
 
-    let dup_community_fp = community_spec(0x12, 0x22, "us-west", "Dup", "bob", lease_24h);
+    let dup_community_fp = community_spec(0x12, 0x22, "us-west", "Dup", "bob");
     invalid(rig.link(|l| l.enroll_community_node(&dup_community_fp)));
-    let dup_official_fp = community_spec(0x12, 1, "us-west", "Dup", "bob", lease_24h);
+    let dup_official_fp = community_spec(0x12, 1, "us-west", "Dup", "bob");
     invalid(rig.link(|l| l.enroll_community_node(&dup_official_fp)));
 
     let active_fps: Vec<[u8; 32]> = rig
@@ -372,14 +373,14 @@ fn community_enrollment_renews_rotates_and_filters_expired_certs<R: Rig>(rig: &m
     assert!(active_fps.contains(&[1; 32]));
     assert!(active_fps.contains(&[0x22; 32]));
 
-    rig.clock().advance(secs(24 * 3600 + 1));
-    let after_expiry: Vec<[u8; 32]> = rig
+    rig.clock().advance(secs(30 * 24 * 3600));
+    let a_month_later: Vec<[u8; 32]> = rig
         .link(|l| l.certs())
         .unwrap()
         .into_iter()
         .map(|c| c.fp)
         .collect();
-    assert_eq!(after_expiry, vec![[1; 32]]);
+    assert_eq!(a_month_later, active_fps);
 }
 
 fn audit_events_and_alerts_persist_and_filter<R: Rig>(rig: &mut R) {
@@ -467,8 +468,7 @@ fn audit_events_and_alerts_persist_and_filter<R: Rig>(rig: &mut R) {
 }
 
 fn revoked_community_node_cannot_reenroll<R: Rig>(rig: &mut R) {
-    let lease_24h = secs(24 * 3600);
-    let spec = community_spec(0x31, 0x41, "us-east", "Community", "alice", lease_24h);
+    let spec = community_spec(0x31, 0x41, "us-east", "Community", "alice");
     let enrolled = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
     assert_eq!(rig.link(|l| l.certs()).unwrap().len(), 1);
 
@@ -486,7 +486,7 @@ fn revoked_community_node_cannot_reenroll<R: Rig>(rig: &mut R) {
         matches!(same_fp_err, TxError::Invalid("community node is revoked")),
         "{same_fp_err:?}"
     );
-    let rotated_spec = community_spec(0x31, 0x42, "eu-west", "Community 2", "alice", lease_24h);
+    let rotated_spec = community_spec(0x31, 0x42, "eu-west", "Community 2", "alice");
     let new_fp_err = rig
         .link(|l| l.enroll_community_node(&rotated_spec))
         .unwrap_err();
@@ -506,15 +506,14 @@ fn revoked_community_node_cannot_reenroll<R: Rig>(rig: &mut R) {
 }
 
 fn community_cert_rotation_bumps_link_epoch_and_invalidates_session<R: Rig>(rig: &mut R) {
-    let lease_24h = secs(24 * 3600);
-    let (enrolled, session) = link_community_node(rig, 0x51, 0x61, 1, lease_24h);
+    let (enrolled, session) = link_community_node(rig, 0x51, 0x61, 1);
     let epoch_before = rig
         .link(|l| l.node(&enrolled.node_id))
         .unwrap()
         .unwrap()
         .link_epoch;
 
-    let renew_spec = community_spec(0x51, 0x61, "us-east", "Community Renewed", "host", lease_24h);
+    let renew_spec = community_spec(0x51, 0x61, "us-east", "Community Renewed", "host");
     let renewed = rig.link(|l| l.enroll_community_node(&renew_spec)).unwrap();
     assert!(!renewed.cert_rotated);
     assert_eq!(
@@ -526,7 +525,7 @@ fn community_cert_rotation_bumps_link_epoch_and_invalidates_session<R: Rig>(rig:
     );
     let game = open_game(rig, &session, 1);
 
-    let rotate_spec = community_spec(0x51, 0x62, "us-east", "Community Rotated", "host", lease_24h);
+    let rotate_spec = community_spec(0x51, 0x62, "us-east", "Community Rotated", "host");
     let rotated = rig.link(|l| l.enroll_community_node(&rotate_spec)).unwrap();
     assert!(rotated.cert_rotated);
     let epoch_after = rig
@@ -542,7 +541,231 @@ fn community_cert_rotation_bumps_link_epoch_and_invalidates_session<R: Rig>(rig:
     );
 }
 
+fn account(name: &str) -> HostTarget {
+    HostTarget::Account(name.to_owned())
+}
+
+/// `account` proves `identity` at a logon and then enrolls a node with a certificate.
+fn host<R: Rig>(rig: &mut R, account: &str, identity: u8, fp: u8) -> TxResult<String> {
+    rig.link(|l| l.bind(account, [identity; 32]))?;
+    let spec = community_spec(identity, fp, "us-east", "Community", account);
+    rig.link(|l| l.enroll_community_node(&spec))
+        .map(|enrolled| enrolled.node_id)
+}
+
+fn refused_as(result: TxResult<String>, why: &str) {
+    match result {
+        Err(TxError::Invalid(got)) => assert_eq!(got, why),
+        other => panic!("expected {why:?}, got {other:?}"),
+    }
+}
+
+fn hosting_revoke_ends_the_node_and_keeps_the_saved_characters<R: Rig>(rig: &mut R) {
+    // Past the startup window, in which a revoked seat stays held back like an expired one.
+    rig.clock().advance(secs(300));
+    let official = link_node(rig, "fi-1", 1, 1, 1);
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    let session = relink(rig, &node, 0x41, 1);
+    let g = open_game(rig, &session, 1);
+    let seated = seat(rig, &session, g, "alice", "Iris", 1);
+    let inc = meta(rig).incarnation;
+    let saved = seat_save(rig, &seated, 1, 9, false);
+    let committed = group(g, 1, 1, ZERO_ID, 0xB0, inc, vec![saved]);
+    rig.link(|l| l.save(&session, &committed)).unwrap();
+    let image = kv(rig, "realmd:char:alice:Iris");
+
+    let out = rig
+        .link(|l| l.hosting_revoke(&account("hoster"), Some("cheating")))
+        .unwrap();
+    assert_eq!(out.ended.nodes, vec![node.clone()]);
+    assert_eq!(out.ended.games, vec![(node.clone(), g)]);
+    assert_eq!(out.ended.leases, vec![seated.lease_id]);
+    assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Revoked);
+    assert_eq!(game(rig, g).state, GameState::Retired);
+    assert!(
+        rig.link(|l| l.certs())
+            .unwrap()
+            .iter()
+            .all(|c| c.node_id != node)
+    );
+
+    // The node can neither save, renew nor come back; what it had committed stays as it was.
+    let late = seat_save(rig, &seated, 2, 80, true);
+    let late = group(g, 1, 2, [0xB0; 16], 0xB1, inc, vec![late]);
+    let late = rig.link(|l| l.save(&session, &late));
+    assert!(matches!(late, Err(TxError::Refuse(Refusal::Lrev))), "{late:?}");
+    let beat = rig.link(|l| l.renew(&session, &Default::default()));
+    assert!(matches!(beat, Err(TxError::Refuse(Refusal::Lrev))), "{beat:?}");
+    for (boot, resume) in [(1, session.generation), (9, 0)] {
+        let req = hello_req(&node, 0x41, boot, 9, resume, inc);
+        assert!(matches!(
+            rig.link(|l| l.hello(&req)).unwrap(),
+            HelloOutcome::Refused(Refusal::Lrev)
+        ));
+    }
+    assert_eq!(kv(rig, "realmd:char:alice:Iris"), image);
+
+    // The player's account and character are free at once, and official nodes are untouched.
+    let elsewhere = open_game(rig, &official, 1);
+    let again = grant(rig, &grant_req("fi-1", elsewhere, "alice", "Iris", 2));
+    assert_eq!(again.state, LeaseState::Offered);
+}
+
+fn a_revoked_host_cannot_enroll_under_another_name<R: Rig>(rig: &mut R) {
+    host(rig, "hoster", 0x31, 0x41).unwrap();
+    rig.link(|l| l.hosting_revoke(&account("hoster"), None))
+        .unwrap();
+    // The same certificate, then a new one.
+    refused_as(host(rig, "hoster", 0x31, 0x41), HOSTING_REVOKED);
+    refused_as(host(rig, "hoster", 0x31, 0x42), HOSTING_REVOKED);
+    // Another realm account on the same Battle.net identity.
+    refused_as(host(rig, "alt", 0x31, 0x43), HOSTING_REVOKED);
+    // The same realm account, re-bound to another identity, and then an alt of that identity.
+    rig.link(|l| l.unbind("hoster")).unwrap();
+    refused_as(host(rig, "hoster", 0x32, 0x44), HOSTING_REVOKED);
+    refused_as(host(rig, "alt2", 0x32, 0x45), HOSTING_REVOKED);
+    // Nobody else is affected.
+    host(rig, "neighbor", 0x50, 0x51).unwrap();
+}
+
+fn an_alt_known_at_the_revocation_stays_blocked_after_a_rebind<R: Rig>(rig: &mut R) {
+    rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
+    host(rig, "hoster", 0x31, 0x41).unwrap();
+    let out = rig
+        .link(|l| l.hosting_revoke(&account("hoster"), None))
+        .unwrap();
+    assert_eq!(out.accounts, vec!["alt".to_owned(), "hoster".to_owned()]);
+    rig.link(|l| l.unbind("alt")).unwrap();
+    refused_as(host(rig, "alt", 0x33, 0x43), HOSTING_REVOKED);
+}
+
+fn an_unbound_account_is_revoked_through_the_node_it_enrolled<R: Rig>(rig: &mut R) {
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    rig.link(|l| l.unbind("hoster")).unwrap();
+    let out = rig
+        .link(|l| l.hosting_revoke(&account("hoster"), None))
+        .unwrap();
+    assert_eq!((out.identities, out.ended.nodes), (1, vec![node]));
+    refused_as(host(rig, "other", 0x31, 0x42), HOSTING_REVOKED);
+}
+
+fn an_account_that_never_hosted_can_be_revoked_and_restored<R: Rig>(rig: &mut R) {
+    let out = rig
+        .link(|l| l.hosting_revoke(&account("newbie"), Some("pre-emptive")))
+        .unwrap();
+    assert_eq!((out.identities, out.ended), (0, Revoked::default()));
+    refused_as(host(rig, "newbie", 0x31, 0x41), HOSTING_REVOKED);
+    let (blocks, nodes) = rig.link(|l| l.hosting_list()).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].subject, "newbie");
+    assert_eq!(blocks[0].note.as_deref(), Some("pre-emptive"));
+    assert!(nodes.is_empty());
+    // Restoring through the alt that shares the identity lifts the same block.
+    rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
+    let restored = rig
+        .link(|l| l.hosting_restore(&account("alt")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.accounts, vec!["newbie".to_owned()]);
+    host(rig, "newbie", 0x31, 0x41).unwrap();
+    let before = journal_len(rig);
+    assert_eq!(
+        rig.link(|l| l.hosting_restore(&account("newbie"))).unwrap(),
+        None
+    );
+    assert_eq!(journal_len(rig), before);
+}
+
+fn a_restored_host_enrolls_again_but_the_old_session_stays_dead<R: Rig>(rig: &mut R) {
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    let session = relink(rig, &node, 0x41, 1);
+    rig.link(|l| l.hosting_revoke(&HostTarget::Node(node.clone()), None))
+        .unwrap();
+    // A block that overlaps the first one goes with it.
+    rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
+    rig.link(|l| l.hosting_revoke(&account("alt"), None))
+        .unwrap();
+    let restored = rig
+        .link(|l| l.hosting_restore(&account("hoster")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.nodes, vec![node.clone()]);
+    assert!(rig.link(|l| l.hosting_list()).unwrap().0.is_empty());
+
+    // Until the host enrolls again nothing of the old node works.
+    assert!(rig.link(|l| l.certs()).unwrap().is_empty());
+    let inc = meta(rig).incarnation;
+    let old = hello_req(&node, 0x41, 1, 9, session.generation, inc);
+    assert!(matches!(
+        rig.link(|l| l.hello(&old)).unwrap(),
+        HelloOutcome::Refused(Refusal::Naut)
+    ));
+    // Even with the same certificate enrolled anew, the old process cannot resume.
+    assert_eq!(host(rig, "hoster", 0x31, 0x41).unwrap(), node);
+    assert!(matches!(
+        rig.link(|l| l.hello(&old)).unwrap(),
+        HelloOutcome::Refused(Refusal::Lsup)
+    ));
+    let beat = rig.link(|l| l.renew(&session, &Default::default()));
+    assert!(matches!(beat, Err(TxError::Refuse(Refusal::Lsup))), "{beat:?}");
+    let session = relink(rig, &node, 0x41, 2);
+    open_game(rig, &session, 1);
+}
+
+fn hosting_restore_lifts_a_plain_node_revoke<R: Rig>(rig: &mut R) {
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    rig.link(|l| l.node_revoke(&node)).unwrap();
+    refused_as(host(rig, "hoster", 0x31, 0x42), NODE_REVOKED);
+    let (blocks, nodes) = rig.link(|l| l.hosting_list()).unwrap();
+    assert!(blocks.is_empty());
+    assert_eq!(nodes[0].node_id, node);
+    rig.link(|l| l.hosting_restore(&HostTarget::Node(node.clone())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(host(rig, "hoster", 0x31, 0x42).unwrap(), node);
+}
+
+fn hosting_commands_refuse_official_nodes_and_bad_input<R: Rig>(rig: &mut R) {
+    enroll(rig, "fi-1", 1, 1);
+    let before = journal_len(rig);
+    for target in [
+        HostTarget::Node("fi-1".into()),
+        HostTarget::Node("zz".into()),
+        account("Al Ice"),
+    ] {
+        invalid(rig.link(|l| l.hosting_revoke(&target, None)));
+        invalid(rig.link(|l| l.hosting_restore(&target)));
+    }
+    invalid(rig.link(|l| l.hosting_revoke(&account("a"), Some("two\nlines"))));
+    assert_eq!(journal_len(rig), before);
+    let node = rig.link(|l| l.node("fi-1")).unwrap().unwrap();
+    assert!(node.revoked_at.is_none());
+}
+
+fn hosting_blocks_survive_a_restart<R: Rig>(rig: &mut R) {
+    host(rig, "hoster", 0x31, 0x41).unwrap();
+    rig.link(|l| l.hosting_revoke(&account("hoster"), Some("first")))
+        .unwrap();
+    rig.link(|l| l.hosting_revoke(&account("hoster"), None))
+        .unwrap();
+    let before = rig.link(|l| l.hosting_list()).unwrap();
+    assert_eq!(before.0.len(), 1);
+    assert_eq!(before.0[0].note.as_deref(), Some("first"));
+    rig.restart(None).unwrap();
+    assert_eq!(rig.link(|l| l.hosting_list()).unwrap(), before);
+    refused_as(host(rig, "hoster", 0x31, 0x42), HOSTING_REVOKED);
+}
+
 scenarios!(
+    hosting_revoke_ends_the_node_and_keeps_the_saved_characters,
+    a_revoked_host_cannot_enroll_under_another_name,
+    an_alt_known_at_the_revocation_stays_blocked_after_a_rebind,
+    an_unbound_account_is_revoked_through_the_node_it_enrolled,
+    an_account_that_never_hosted_can_be_revoked_and_restored,
+    a_restored_host_enrolls_again_but_the_old_session_stays_dead,
+    hosting_restore_lifts_a_plain_node_revoke,
+    hosting_commands_refuse_official_nodes_and_bad_input,
+    hosting_blocks_survive_a_restart,
     enrollment_is_validated_before_anything_is_journaled,
     rekey_accepts_both_keys_until_it_is_finished,
     revoking_a_node_ends_its_seats_and_its_hellos,
@@ -553,7 +776,7 @@ scenarios!(
     dev_menu_rejects_bad_keys_and_notes_without_journaling,
     dev_menu_list_is_sorted_by_account,
     a_grant_reports_whether_the_account_is_on_the_dev_menu_list,
-    community_enrollment_renews_rotates_and_filters_expired_certs,
+    community_enrollment_renews_rotates_and_never_expires,
     revoked_community_node_cannot_reenroll,
     community_cert_rotation_bumps_link_epoch_and_invalidates_session,
     audit_events_and_alerts_persist_and_filter,

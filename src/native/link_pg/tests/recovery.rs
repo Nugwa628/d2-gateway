@@ -435,6 +435,98 @@ fn restore_replays_a_dev_menu_grant_the_backup_missed() {
     assert_eq!(rows[0].note.as_deref(), Some("ops"));
 }
 
+/// Hosting revocations and restorations the backup missed are replayed, in order.
+#[test]
+fn restore_replays_hosting_commands_the_backup_missed() {
+    use crate::native::link_pg::tx::admin::{HOSTING_REVOKED, HostTarget};
+    let enroll_as = |rig: &mut MemRig, account: &str, owner: u8, fp: u8| {
+        let spec = community_spec(owner, fp, "us-east", "Community", account);
+        rig.link(|l| l.enroll_community_node(&spec))
+    };
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    let backup = rig.backend.state.clone();
+    let kept = enroll_as(&mut rig, "banned", 0x31, 0x41).unwrap();
+    let back = enroll_as(&mut rig, "forgiven", 0x32, 0x42).unwrap();
+    for name in ["banned", "forgiven"] {
+        rig.link(|l| l.hosting_revoke(&HostTarget::Account(name.into()), Some("ops")))
+            .unwrap();
+    }
+    rig.link(|l| l.hosting_restore(&HostTarget::Account("forgiven".into())))
+        .unwrap()
+        .unwrap();
+    enroll_as(&mut rig, "forgiven", 0x32, 0x43).unwrap();
+    rig.backend.state = backup;
+    rig.restart(Some(1)).unwrap();
+
+    let (blocks, _) = rig.link(|l| l.hosting_list()).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        (blocks[0].subject.as_str(), blocks[0].note.as_deref()),
+        ("banned", Some("ops"))
+    );
+    let mut revoked = |id: &str| {
+        let node = rig.link(|l| l.node(id)).unwrap().unwrap();
+        node.revoked_at.is_some()
+    };
+    assert!(revoked(&kept.node_id));
+    assert!(!revoked(&back.node_id));
+    let certs = rig.link(|l| l.certs()).unwrap();
+    assert!(certs.iter().any(|c| c.fp == [0x43; 32]));
+    assert!(!certs.iter().any(|c| c.fp == [0x41; 32]));
+    assert!(matches!(
+        enroll_as(&mut rig, "banned", 0x31, 0x44),
+        Err(TxError::Invalid(HOSTING_REVOKED))
+    ));
+}
+
+/// A journal from before enrollments stopped expiring is replayed into a node that never expires.
+#[test]
+fn restore_replays_an_old_enrollment_without_its_expiry() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    let backup = rig.backend.state.clone();
+    let spec = community_spec(0x31, 0x41, "us-east", "Community", "host");
+    let enrolled = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
+    // Rewrite the last entries as the old gateway wrote them: with an expiry 24 hours after the enrollment.
+    let expiry = T0.plus(secs(24 * 3600)).0;
+    let mut lines = rig.mirror().contents();
+    let (commit, intent) = (lines.pop().unwrap(), lines.pop().unwrap());
+    let old = intent.replace(&i64::MAX.to_string(), &expiry.to_string());
+    assert_ne!(old, intent);
+    let relink = |line: &str, prev: [u8; 32]| {
+        let mut parts: Vec<&str> = line.splitn(5, '|').collect();
+        let prev = crate::native::link_pg::journal::hex(&prev);
+        parts[2] = &prev;
+        parts.join("|")
+    };
+    let digest = sha(old.as_bytes());
+    let body = commit.rsplit_once('|').unwrap().0;
+    let marker = format!(
+        "{}|{}",
+        relink(body, digest).trim_end_matches('|'),
+        crate::native::link_pg::journal::hex(&digest)
+    );
+    lines.extend([old, marker]);
+    set_journal(&rig, &lines);
+    rig.backend.state = backup;
+    rig.clock().advance(secs(90 * 24 * 3600));
+    rig.restart(Some(1)).unwrap();
+    assert_eq!(
+        rig.link(|l| l.certs())
+            .unwrap()
+            .iter()
+            .filter(|c| c.node_id == enrolled.node_id)
+            .count(),
+        1
+    );
+    relink_community(&mut rig, &enrolled.node_id);
+}
+
+fn relink_community(rig: &mut MemRig, node_id: &str) {
+    super::rig::relink(rig, node_id, 0x41, 7);
+}
+
 /// A restored database with a journal that is not the one it was made under is refused.
 #[test]
 fn a_database_behind_the_journal_needs_restore_recovery() {

@@ -72,6 +72,8 @@ ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS host_name text NOT NULL DEFAUL
 ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS owner_identity_hash bytea CHECK (owner_identity_hash IS NULL OR octet_length(owner_identity_hash) = 32);
 ALTER TABLE d2link.nodes ADD COLUMN IF NOT EXISTS expires_at timestamptz;
 CREATE INDEX IF NOT EXISTS nodes_owner_identity_idx ON d2link.nodes (owner_identity_hash) WHERE owner_identity_hash IS NOT NULL;
+-- Community enrollments no longer expire. The column stays (always NULL) so an older gateway can still open the database.
+UPDATE d2link.nodes SET expires_at = NULL WHERE expires_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS d2link.node_certs (
   fp bytea PRIMARY KEY CHECK (octet_length(fp) = 32),
@@ -99,11 +101,21 @@ CREATE TABLE IF NOT EXISTS d2link.account_bindings (
   bound_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   bound_via text NOT NULL CHECK (bound_via IN ('gateway_login', 'support', 'tofu_node'))
 );
+CREATE INDEX IF NOT EXISTS account_bindings_user_hash_idx ON d2link.account_bindings (user_hash);
 
 CREATE TABLE IF NOT EXISTS d2link.dev_menu_accounts (
   account_key text PRIMARY KEY CHECK (account_key ~ '^[a-z0-9_-]{1,31}$'),
   note text CHECK (note IS NULL OR (char_length(note) BETWEEN 1 AND 200 AND note !~ '[[:cntrl:]]')),
   granted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE IF NOT EXISTS d2link.hosting_blocks (
+  subject text PRIMARY KEY CHECK (subject ~ '^[a-z0-9_-]{1,31}$'),
+  accounts text[] NOT NULL,
+  identities bytea[] NOT NULL,
+  note text CHECK (note IS NULL OR (char_length(note) BETWEEN 1 AND 200 AND note !~ '[[:cntrl:]]')),
+  revoked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 

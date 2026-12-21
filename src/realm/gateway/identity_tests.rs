@@ -529,7 +529,11 @@ mod quic {
             native::{
                 Namespace,
                 link_pg::{
-                    clock::SystemClock, hub::Settings, journal::FsMirror, tx::Policy,
+                    clock::SystemClock,
+                    hub::Settings,
+                    journal::FsMirror,
+                    link::CommunityEnrollSpec,
+                    tx::{Policy, admin::HOSTING_REVOKED},
                 },
                 pg,
                 sha256::sha256,
@@ -1046,7 +1050,7 @@ mod quic {
             panic!("expected EnrollCommunityNode::Ok after 0xE6 proof");
         };
         assert!(comm_gsid > 0);
-        assert!(expires_at_unix > 0);
+        assert_eq!(expires_at_unix, u64::MAX, "community nodes never expire");
         assert_eq!(got_hub_endpoint, hub_addr.to_string());
         assert_eq!(got_hub_fp, hub_fp);
         assert_eq!(
@@ -1165,6 +1169,90 @@ mod quic {
             .expect("CommGame in GameMeta");
         assert!(comm_meta.player_hosted);
         assert_eq!(comm_meta.host_name, "wave2c");
+
+        // The admin CLI, on its own database configuration, revokes a host while this gateway keeps running.
+        let host_identity = Identity::generate_self_signed(&["kill-node.test".into()]).unwrap();
+        let spec = CommunityEnrollSpec {
+            owner_identity_hash: [0x5C; 32],
+            host_name: "killhost".into(),
+            node_fp: host_identity.fingerprint(),
+            region: "eu-fi".into(),
+            label: "Kill Host".into(),
+            max_seats: 8,
+        };
+        let enrolled = service
+            .link()
+            .with(|l| l.enroll_community_node(&spec))
+            .unwrap();
+        runtime.hub.reload_certs().unwrap();
+        let connect = || {
+            LiveNode::connect(
+                &runtime.hub,
+                hub_addr,
+                hub_fp,
+                &enrolled.node_id,
+                [0x55; 16],
+                &host_identity,
+                "127.0.0.1:4104".parse().unwrap(),
+                8,
+                1,
+            )
+        };
+        let host_node = connect();
+        let request = mcp.next_request_id();
+        mcp.send_create_game_preference(request, Some(enrolled.node_id.clone()), true, Vec::new())
+            .unwrap();
+        mcp.create_game(&NewGame::normal("KillGame", "")).unwrap();
+        let names = |mcp: &mut McpSession| -> Vec<String> {
+            mcp.game_list_filtered(mc::difficulty::NORMAL, "")
+                .unwrap()
+                .into_iter()
+                .filter_map(|game| game.game_name)
+                .collect()
+        };
+        assert!(names(&mut mcp).contains(&"KillGame".to_owned()));
+
+        let db = fixture.config();
+        let admin = |args: &[&str]| {
+            let mut args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            for (flag, value) in [
+                ("--db-host", db.host.as_str().into()),
+                ("--db-port", db.port.to_string().into()),
+                ("--db-user", db.user.as_str().into()),
+                ("--db-name", db.database.as_str().into()),
+                ("--link-journal-dir", link_serve.journal_dir.clone().into_os_string()),
+                ("--link-journal-mirror", dir.path().join("mirror").into_os_string()),
+            ] {
+                args.extend([flag.into(), value]);
+            }
+            args.push("--postgres".into());
+            cli::run_admin(cli::parse_admin(args.into_iter()).unwrap())
+        };
+        let started = Instant::now();
+        admin(&["hosting", "revoke", "--account", "killhost", "--note", "e2e"]).unwrap();
+        let answered = started.elapsed();
+        assert_eq!(host_node.wait_close_code(), Close::Lrev.code());
+        let closed = started.elapsed();
+        eprintln!("live kill: command answered after {answered:?}, node saw LREV after {closed:?}");
+        assert!(closed < Duration::from_secs(2), "{closed:?}");
+        assert!(runtime.hub.online_node(&enrolled.node_id).is_none());
+        assert!(!names(&mut mcp).contains(&"KillGame".to_owned()));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(connect)).is_err());
+        let again = service.link().with(|l| l.enroll_community_node(&spec));
+        assert!(matches!(
+            again,
+            Err(crate::native::link_pg::TxError::Invalid(HOSTING_REVOKED))
+        ));
+        // The other nodes never noticed.
+        assert!(runtime.hub.online_node("fi-1").is_some());
+        assert!(runtime.hub.online_node("sirus-mint").is_some());
+        admin(&["hosting", "list"]).unwrap();
+        admin(&["hosting", "restore", "--account", "killhost"]).unwrap();
+        service
+            .link()
+            .with(|l| l.enroll_community_node(&spec))
+            .unwrap();
+        drop(host_node);
 
         let (_game_ticket, join_ep) = mcp.join_game_with_endpoint("CommGame", "").unwrap();
         let join_ep = join_ep.expect("0xE4 JoinGameEndpoint");

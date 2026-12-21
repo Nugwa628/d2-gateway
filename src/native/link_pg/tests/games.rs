@@ -355,33 +355,17 @@ fn the_snapshot_preserves_the_reserved_password_digest<R: Rig>(rig: &mut R) {
     assert_eq!(game(rig, locked).password_digest, Some(stored));
 }
 
-fn community_node_reserves_until_expiry<R: Rig>(rig: &mut R) {
-    let (enrolled, session) = link_community_node(rig, 0x51, 0x61, 1, secs(3600));
-    let uid = open_game(rig, &session, 1);
-    assert_eq!(game(rig, uid).state, GameState::Open);
-
-    rig.clock().advance(secs(3601));
-    let req = crate::native::link_pg::tx::games::ReserveReq {
-        node_id: enrolled.node_id.clone(),
-        name: "expired-game".into(),
-        password: None,
-        difficulty: 2,
-        game_flags: 0x20,
-        creator_level: 30,
-        level_difference: 5,
-        max_players: 8,
-    };
+fn a_community_node_still_hosts_after_a_month<R: Rig>(rig: &mut R) {
+    let (enrolled, session) = link_community_node(rig, 0x51, 0x61, 1);
+    let first = open_game(rig, &session, 1);
+    rig.clock().advance(secs(30 * 24 * 3600));
+    // Its session still opens, reserves and closes games, without a new enrollment.
+    let later = open_game(rig, &session, 2);
+    assert_eq!(game(rig, later).state, GameState::Open);
+    assert_eq!(game(rig, later).node_id, enrolled.node_id);
     assert_eq!(
-        rig.link(|l| l.reserve_game(&req)).unwrap(),
-        crate::native::link_pg::tx::games::ReserveOutcome::NodeUnavailable
-    );
-    assert_eq!(
-        refusal(rig.link(|l| l.close_game(&session, uid))),
-        Refusal::Naut
-    );
-    assert_eq!(
-        refusal(rig.link(|l| l.abort_game(&session, uid))),
-        Refusal::Naut
+        rig.link(|l| l.close_game(&session, first)).unwrap(),
+        crate::native::link_pg::tx::games::CloseOutcome::Closed
     );
 }
 
@@ -394,5 +378,5 @@ scenarios!(
     a_reservation_is_not_an_owned_game,
     the_snapshot_refuses_games_the_session_does_not_own,
     the_snapshot_preserves_the_reserved_password_digest,
-    community_node_reserves_until_expiry,
+    a_community_node_still_hosts_after_a_month,
 );

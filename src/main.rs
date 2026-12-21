@@ -100,7 +100,6 @@ Admin commands (offline: stop the gateway first; each needs --postgres, the --db
         [--lease-ttl-ms N] [--hub-endpoint HOST:PORT --hub-fp HEX --bundle-out PATH]
   d2-gateway node rekey --id ID --fp HEX
   d2-gateway node rekey-finish --id ID
-  d2-gateway node revoke --id ID
   d2-gateway key stage --key-id N --ticket-key-dir PATH
   d2-gateway key activate|retire|emergency --key-id N
   d2-gateway account unbind --account NAME
@@ -108,6 +107,18 @@ Admin commands (offline: stop the gateway first; each needs --postgres, the --db
   d2-gateway dev-menu revoke --account NAME
   d2-gateway dev-menu list
         (dev-menu changes take effect at each account's next join)
+
+Live admin commands (same options; run them as the gateway's user). A running gateway executes them itself
+over admin.sock in --link-journal-dir and drops the affected node links at once. Without one they run offline:
+  d2-gateway node revoke --id ID
+        Kill one node for good, official or community: its link, games and seats end and its certificate is
+        refused. The Battle.net identity that enrolled it cannot enroll again, its realm account is not blocked.
+  d2-gateway hosting revoke --account NAME | --id NODE [--note TEXT]
+        Bar a player from community hosting and kill the node they run. Blocks the realm account, its Battle.net
+        identity and every account linked to either, also before the player ever hosted.
+  d2-gateway hosting restore --account NAME | --id NODE
+        Let them host again, after either command. They have to start hosting anew: the old link stays dead.
+  d2-gateway hosting list
 
 Use a dedicated store and matching game hosts for each profile.
 Run the loopback store and game hosts on the same trusted machine. Use a private

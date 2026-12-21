@@ -334,6 +334,54 @@ fn the_hub_session_lock_the_migration_and_the_version_gate() {
     assert_eq!(version, 2);
 }
 
+/// A database from before enrollments stopped expiring: the upgrade clears the expiry and loses nothing else.
+#[test]
+#[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
+fn the_migration_clears_old_enrollment_expiries() {
+    let fixture = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, mirror) = (ManualClock::new(T0), MemMirror::default());
+    let open = || Pg::open(fixture.config(), Namespace::Native34).unwrap();
+    let start = |pg: &mut Pg| {
+        pg.start_link(settings(dir.path(), &mirror, &clock, None))
+            .unwrap();
+    };
+    let mut pg = open();
+    start(&mut pg);
+    let spec = community_spec(0x31, 0x41, "us-east", "Community", "host");
+    let enrolled = pg
+        .with_link(|l| l.enroll_community_node(&spec))
+        .unwrap();
+    let before = pg.with_link(|l| l.node(&enrolled.node_id)).unwrap();
+    drop(pg);
+    let mut admin = raw(&fixture);
+    let finite = |admin: &mut postgres::Client| -> i64 {
+        admin
+            .query_one(
+                "SELECT count(*) FROM d2link.nodes WHERE expires_at IS NOT NULL",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(finite(&mut admin), 0, "a new enrollment has no expiry");
+    // As the old gateway left it, long past its expiry and without the new table.
+    admin
+        .batch_execute(
+            "UPDATE d2link.nodes SET expires_at = '2023-11-15 22:13:20+00' WHERE tier = 2;
+             DROP TABLE d2link.hosting_blocks",
+        )
+        .unwrap();
+    clock.advance(secs(30 * 24 * 3600));
+    for _ in 0..2 {
+        let mut pg = open();
+        start(&mut pg);
+        assert_eq!(finite(&mut admin), 0);
+        assert_eq!(pg.with_link(|l| l.node(&enrolled.node_id)).unwrap(), before);
+        assert_eq!(pg.with_link(|l| l.certs()).unwrap().len(), 1);
+    }
+}
+
 #[test]
 #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
 fn a_database_with_d2link_but_no_profile_is_refused() {

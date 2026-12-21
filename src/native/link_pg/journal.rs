@@ -42,6 +42,26 @@ fn digest(text: &str) -> Option<Digest> {
     unhex(text)?.try_into().ok()
 }
 
+/// A comma-separated list of hex items; empty when there are none.
+fn list<T: AsRef<[u8]>>(items: &[T]) -> String {
+    items
+        .iter()
+        .map(|item| hex(item.as_ref()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn unlist<T>(text: &str, item: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    text.split(',').map(item).collect()
+}
+
+/// What a `community-enroll` entry carries where older ones have an expiry (Unix microseconds): a gateway
+/// from before enrollments stopped expiring still reads it, as a date in the year 294247.
+const NO_EXPIRY_US: i64 = i64::MAX;
+
 /// Every authority change the journal records. Each carries what a replay needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum JournalOp {
@@ -65,7 +85,6 @@ pub(crate) enum JournalOp {
         label: String,
         host_name: String,
         owner_identity_hash: [u8; 32],
-        expires_at: Ts,
     },
     NodeRekey {
         node_id: String,
@@ -97,6 +116,19 @@ pub(crate) enum JournalOp {
     },
     AccountUnbind {
         account_key: String,
+    },
+    /// `accounts` and `identities` may not host any more, and `nodes` (theirs) are revoked with them.
+    HostingRevoke {
+        subject: String,
+        accounts: Vec<String>,
+        identities: Vec<[u8; 32]>,
+        nodes: Vec<String>,
+        note: Option<String>,
+    },
+    /// The hosting blocks named by `subjects` are lifted, and the revocation of `nodes` with them.
+    HostingRestore {
+        subjects: Vec<String>,
+        nodes: Vec<String>,
     },
     DevMenuGrant {
         account_key: String,
@@ -165,7 +197,6 @@ impl JournalOp {
                 label,
                 host_name,
                 owner_identity_hash,
-                expires_at,
             } => format!(
                 "community-enroll;{};{gsid};{max_seats};{lease_ttl_ms};{};{};{};{};{};{}",
                 text(node_id),
@@ -174,7 +205,7 @@ impl JournalOp {
                 text(label),
                 text(host_name),
                 hex(owner_identity_hash),
-                expires_at.0
+                NO_EXPIRY_US
             ),
             Self::NodeRekey { node_id, fp } => {
                 format!("node-rekey;{};{}", text(node_id), hex(fp))
@@ -198,6 +229,23 @@ impl JournalOp {
                 text(via)
             ),
             Self::AccountUnbind { account_key } => format!("unbind;{}", text(account_key)),
+            Self::HostingRevoke {
+                subject,
+                accounts,
+                identities,
+                nodes,
+                note,
+            } => format!(
+                "hosting-revoke;{};{};{};{};{}",
+                text(subject),
+                list(accounts),
+                list(identities),
+                list(nodes),
+                note.as_deref().map_or_else(|| "-".to_owned(), text)
+            ),
+            Self::HostingRestore { subjects, nodes } => {
+                format!("hosting-restore;{};{}", list(subjects), list(nodes))
+            }
             Self::DevMenuGrant { account_key, note } => format!(
                 "dev-menu-grant;{};{}",
                 text(account_key),
@@ -236,6 +284,7 @@ impl JournalOp {
         let parts: Vec<&str> = text.split(';').collect();
         let string = |s: &str| String::from_utf8(unhex(s)?).ok();
         let num = |s: &str| s.parse::<i64>().ok();
+        let strings = |s: &str| unlist(s, |item| string(item).filter(|a| account_key_ok(a)));
         Some(match parts.as_slice() {
             ["node-add", id, gsid, tier, seats, ttl, fp] => Self::NodeAdd {
                 node_id: string(id)?,
@@ -268,19 +317,22 @@ impl JournalOp {
                 label,
                 host_name,
                 owner_hash,
-                expires_at,
-            ] => Self::CommunityEnroll {
-                node_id: string(id)?,
-                gsid: num(gsid)?.try_into().ok()?,
-                max_seats: num(seats)?.try_into().ok()?,
-                lease_ttl_ms: num(ttl)?.try_into().ok()?,
-                fp: unhex(fp)?.try_into().ok()?,
-                region: string(region)?,
-                label: string(label)?,
-                host_name: string(host_name)?,
-                owner_identity_hash: unhex(owner_hash)?.try_into().ok()?,
-                expires_at: Ts(num(expires_at)?),
-            },
+                expires_us,
+            ] => {
+                // Older entries carry a real expiry here. Enrollments no longer expire, so it is only checked.
+                num(expires_us)?;
+                Self::CommunityEnroll {
+                    node_id: string(id)?,
+                    gsid: num(gsid)?.try_into().ok()?,
+                    max_seats: num(seats)?.try_into().ok()?,
+                    lease_ttl_ms: num(ttl)?.try_into().ok()?,
+                    fp: unhex(fp)?.try_into().ok()?,
+                    region: string(region)?,
+                    label: string(label)?,
+                    host_name: string(host_name)?,
+                    owner_identity_hash: unhex(owner_hash)?.try_into().ok()?,
+                }
+            }
             ["node-rekey", id, fp] => Self::NodeRekey {
                 node_id: string(id)?,
                 fp: unhex(fp)?.try_into().ok()?,
@@ -311,6 +363,20 @@ impl JournalOp {
             },
             ["unbind", account] => Self::AccountUnbind {
                 account_key: string(account)?,
+            },
+            ["hosting-revoke", subject, accounts, identities, nodes, note] => Self::HostingRevoke {
+                subject: string(subject).filter(|a| account_key_ok(a))?,
+                accounts: strings(accounts)?,
+                identities: unlist(identities, digest)?,
+                nodes: strings(nodes)?,
+                note: match *note {
+                    "-" => None,
+                    note => Some(string(note).filter(|n| dev_menu_note_ok(n))?),
+                },
+            },
+            ["hosting-restore", subjects, nodes] => Self::HostingRestore {
+                subjects: strings(subjects)?,
+                nodes: strings(nodes)?,
             },
             ["dev-menu-grant", account, note] => Self::DevMenuGrant {
                 account_key: string(account).filter(|a| account_key_ok(a))?,
@@ -998,6 +1064,40 @@ mod tests {
         line
     }
 
+    /// A `community-enroll` entry exactly as gateways wrote it while enrollments expired.
+    #[test]
+    fn an_enrollment_entry_with_an_expiry_still_decodes() {
+        let entry = |expiry: &str| {
+            format!(
+                "community-enroll;{};1000;16;30000;{};{};{};{};{};{expiry}",
+                hex(b"c-01020304"),
+                "07".repeat(32),
+                hex(b"us-east"),
+                hex(b"East"),
+                hex(b"host-a"),
+                "ab".repeat(32),
+            )
+        };
+        let old = JournalOp::decode(&entry("1700086400000000")).unwrap();
+        // What this gateway writes stays readable for the old one, whose parser wants a number there.
+        assert_eq!(old.encode(), entry("9223372036854775807"));
+        assert_eq!(JournalOp::decode(&old.encode()), Some(old));
+        assert_eq!(JournalOp::decode(&entry("never")), None);
+    }
+
+    #[test]
+    fn hosting_entries_with_bad_names_are_refused() {
+        let bad = hex(b"Al Ice");
+        for text in [
+            format!("hosting-revoke;{bad};;;;-"),
+            format!("hosting-revoke;{};{bad};;;-", hex(b"alice")),
+            format!("hosting-revoke;{};;abcd;;-", hex(b"alice")),
+            format!("hosting-restore;{bad};"),
+        ] {
+            assert_eq!(JournalOp::decode(&text), None, "{text}");
+        }
+    }
+
     #[test]
     fn every_operation_round_trips() {
         let ops = [
@@ -1031,7 +1131,28 @@ mod tests {
                 label: "Community East".into(),
                 host_name: "host-a".into(),
                 owner_identity_hash: [0xAB; 32],
-                expires_at: Ts(1_700_086_400_000_000),
+            },
+            JournalOp::HostingRevoke {
+                subject: "alice".into(),
+                accounts: vec!["alice".into(), "alt_2".into()],
+                identities: vec![[0xAB; 32], [0xCD; 32]],
+                nodes: vec!["c-01020304".into()],
+                note: Some("cheating; twice".into()),
+            },
+            JournalOp::HostingRevoke {
+                subject: "bob".into(),
+                accounts: vec!["bob".into()],
+                identities: Vec::new(),
+                nodes: Vec::new(),
+                note: None,
+            },
+            JournalOp::HostingRestore {
+                subjects: vec!["alice".into(), "bob".into()],
+                nodes: vec!["c-01020304".into()],
+            },
+            JournalOp::HostingRestore {
+                subjects: Vec::new(),
+                nodes: vec!["c-01020304".into()],
             },
             JournalOp::NodeRekey {
                 node_id: "fi-1".into(),

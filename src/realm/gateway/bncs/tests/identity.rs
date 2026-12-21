@@ -426,8 +426,6 @@ fn the_proof_message_is_declined_when_no_identity_is_required_and_a_protocol_err
 }
 
 mod enroll_tests {
-    use std::time::Duration;
-
     use d2_bnet::bncs_server::EnrollCommunityNodeError;
     use d2_link::LinkBundle;
 
@@ -682,13 +680,8 @@ mod enroll_tests {
             ticket_verify_key,
             world.rig.hub.active_ticket_verify_key().unwrap()
         );
-        assert_eq!(
-            expires_at_unix,
-            crate::realm::link::testkit::T0
-                .plus(Duration::from_secs(24 * 60 * 60))
-                .unix_secs()
-                .unwrap()
-        );
+        // "Never" on the wire: launcher 1.1.0 would re-enroll in a loop on 0.
+        assert_eq!(expires_at_unix, u64::MAX);
         let parsed = LinkBundle::decode_text(&bundle).unwrap();
         assert_eq!(parsed.node_id, node_id);
         assert_eq!(parsed.gsid, u32::from(gsid));
@@ -731,7 +724,7 @@ mod enroll_tests {
         };
         assert_eq!(second_id, first_id);
         assert_eq!(second_gsid, first_gsid);
-        assert_eq!(second_exp, first_exp + 3600);
+        assert_eq!((first_exp, second_exp), (u64::MAX, u64::MAX));
         assert_eq!(
             LinkBundle::decode_text(&bundle).unwrap().node_cert_sha256,
             [0x32; 32]
@@ -809,9 +802,49 @@ mod enroll_tests {
         assert!(world.rig.link(|l| l.certs()).unwrap().is_empty());
     }
 
+    /// A session that signed in before the revocation gets no node either, whatever certificate or account it uses.
+    #[test]
+    fn enroll_rejects_a_host_whose_hosting_is_revoked_until_it_is_restored() {
+        use crate::native::link_pg::tx::admin::HostTarget;
+
+        let world = EnrollWorld::new();
+        let mut alice = world.signed_in("alice", ALICE, EXPORTER);
+        let mut alt = world.signed_in("AliceAlt", ALICE, OTHER_EXPORTER);
+        let target = HostTarget::Account("alice".into());
+        world
+            .rig
+            .link(|l| l.hosting_revoke(&target, Some("cheating")))
+            .unwrap();
+        for peer in [&mut alice, &mut alt] {
+            let reply = send_enroll(peer, req([0x61; 32]));
+            assert!(
+                matches!(
+                    &reply,
+                    bs::EnrollCommunityNode::Err {
+                        code: EnrollCommunityNodeError::AccountBanned,
+                        message,
+                    } if message == "community hosting is revoked for this account"
+                ),
+                "expected AccountBanned, got {reply:?}"
+            );
+        }
+        assert!(world.rig.link(|l| l.nodes()).unwrap().is_empty());
+        world
+            .rig
+            .link(|l| l.hosting_restore(&target))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            send_enroll(&mut alice, req([0x61; 32])),
+            bs::EnrollCommunityNode::Ok { .. }
+        ));
+    }
+
     #[cfg(feature = "quic")]
     #[test]
     fn enroll_live_reloads_certs_and_tier2_node_links_immediately() {
+        use std::time::Duration;
+
         use d2_link::{
             control::{self as ctl, ControlFrame},
             read_control_frame, write_control_frame,
@@ -934,7 +967,6 @@ mod enroll_tests {
         assert_eq!(online[0].label, "Alice EU");
         assert_eq!(online[0].host_name, "alice");
         assert_eq!(online[0].max_seats, 8);
-        assert!(online[0].expires_at.is_some());
 
         // Rotating the certificate via re-enrollment replaces the live allowlist immediately.
         let rotated_cert = Identity::generate_self_signed(&["community-2".to_owned()]).unwrap();

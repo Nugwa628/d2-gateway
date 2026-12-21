@@ -325,7 +325,6 @@ fn mcp_realm_regions_request_catalog_create_pref_stale_isolation_and_game_list_m
                 region: "eu-fi".into(),
                 label: "Alice EU".into(),
                 max_seats: 8,
-                lease_duration: Duration::from_secs(3600),
             })
         })
         .unwrap();

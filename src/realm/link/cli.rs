@@ -20,15 +20,15 @@ use super::{
 use crate::native::{
     self, Namespace,
     link_pg::{
-        TxError,
+        TxError, TxResult,
         clock::SystemClock,
         hub::Settings,
-        journal::{FsMirror, Mirror},
+        journal::{FsMirror, Mirror, hex},
         link::Link,
-        model::dev_menu_note_ok,
+        model::{Ts, dev_menu_note_ok},
         tx::{
             Policy,
-            admin::{DevMenuGrant, NodeSpec},
+            admin::{DevMenuGrant, HostTarget, NodeSpec, Revoked},
         },
     },
     pg,
@@ -608,11 +608,22 @@ impl LinkRuntime {
                     }
                 })?
         };
-        let maintenance = hub.spawn_maintenance(stop.clone())?;
+        let mut threads = vec![serving, hub.spawn_maintenance(stop.clone())?];
+        #[cfg(unix)]
+        match super::admin_socket::serve(&link.journal_dir, hub.clone(), stop.clone()) {
+            Ok(thread) => threads.push(thread),
+            // Serving players matters more; the admin command then says that the gateway has to be stopped.
+            Err(error) => eprintln!(
+                "link: no admin socket in {}, live node and hosting commands will not work: {error}",
+                link.journal_dir.display()
+            ),
+        }
+        #[cfg(not(unix))]
+        eprintln!("link: no admin socket on this platform, stop the gateway for admin commands");
         Ok(Self {
             hub,
             stop: stop.clone(),
-            threads: vec![serving, maintenance],
+            threads,
         })
     }
 
@@ -658,9 +669,8 @@ pub(crate) enum AdminCmd {
     NodeRekeyFinish {
         id: String,
     },
-    NodeRevoke {
-        id: String,
-    },
+    /// Runs in the gateway when one is running, offline otherwise.
+    Live(LiveCmd),
     KeyStage {
         key_id: u8,
         dir: PathBuf,
@@ -687,9 +697,150 @@ pub(crate) enum AdminCmd {
     DevMenuList,
 }
 
+/// The commands that must reach a running gateway: it executes them itself, over its admin socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiveCmd {
+    NodeRevoke {
+        id: String,
+    },
+    HostingRevoke {
+        target: HostTarget,
+        note: Option<String>,
+    },
+    HostingRestore {
+        target: HostTarget,
+    },
+    HostingList,
+}
+
+fn utc(at: Ts) -> String {
+    let secs = at.0.div_euclid(1_000_000);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from the day number (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+fn short_ids<'a>(ids: impl Iterator<Item = &'a [u8; 32]>) -> String {
+    let ids: Vec<String> = ids.map(|id| hex(&id[..4])).collect();
+    if ids.is_empty() {
+        "-".to_owned()
+    } else {
+        ids.join(",")
+    }
+}
+
+impl LiveCmd {
+    /// Run the command; the caller that serves nodes still has to [`enforce`](super::LinkHub::enforce) the outcome.
+    pub(super) fn run(&self, link: &mut Link<'_>) -> TxResult<(String, Revoked)> {
+        Ok(match self {
+            Self::NodeRevoke { id } => {
+                let revoked = link.node_revoke(id)?;
+                let message = format!(
+                    "node {id} revoked, {} lease(s) and {} game(s) ended",
+                    revoked.leases.len(),
+                    revoked.games.len()
+                );
+                (message, revoked)
+            }
+            Self::HostingRevoke { target, note } => {
+                let out = link.hosting_revoke(target, note.as_deref())?;
+                let mut message = format!(
+                    "community hosting revoked for {}: account(s) {}, {} Battle.net identity(ies); \
+                     {} node(s) revoked, {} lease(s) and {} game(s) ended",
+                    out.subject,
+                    out.accounts.join(","),
+                    out.identities,
+                    out.ended.nodes.len(),
+                    out.ended.leases.len(),
+                    out.ended.games.len()
+                );
+                if out.identities == 0 {
+                    message.push_str(
+                        "\nwarning: this account is not bound to a Battle.net identity, check the spelling; \
+                         it is blocked by name only until it is bound",
+                    );
+                }
+                (message, out.ended)
+            }
+            Self::HostingRestore { target } => {
+                let message = match link.hosting_restore(target)? {
+                    None => "nothing to restore: community hosting was not revoked".to_owned(),
+                    Some(out) => format!(
+                        "community hosting restored: blocked account(s) {}, revoked node(s) {}; \
+                         the host has to enroll again (start hosting in the launcher)",
+                        or_dash(&out.accounts),
+                        or_dash(&out.nodes)
+                    ),
+                };
+                (message, Revoked::default())
+            }
+            Self::HostingList => {
+                let (blocks, nodes) = link.hosting_list()?;
+                let mut lines: Vec<String> = blocks
+                    .iter()
+                    .map(|b| {
+                        format!(
+                            "hosting\t{}\t{}\taccounts={}\tidentities={}\t{}",
+                            b.subject,
+                            utc(b.revoked_at),
+                            or_dash(b.accounts.iter()),
+                            short_ids(b.identities.iter()),
+                            b.note.as_deref().unwrap_or("-")
+                        )
+                    })
+                    .collect();
+                lines.extend(nodes.iter().map(|n| {
+                    format!(
+                        "node\t{}\t{}\taccounts={}\tidentities={}\tnode revoke",
+                        n.node_id,
+                        utc(n.revoked_at.unwrap_or_default()),
+                        n.host_name,
+                        short_ids(n.owner_identity_hash.iter())
+                    )
+                }));
+                if lines.is_empty() {
+                    lines.push("no community host is revoked".to_owned());
+                }
+                (lines.join("\n"), Revoked::default())
+            }
+        })
+    }
+}
+
+fn or_dash<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
+    let joined = items
+        .into_iter()
+        .map(|item| item.as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+    if joined.is_empty() {
+        "-".to_owned()
+    } else {
+        joined
+    }
+}
+
 /// Whether `first` starts an admin subcommand rather than a `serve-gateway` option.
 pub(crate) fn is_admin(first: Option<&OsString>) -> bool {
-    first.is_some_and(|arg| arg == "node" || arg == "key" || arg == "account" || arg == "dev-menu")
+    first.is_some_and(|arg| {
+        ["node", "key", "account", "hosting", "dev-menu"]
+            .iter()
+            .any(|group| arg == *group)
+    })
 }
 
 /// `--flag value` pairs plus the database flags; a command takes what it knows and the rest is an error.
@@ -774,7 +925,7 @@ impl Opts {
     }
 }
 
-fn dev_menu_note(value: String) -> Result<String> {
+fn note(value: String) -> Result<String> {
     let note = value.trim();
     if dev_menu_note_ok(note) {
         Ok(note.to_owned())
@@ -847,7 +998,16 @@ fn node_add(opts: &mut Opts) -> Result<NodeAdd> {
     Ok(add)
 }
 
-/// `node|key|account|dev-menu VERB [OPTIONS]`.
+/// `--account NAME` or `--id NODE`: whom a hosting command is about.
+fn host_target(opts: &mut Opts) -> Result<HostTarget> {
+    match (opts.take("--account"), opts.take("--id")) {
+        (Some(name), None) => Ok(HostTarget::Account(canonical_account(&name)?)),
+        (None, Some(id)) => Ok(HostTarget::Node(id)),
+        _ => Err("one of --account and --id is required".into()),
+    }
+}
+
+/// `node|key|account|hosting|dev-menu VERB [OPTIONS]`.
 pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<AdminJob> {
     let group = args.next().ok_or("missing command")?;
     let verb = args.next().ok_or("missing subcommand (see --help)")?;
@@ -865,9 +1025,17 @@ pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<Ad
         ("node", "rekey-finish") => AdminCmd::NodeRekeyFinish {
             id: node_id(&mut opts)?,
         },
-        ("node", "revoke") => AdminCmd::NodeRevoke {
+        ("node", "revoke") => AdminCmd::Live(LiveCmd::NodeRevoke {
             id: node_id(&mut opts)?,
-        },
+        }),
+        ("hosting", "revoke") => AdminCmd::Live(LiveCmd::HostingRevoke {
+            target: host_target(&mut opts)?,
+            note: opts.take("--note").map(note).transpose()?,
+        }),
+        ("hosting", "restore") => AdminCmd::Live(LiveCmd::HostingRestore {
+            target: host_target(&mut opts)?,
+        }),
+        ("hosting", "list") => AdminCmd::Live(LiveCmd::HostingList),
         ("key", "stage") => AdminCmd::KeyStage {
             key_id: key_id(&mut opts)?,
             dir: PathBuf::from(opts.required("--ticket-key-dir")?),
@@ -886,7 +1054,7 @@ pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<Ad
         },
         ("dev-menu", "grant") => AdminCmd::DevMenuGrant {
             account: canonical_account(&opts.required("--account")?)?,
-            note: opts.take("--note").map(dev_menu_note).transpose()?,
+            note: opts.take("--note").map(note).transpose()?,
         },
         ("dev-menu", "revoke") => AdminCmd::DevMenuRevoke {
             account: canonical_account(&opts.required("--account")?)?,
@@ -1000,10 +1168,7 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
             link.node_rekey_finish(id)?;
             format!("node {id} rekey finished, the previous fingerprint is gone")
         }
-        AdminCmd::NodeRevoke { id } => {
-            let leases = link.node_revoke(id)?;
-            format!("node {id} revoked, {} lease(s) ended", leases.len())
-        }
+        AdminCmd::Live(cmd) => cmd.run(link)?.0,
         AdminCmd::KeyStage { key_id, dir } => stage_key(link, dir, *key_id)?,
         AdminCmd::KeyActivate { key_id } => {
             link.key_activate(i16::from(*key_id))?;
@@ -1065,8 +1230,17 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
     })
 }
 
-/// Run one admin command offline: it takes the hub's session lock, so the gateway must be stopped.
+/// Run one admin command: a [`LiveCmd`] in the running gateway, if there is one, over its admin socket.
+///
+/// Everything else runs offline: it takes the hub's session lock, so the gateway must be stopped.
 pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
+    #[cfg(unix)]
+    if let AdminCmd::Live(cmd) = &job.cmd
+        && let Some(message) = super::admin_socket::send(&job.journal_dir, cmd)?
+    {
+        println!("{message}");
+        return Ok(());
+    }
     // Checked before anything is committed, so a bad bundle never follows a node that was added.
     let bundle = match &job.cmd {
         AdminCmd::NodeAdd(add) => bundle_for(add)?,
@@ -1076,7 +1250,14 @@ pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
         job.db,
         Namespace::Native34,
         settings(&job.journal_dir, &job.journal_mirror, None)?,
-    )?;
+    )
+    .map_err(|error| match &job.cmd {
+        AdminCmd::Live(_) => format!(
+            "{error} (no running gateway answered in {}: check --link-journal-dir)",
+            job.journal_dir.display()
+        ),
+        _ => error.to_string(),
+    })?;
     let message = store.with_link(|link| Ok(execute(link, &job.cmd)))??;
     println!("{message}");
     if let Some((bundle, path)) = bundle {

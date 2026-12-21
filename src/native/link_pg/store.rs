@@ -32,6 +32,8 @@ pub(crate) trait LinkStore {
     fn put_boot(&mut self, boot: &Boot) -> TxResult<()>;
     /// Restore marks every boot superseded, tombstones included.
     fn supersede_all_boots(&mut self, at: Ts) -> TxResult<()>;
+    /// Mark every boot of one node superseded so its old session can never resume.
+    fn supersede_node_boots(&mut self, node_id: &str, at: Ts) -> TxResult<()>;
 
     fn game(&mut self, game_uid: i64) -> TxResult<Option<Game>>;
     /// `insert` fails on an existing `game_uid`; a taken `(node, local_id)` while open affects no row.
@@ -72,6 +74,8 @@ pub(crate) trait LinkStore {
     fn receipts(&mut self, group_id: &Id16) -> TxResult<Vec<Receipt>>;
 
     fn binding(&mut self, account_key: &str) -> TxResult<Option<Binding>>;
+    /// Every realm account bound to one Battle.net identity.
+    fn bindings_by_user_hash(&mut self, user_hash: &[u8; 32]) -> TxResult<Vec<Binding>>;
     fn put_binding(&mut self, binding: &Binding) -> TxResult<()>;
     fn delete_binding(&mut self, account_key: &str) -> TxResult<bool>;
 
@@ -80,6 +84,11 @@ pub(crate) trait LinkStore {
     fn dev_menu_accounts(&mut self) -> TxResult<Vec<DevMenuAccount>>;
     fn put_dev_menu_account(&mut self, row: &DevMenuAccount) -> TxResult<()>;
     fn delete_dev_menu_account(&mut self, account_key: &str) -> TxResult<bool>;
+
+    /// Ordered by `subject`.
+    fn hosting_blocks(&mut self) -> TxResult<Vec<HostingBlock>>;
+    fn put_hosting_block(&mut self, block: &HostingBlock) -> TxResult<()>;
+    fn delete_hosting_block(&mut self, subject: &str) -> TxResult<()>;
 
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>>;
     fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()>;

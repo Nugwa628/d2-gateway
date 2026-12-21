@@ -399,7 +399,6 @@ struct NodeMeta {
     label: String,
     host_name: String,
     max_seats: u16,
-    expires_at: Option<Ts>,
 }
 
 struct AuditState {
@@ -463,7 +462,6 @@ impl LiveSession {
         meta.max_seats = self
             .hello_max_seats
             .min(u16::try_from(node.max_seats).unwrap_or(u16::MAX));
-        meta.expires_at = node.expires_at;
     }
 
     pub(super) fn online(&self) -> OnlineNode {
@@ -480,7 +478,6 @@ impl LiveSession {
             region: meta.region,
             label: meta.label,
             host_name: meta.host_name,
-            expires_at: meta.expires_at,
             observed_addr: self.observed_addr,
         }
     }
@@ -589,10 +586,6 @@ impl LiveSession {
         let node = || self.node_id().to_owned();
         match frame {
             ControlFrame::Heartbeat(beat) => {
-                let expires_at = lock(&self.meta).expires_at;
-                if expires_at.is_some_and(|exp| self.hub.auth_now().is_none_or(|now| exp <= now)) {
-                    return self.close(Close::Lrev);
-                }
                 *lock(&self.endpoint) = normalize_endpoint(beat.endpoint.clone(), self.tier);
                 let Ok(req) = convert::heartbeat(&beat) else {
                     return self.close(Close::Lpro);
@@ -1388,7 +1381,6 @@ impl Handler {
                 label: node.label,
                 host_name: node.host_name,
                 max_seats,
-                expires_at: node.expires_at,
             }),
             observed_addr: self.observed_addr,
             cert_sha256: fingerprint,
@@ -1424,6 +1416,15 @@ impl Handler {
         });
         if registered.is_err() {
             return self.refuse(hello, Close::Lsup, Close::Lsup.reason());
+        }
+        // A revocation between `T-HELLO` and the registration found no session to close: look again.
+        let revoked = self
+            .hub
+            .link()
+            .with(|l| l.node(&hello.node_id))
+            .is_ok_and(|node| node.is_none_or(|node| node.revoked_at.is_some()));
+        if revoked {
+            live.force_close(Close::Lrev);
         }
         self.live = Some(live);
         Flow::Continue

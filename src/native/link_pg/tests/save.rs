@@ -771,7 +771,7 @@ fn padded_image(name: &[u8], level: u8, extra_trailing: usize) -> Bytes {
 }
 
 fn tier2_save_anomaly_guard_alerts_without_blocking<R: Rig>(rig: &mut R) {
-    let (enrolled, s) = link_community_node(rig, 0x71, 0x81, 0x11, secs(24 * 3600));
+    let (enrolled, s) = link_community_node(rig, 0x71, 0x81, 0x11);
     let g = open_game(rig, &s, 1);
     let empty_stash = valid_stash_image([0; 5], 0);
     rig.seed(
@@ -1040,7 +1040,7 @@ fn tier2_save_anomaly_guard_handles_v96_and_extended_versions() {
     // Part A: D2R EXTENDED_VERSION (0x5844_0069) on tier-2 node.
     let mut rig = MemRig::new();
     rig.backend.state.expected_save_version = EXTENDED_VERSION;
-    let (enrolled, s) = link_community_node(&mut rig, 0x91, 0x92, 0x22, secs(24 * 3600));
+    let (enrolled, s) = link_community_node(&mut rig, 0x91, 0x92, 0x22);
     let g = open_game(&mut rig, &s, 1);
     let initial = ext_image(b"Iris", 10);
     let empty_ext_stash = d2_save::stash::Stash::empty_extended_bytes();
@@ -1097,7 +1097,7 @@ fn tier2_save_anomaly_guard_handles_v96_and_extended_versions() {
     // Part B: Classic v96 on Namespace::Legacy tier-2 node (character-only).
     let mut legacy = MemRig::new();
     legacy.backend.state.namespace = crate::native::Namespace::Legacy;
-    let (l_enrolled, ls) = link_community_node(&mut legacy, 0x93, 0x94, 0x23, secs(24 * 3600));
+    let (l_enrolled, ls) = link_community_node(&mut legacy, 0x93, 0x94, 0x23);
     let lg = open_game(&mut legacy, &ls, 1);
     let v96_start = v96_image(b"Hero", 10);
     legacy.seed(

@@ -20,7 +20,7 @@ use d2_save::offline_import::sha256::sha256;
 
 use super::{
     Close, Flow, Handler, HubConfig, LobbyEvent, Outbound,
-    cli::{self, AdminCmd},
+    cli::{self, AdminCmd, LiveCmd},
     empty_manifest_digest,
     keys::{self, Keys},
     session::{HelloGate, PromoteError, format_hello_refusal, format_non_hello_refusal},
@@ -1691,7 +1691,7 @@ fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
     );
     assert_eq!(
         job_args(&["node", "revoke", "--id", "fi-1"]).cmd,
-        AdminCmd::NodeRevoke { id: "fi-1".into() }
+        AdminCmd::Live(LiveCmd::NodeRevoke { id: "fi-1".into() })
     );
     assert_eq!(
         job_args(&["key", "stage", "--key-id", "3", "--ticket-key-dir", "keys"]).cmd,
@@ -3048,7 +3048,7 @@ fn tier_two_forces_player_hosted_on_hello_and_heartbeat() {
 }
 
 #[test]
-fn community_node_expiry_filters_online_nodes_and_closes_on_heartbeat() {
+fn a_community_node_is_online_and_heartbeats_after_a_month() {
     let rig = Rig::new();
     let enrolled = rig
         .link(|l| {
@@ -3059,7 +3059,6 @@ fn community_node_expiry_filters_online_nodes_and_closes_on_heartbeat() {
                 region: "jp-ok".into(),
                 label: "Okinawa".into(),
                 max_seats: 8,
-                lease_duration: Duration::from_secs(60),
             })
         })
         .unwrap();
@@ -3070,16 +3069,15 @@ fn community_node_expiry_filters_online_nodes_and_closes_on_heartbeat() {
     let online = rig.hub.online_node(&enrolled.node_id).unwrap();
     assert_eq!(online.tier, 2);
     assert_eq!(online.host_name, "OkinawaHost");
-    assert_eq!(online.expires_at, Some(enrolled.expires_at));
     assert!(online.endpoint.player_hosted);
     assert_eq!(rig.hub.online_nodes().len(), 1);
 
-    rig.secs(61);
-    assert!(rig.hub.online_nodes().is_empty());
-    assert!(rig.hub.online_node(&enrolled.node_id).is_none());
-
+    rig.secs(30 * 24 * 3600);
     let (flow, _) = conn.send(heartbeat(1, vec![], vec![], 0x55));
-    assert_eq!(flow, Flow::Close(Close::Lrev));
+    assert_eq!(flow, Flow::Continue);
+    rig.hub.reload_certs().unwrap();
+    assert_eq!(rig.hub.online_nodes().len(), 1);
+    assert!(rig.hub.online_node(&enrolled.node_id).is_some());
 }
 
 #[test]
@@ -3389,7 +3387,7 @@ fn audit_journal_rejects_equivocation_on_retry_and_out_of_window_gaps() {
 }
 
 #[test]
-fn community_same_cert_renewal_refreshes_live_session_metadata_and_expiry() {
+fn community_same_cert_renewal_refreshes_live_session_metadata() {
     let rig = Rig::new();
     let enrolled = rig
         .link(|l| {
@@ -3400,7 +3398,6 @@ fn community_same_cert_renewal_refreshes_live_session_metadata_and_expiry() {
                 region: "jp-ok".into(),
                 label: "Okinawa".into(),
                 max_seats: 8,
-                lease_duration: Duration::from_secs(60),
             })
         })
         .unwrap();
@@ -3421,7 +3418,6 @@ fn community_same_cert_renewal_refreshes_live_session_metadata_and_expiry() {
     assert_eq!(initial.label, "Okinawa");
     assert_eq!(initial.host_name, "OkinawaHost");
     assert_eq!(initial.max_seats, 8);
-    assert_eq!(initial.expires_at, Some(enrolled.expires_at));
 
     rig.secs(30);
     let renewed = rig
@@ -3433,12 +3429,10 @@ fn community_same_cert_renewal_refreshes_live_session_metadata_and_expiry() {
                 region: "us-west".into(),
                 label: "Seattle".into(),
                 max_seats: 12,
-                lease_duration: Duration::from_secs(180),
             })
         })
         .unwrap();
     assert!(!renewed.cert_rotated);
-    assert!(renewed.expires_at > enrolled.expires_at);
     rig.hub.reload_certs().unwrap();
 
     let updated = rig.hub.online_node(&enrolled.node_id).unwrap();
@@ -3446,17 +3440,178 @@ fn community_same_cert_renewal_refreshes_live_session_metadata_and_expiry() {
     assert_eq!(updated.label, "Seattle");
     assert_eq!(updated.host_name, "SeattleHost");
     assert_eq!(updated.max_seats, 12);
-    assert_eq!(updated.expires_at, Some(renewed.expires_at));
 
-    rig.secs(35);
-    assert!(rig.hub.online_node(&enrolled.node_id).is_some());
     let (flow, _) = conn.send(heartbeat(1, vec![], vec![], 0x72));
     assert_eq!(flow, Flow::Continue);
+}
 
-    rig.secs(150);
-    assert!(rig.hub.online_node(&enrolled.node_id).is_none());
-    let (flow, _) = conn.send(heartbeat(2, vec![], vec![], 0x72));
-    assert_eq!(flow, Flow::Close(Close::Lrev));
+#[test]
+fn hosting_subcommands_parse_and_refuse_bad_input() {
+    use crate::native::link_pg::tx::admin::HostTarget;
+    assert!(cli::is_admin(Some(&"hosting".into())));
+    let account = HostTarget::Account("alice".into());
+    let node = HostTarget::Node("c-01020304".into());
+    let live = |args: &[&str]| match job_args(args).cmd {
+        AdminCmd::Live(cmd) => cmd,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        live(&["hosting", "revoke", "--account", " Alice ", "--note", "why"]),
+        LiveCmd::HostingRevoke {
+            target: account.clone(),
+            note: Some("why".into())
+        }
+    );
+    assert_eq!(
+        live(&["hosting", "revoke", "--id", "c-01020304"]),
+        LiveCmd::HostingRevoke {
+            target: node.clone(),
+            note: None
+        }
+    );
+    assert_eq!(
+        live(&["hosting", "restore", "--account", "alice"]),
+        LiveCmd::HostingRestore { target: account }
+    );
+    assert_eq!(
+        live(&["hosting", "restore", "--id", "c-01020304"]),
+        LiveCmd::HostingRestore { target: node }
+    );
+    assert_eq!(live(&["hosting", "list"]), LiveCmd::HostingList);
+    for bad in [
+        vec!["hosting", "revoke"],
+        vec!["hosting", "revoke", "--account", "a", "--id", "b"],
+        vec!["hosting", "revoke", "--account", "al ice"],
+        vec!["hosting", "revoke", "--account", "a", "--note", "x\ny"],
+        vec!["hosting", "restore", "--account", "a", "--note", "x"],
+        vec!["hosting", "list", "--account", "a"],
+        vec!["hosting", "ban", "--account", "a"],
+    ] {
+        assert!(job(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+mod admin_socket {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    use super::*;
+    use crate::{
+        host::StopHandle,
+        native::link_pg::tx::admin::HostTarget,
+        realm::link::admin_socket::{decode, encode, path, send, serve},
+    };
+
+    #[test]
+    fn every_live_command_round_trips_and_bad_requests_are_refused() {
+        let account = HostTarget::Account("alice".into());
+        for cmd in [
+            LiveCmd::NodeRevoke { id: "fi-1".into() },
+            LiveCmd::HostingRevoke {
+                target: account.clone(),
+                note: Some("a \"quoted\" note".into()),
+            },
+            LiveCmd::HostingRevoke {
+                target: HostTarget::Node("c-1".into()),
+                note: None,
+            },
+            LiveCmd::HostingRestore { target: account },
+            LiveCmd::HostingList,
+        ] {
+            assert_eq!(decode(&encode(&cmd)), Some(cmd));
+        }
+        for bad in [
+            r#"{}"#,
+            r#"[]"#,
+            r#"{"cmd":"key-stage"}"#,
+            r#"{"cmd":"hosting-revoke"}"#,
+            r#"{"cmd":"hosting-revoke","account":"Al Ice"}"#,
+            r#"{"cmd":"hosting-revoke","account":"a","id":"b"}"#,
+            r#"{"cmd":"hosting-revoke","account":"a","note":"x\ny"}"#,
+        ] {
+            assert_eq!(decode(&serde_json::from_str(bad).unwrap()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_command_reaches_the_running_hub_and_closes_the_live_link() {
+        let rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        // Nobody listens: the caller falls back to the offline path, also with a stale socket file.
+        assert_eq!(send(dir.path(), &LiveCmd::HostingList).unwrap(), None);
+        drop(std::os::unix::net::UnixListener::bind(path(dir.path())).unwrap());
+        assert_eq!(send(dir.path(), &LiveCmd::HostingList).unwrap(), None);
+
+        let stop = StopHandle::default();
+        let server = serve(dir.path(), rig.hub.clone(), stop.clone()).unwrap();
+        let meta = std::fs::metadata(path(dir.path())).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        rig.enroll("fi-1", 1, 0x01);
+        rig.enroll("jp-1", 2, 0x02);
+        let (mut fi, mut jp) = (Node::new("fi-1", 0x01, 1), Node::new("jp-1", 0x02, 1));
+        let (fi_conn, _) = fi.connect(&rig);
+        let (mut jp_conn, _) = jp.connect(&rig);
+        let game = open_game(&rig, &fi, 1);
+        rig.hub.drain_lobby_events();
+
+        let revoke = LiveCmd::NodeRevoke { id: "fi-1".into() };
+        let said = send(dir.path(), &revoke).unwrap().unwrap();
+        assert!(said.contains("node fi-1 revoked"), "{said}");
+        assert!(said.contains("1 running node link(s) closed"), "{said}");
+        // Without a heartbeat or a certificate sync in between.
+        assert_eq!(fi_conn.inbox.forced_close(), Some(Close::Lrev));
+        assert!(rig.hub.online_node("fi-1").is_none());
+        assert!(
+            rig.hub
+                .drain_lobby_events()
+                .contains(&LobbyEvent::GameAborted {
+                    node_id: "fi-1".into(),
+                    game_uid: game,
+                })
+        );
+        let (flow, _) = jp_conn.send(heartbeat(1, vec![], vec![], 0x02));
+        assert_eq!(flow, Flow::Continue);
+
+        let unknown = LiveCmd::NodeRevoke { id: "zz".into() };
+        let error = send(dir.path(), &unknown).unwrap_err();
+        assert!(error.to_string().contains("unknown node"), "{error}");
+        let account = HostTarget::Account("alice".into());
+        let revoke = LiveCmd::HostingRevoke {
+            target: account.clone(),
+            note: None,
+        };
+        let said = send(dir.path(), &revoke).unwrap().unwrap();
+        assert!(said.contains("warning"), "{said}");
+        let said = send(dir.path(), &LiveCmd::HostingList).unwrap().unwrap();
+        assert!(said.contains("hosting\talice\t2023-11-14T22:13:20Z"), "{said}");
+        let restore = LiveCmd::HostingRestore { target: account };
+        let said = send(dir.path(), &restore).unwrap().unwrap();
+        assert!(said.contains("restored"), "{said}");
+
+        stop.request_stop();
+        server.join().unwrap();
+        assert!(!path(dir.path()).exists());
+    }
+
+    /// A revocation that lands between a node's `T-HELLO` and its registration finds no session to close.
+    #[test]
+    fn a_node_revoked_during_its_handshake_does_not_stay_linked() {
+        let rig = Rig::new();
+        rig.enroll("fi-1", 1, 0x01);
+        let node = Node::new("fi-1", 0x01, 1);
+        let mut conn = node.open(&rig);
+        let hello = hello_of(&node, |_| ());
+        let Ok(admitted) = conn.handler.admit_hello(&hello) else {
+            panic!("the node was enrolled")
+        };
+        let revoked = rig.link(|l| l.node_revoke("fi-1")).unwrap();
+        assert_eq!(rig.hub.enforce(&revoked).unwrap(), 0);
+        conn.handler.activate(&hello, admitted);
+        assert_eq!(conn.inbox.forced_close(), Some(Close::Lrev));
+        assert!(rig.hub.online_node("fi-1").is_none());
+    }
 }
 
 #[cfg(feature = "quic")]

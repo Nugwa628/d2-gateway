@@ -283,7 +283,6 @@ pub(super) fn community_spec(
     region: &str,
     label: &str,
     host_name: &str,
-    lease_duration: std::time::Duration,
 ) -> CommunityEnrollSpec {
     CommunityEnrollSpec {
         owner_identity_hash: [owner; 32],
@@ -292,7 +291,6 @@ pub(super) fn community_spec(
         region: region.to_owned(),
         label: label.to_owned(),
         max_seats: 16,
-        lease_duration,
     }
 }
 
@@ -301,9 +299,8 @@ pub(super) fn link_community_node<R: Rig>(
     owner: u8,
     fp: u8,
     boot: u8,
-    lease_duration: std::time::Duration,
 ) -> (CommunityEnrollResult, Session) {
-    let spec = community_spec(owner, fp, "us-east", "Community Node", "host", lease_duration);
+    let spec = community_spec(owner, fp, "us-east", "Community Node", "host");
     let enrolled = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
     let session = relink(rig, &enrolled.node_id, fp, boot);
     (enrolled, session)

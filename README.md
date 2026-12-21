@@ -120,6 +120,36 @@ accepting store operations on persistence failure. Stop affected game hosts
 before restarting or admitting players elsewhere. There is no automatic
 failover for live games.
 
+## Community hosts
+
+With `--link-bind`, players can host game nodes from the launcher. A node is tied to the Battle.net identity
+and realm account that enrolled it and stays enrolled until an operator revokes it. There is no expiry. Its
+heartbeat and the 30-second seat leases still detect a node that is gone.
+
+These commands work while the gateway is running. The gateway executes them itself over the owner-only
+`admin.sock` in `--link-journal-dir`, so run them as the gateway's user with the options it was started with
+(`--postgres`, `--db-*`, `--link-journal-dir`, `--link-journal-mirror`). Without a running gateway they work offline.
+
+```sh
+d2-gateway hosting revoke --account NAME --note "why"   # or --id NODE
+d2-gateway hosting restore --account NAME               # or --id NODE
+d2-gateway hosting list
+d2-gateway node revoke --id NODE
+```
+
+* `hosting revoke` is about the **player**. It blocks the realm account, its Battle.net identity and every account
+  linked to either, whether or not they ever hosted, and revokes the node they run.
+* `node revoke` is about **one node**, official or community. The identity that enrolled a community node cannot
+  enroll again either, but its realm account is not blocked.
+* `hosting restore` undoes both for a community host. The old link, session and certificate stay dead until the
+  host enrolls again by starting to host.
+
+Both revocations close the node's link at once, end its seats and take its games off the lobby. Players on it are
+disconnected and keep their last committed save. Nothing the node sends later is accepted. The seats are free for
+another node immediately, or after the startup window (at most two minutes) if the gateway has only just started.
+Every command is recorded in the authority journal and survives a restore. A gateway from before these commands
+cannot read a journal that contains one.
+
 ## Scope and trust
 
 - Use only a trusted machine and private network. The internal store endpoint
