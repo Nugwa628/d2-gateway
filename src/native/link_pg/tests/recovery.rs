@@ -241,6 +241,126 @@ scenarios!(
     the_ceiling_is_extended_when_a_sequence_runs_out,
 );
 
+fn journal_file<R: Rig>(rig: &R) -> String {
+    std::fs::read_to_string(rig.dir().join("journal.log")).unwrap()
+}
+
+/// Everything a refused restore must leave alone: the database, the journal file and its mirror.
+fn frozen(rig: &MemRig) -> (String, String, Vec<String>) {
+    let mut state = rig.backend.state.clone();
+    let mut store = crate::native::link_pg::mem::MemStore::new(&mut state);
+    let rows = crate::native::link_pg::store::LinkStore::dump(&mut store).unwrap();
+    let db = format!(
+        "{rows}\n{:?}\n{:?}\n{:?}\n{:?}",
+        state.meta, state.nodes, state.boots, state.bindings
+    );
+    (db, journal_file(rig), rig.mirror().contents())
+}
+
+/// Replace the local journal and its mirror, as an operator who supplied another one would.
+fn set_journal(rig: &MemRig, lines: &[String]) {
+    std::fs::write(
+        rig.dir().join("journal.log"),
+        format!("{}\n", lines.join("\n")),
+    )
+    .unwrap();
+    rig.mirror().replace(lines.to_vec());
+}
+
+fn refused_restore(rig: &mut MemRig, generation: i64, needle: &str) {
+    let before = frozen(rig);
+    let error = rig.restart(Some(generation)).unwrap_err();
+    assert!(error.to_string().contains(needle), "{error}");
+    assert_eq!(frozen(rig), before);
+}
+
+/// P0: a journal shorter than the backup's position, locally and off-box, refuses the restore.
+#[test]
+fn restore_refuses_a_journal_shorter_than_the_backup() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    enroll(&mut rig, "b", 2, 2);
+    assert_eq!(meta(&mut rig).journal_seq, 2);
+    let lines = rig.mirror().contents();
+    set_journal(&rig, &lines[..2]);
+    refused_restore(&mut rig, 1, "shorter");
+    // The complete journal is accepted again, and the restore proceeds.
+    set_journal(&rig, &lines);
+    rig.restart(Some(1)).unwrap();
+    assert!(node_exists(&mut rig, "b"));
+}
+
+/// P0: another journal of the same length does not hold the backup's head at its position.
+#[test]
+fn restore_refuses_a_journal_that_diverges_at_the_backups_head() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    enroll(&mut rig, "b", 2, 2);
+    let mut other = MemRig::new();
+    enroll(&mut other, "x", 1, 7);
+    enroll(&mut other, "y", 2, 8);
+    let foreign = other.mirror().contents();
+    let lines = rig.mirror().contents();
+    assert_eq!(foreign.len(), lines.len());
+    set_journal(&rig, &foreign);
+    refused_restore(&mut rig, 1, "backup's head");
+    // A longer journal that diverges below the backup's position is refused the same way.
+    enroll(&mut other, "z", 3, 9);
+    set_journal(&rig, &other.mirror().contents());
+    refused_restore(&mut rig, 1, "backup's head");
+    set_journal(&rig, &lines);
+    rig.restart(Some(1)).unwrap();
+}
+
+/// P0: an intent past the backup may or may not have applied, and nothing can say which.
+#[test]
+fn restore_refuses_an_unresolved_intent_past_the_backup() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    rig.link(|l| l.hub.fault = Some(Fault::AfterIntent));
+    let r = rig.link(|l| l.node_add(&node_spec("b", 2, 2)));
+    assert!(matches!(r, Err(TxError::Store(_))), "{r:?}");
+    assert_eq!(entries(&mut rig).last(), Some(&(Kind::Intent, 2)));
+    rig.link(|l| l.hub.fault = None);
+    // The unmirrored intent alone already refuses a restore; level the mirror to reach the rule.
+    assert!(rig.restart(Some(1)).is_err());
+    refill(&mut rig);
+    refused_restore(&mut rig, 1, "unresolved intent");
+    // A normal start still resolves it from the database, and the restore then goes ahead.
+    rig.restart(None).unwrap();
+    assert_eq!(entries(&mut rig).last(), Some(&(Kind::Abort, 2)));
+    rig.restart(Some(1)).unwrap();
+}
+
+/// P0: the backup itself proves the intent at its own position committed.
+#[test]
+fn restore_commits_the_unresolved_intent_the_backup_already_holds() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    rig.link(|l| l.hub.fault = Some(Fault::AfterCommit));
+    let r = rig.link(|l| l.node_add(&node_spec("b", 2, 2)));
+    assert!(matches!(r, Err(TxError::Store(_))), "{r:?}");
+    assert_eq!(meta(&mut rig).journal_seq, 2);
+    assert_eq!(entries(&mut rig).last(), Some(&(Kind::Intent, 2)));
+    rig.link(|l| l.hub.fault = None);
+    refill(&mut rig);
+    // The backup is at the unresolved intent but names another head: refused untouched.
+    let good = rig.backend.state.meta.journal_head.clone();
+    rig.backend.state.meta.journal_head = Some(vec![0x55; 32]);
+    refused_restore(&mut rig, 1, "backup's head");
+    rig.backend.state.meta.journal_head = good;
+    rig.restart(Some(1)).unwrap();
+    assert!(entries(&mut rig).starts_with(&[
+        (Kind::Intent, 1),
+        (Kind::Commit, 1),
+        (Kind::Intent, 2),
+        (Kind::Commit, 2),
+        (Kind::Intent, 3),
+    ]));
+    assert!(node_exists(&mut rig, "b"));
+    assert_eq!(rig.mirror().contents().len(), entries(&mut rig).len());
+}
+
 /// R6(b): authority changes made after the backup are replayed from the journal.
 #[test]
 fn restore_replays_what_the_backup_missed() {

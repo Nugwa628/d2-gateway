@@ -31,6 +31,16 @@ pub(crate) type Db = BTreeMap<Bytes, Value>;
 pub(crate) type Expiry = BTreeMap<Bytes, Instant>;
 type Result<T> = std::result::Result<T, &'static str>;
 
+/// A save hit a revision or sale counter limit: retriable by the hub, never a verdict on the game.
+pub(crate) fn counter_exhausted(error: &str) -> bool {
+    [
+        pair::REVISION_OVERFLOW,
+        roster::REVISION_OVERFLOW,
+        soj::SALE_EXHAUSTED,
+    ]
+    .contains(&error)
+}
+
 // The variant order is part of the on-disk format.
 #[derive(Clone, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub(crate) enum Value {
@@ -862,6 +872,86 @@ mod tests {
         drop(engine);
         drop(service);
         assert!(claims.try_claim(&account).is_err());
+    }
+
+    #[test]
+    fn fenced_gateway_scripts_with_foreign_keys_are_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine =
+            Engine::open(Backend::Local(dir.path().join("store")), Namespace::Legacy).unwrap();
+        run(&mut engine, &[b"SET", b"realmd:entitlements:alice", b"7"]).unwrap();
+        engine.fencing = FencingMode::Required;
+        let register = include_bytes!("realm/scripts/register.lua").as_slice();
+        let change = include_bytes!("realm/scripts/change.lua").as_slice();
+        let refused = "malformed gateway keys refused under fencing";
+        // The fenced entitlements record, or another account's keys, in any slot of either script.
+        for keys in [
+            [
+                b"realmd:entitlements:alice".as_slice(),
+                b"realmd:chars:alice",
+            ],
+            [
+                b"realmd:gateway:account:alice",
+                b"realmd:entitlements:alice",
+            ],
+            [b"realmd:gateway:account:bob", b"realmd:chars:alice"],
+        ] {
+            let cmd = [
+                b"EVAL".as_slice(),
+                register,
+                b"2",
+                keys[0],
+                keys[1],
+                b"verifier",
+            ];
+            assert_eq!(run(&mut engine, &cmd), Err(refused), "{keys:?}");
+        }
+        let valid = [
+            b"realmd:charver:alice/Hero".as_slice(),
+            b"realmd:char:alice:Hero",
+            b"realmd:charowner:hero",
+            b"realmd:chars:alice",
+            b"realmd:dirty",
+        ];
+        for slot in 0..valid.len() {
+            let mut keys = valid;
+            keys[slot] = b"realmd:entitlements:alice";
+            let mut cmd = vec![b"EVAL".as_slice(), change, b"5"];
+            cmd.extend(keys);
+            cmd.extend([b"Hero".as_slice(), b"Hero", b"10", b"image"]);
+            assert_eq!(run(&mut engine, &cmd), Err(refused), "slot {slot}");
+        }
+        // A well-formed request passes validation and then needs the PostgreSQL store's lease check.
+        let cmd = [
+            b"EVAL".as_slice(),
+            register,
+            b"2",
+            b"realmd:gateway:account:alice",
+            b"realmd:chars:alice",
+            b"verifier",
+        ];
+        assert_eq!(
+            run(&mut engine, &cmd),
+            Err("gateway fence needs the PostgreSQL store")
+        );
+        engine.fencing = FencingMode::Off;
+        assert_eq!(
+            run(&mut engine, &[b"GET", b"realmd:entitlements:alice"]),
+            Ok(Reply::Bulk(b"7".to_vec()))
+        );
+    }
+
+    #[test]
+    fn counter_limits_are_told_apart_from_other_realm_failures() {
+        for error in [
+            super::pair::REVISION_OVERFLOW,
+            super::roster::REVISION_OVERFLOW,
+            super::soj::SALE_EXHAUSTED,
+        ] {
+            assert!(counter_exhausted(error), "{error}");
+        }
+        assert!(!counter_exhausted("invalid character save length"));
+        assert!(!counter_exhausted("integer overflow"));
     }
 
     #[test]

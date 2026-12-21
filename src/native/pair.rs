@@ -143,10 +143,12 @@ fn revision(bytes: &[u8]) -> Result<i64> {
     Ok(n)
 }
 
+pub(super) const REVISION_OVERFLOW: &str = "pair revision overflow";
+
 fn successor(bytes: &[u8]) -> Result<Bytes> {
     Ok(revision(bytes)?
         .checked_add(1)
-        .ok_or("pair revision overflow")?
+        .ok_or(REVISION_OVERFLOW)?
         .to_string()
         .into_bytes())
 }

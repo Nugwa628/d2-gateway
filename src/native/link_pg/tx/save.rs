@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use super::{Ctx, Session, end_lease, nonzero, own_game, p_session, revoke_game_leases};
+use super::{
+    Ctx, Session, attached_after, attachment_ok, end_lease, nonzero, own_game, p_session,
+    revoke_game_leases,
+};
 use crate::native::{
-    FenceToken, Reply,
+    FenceToken, Reply, counter_exhausted,
     link_pg::{model::*, store::LinkStore},
 };
 
@@ -85,6 +88,8 @@ pub(crate) enum SaveOutcome {
     Duplicate(Vec<Receipt>),
     Stale,
     Rejected(RejectReason),
+    /// A realm counter is exhausted: nothing was written and the same group may be retried.
+    Busy,
 }
 
 fn first_group(prev: &Id16, seq: i64, last_seq: i64) -> bool {
@@ -121,26 +126,45 @@ fn reject_writes(
     Ok(())
 }
 
-/// T-REJECT for a group the ingest layer already knows to be invalid.
+/// A group the ingest layer already knows to be invalid, as `T-REJECT` takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RejectRequest {
+    pub incarnation: Id16,
+    pub game_uid: i64,
+    pub group_id: Id16,
+    pub payload_sha256: [u8; 32],
+    pub reason: RejectReason,
+}
+
+/// T-REJECT: the incarnation comes first, as in T-SAVE, so an old receipt is never replayed.
 pub(crate) fn t_reject(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     session: &Session,
-    game_uid: i64,
-    group_id: Id16,
-    payload: [u8; 32],
-    reason: RejectReason,
+    req: &RejectRequest,
 ) -> TxResult<SaveOutcome> {
-    if let Some(prior) = replay(s, session, &group_id, &payload)? {
+    if req.incarnation != s.meta()?.incarnation {
+        return refuse(Refusal::Lpro);
+    }
+    if let Some(prior) = replay(s, session, &req.group_id, &req.payload_sha256)? {
         return Ok(prior);
     }
     p_session(s, session)?;
-    let mut game = own_game(s, session, game_uid)?;
+    let mut game = own_game(s, session, req.game_uid)?;
     if game.state != GameState::Open {
         return Ok(SaveOutcome::Rejected(RejectReason::Terminal));
     }
-    reject_writes(s, ctx, session, &mut game, group_id, payload, 0, reason)?;
-    Ok(SaveOutcome::Rejected(reason))
+    reject_writes(
+        s,
+        ctx,
+        session,
+        &mut game,
+        req.group_id,
+        req.payload_sha256,
+        0,
+        req.reason,
+    )?;
+    Ok(SaveOutcome::Rejected(req.reason))
 }
 
 /// A stored terminal outcome is answered again, never recomputed.
@@ -166,6 +190,12 @@ fn replay(
                 .ok_or(TxError::Invalid("stored rejection without a known reason"))?,
         ),
     }))
+}
+
+/// The attachment a saved seat ends with: stored, else reported, else the first group's `mgen`.
+fn saved_attachment(lease: &Lease, seat: &SeatSave, group_mgen: i64) -> Option<i64> {
+    attached_after(lease.attached_mgen, seat.attached_mgen)
+        .or_else(|| nonzero(group_mgen).filter(|_| seat.save_seq == 1))
 }
 
 fn pair_command(lease: &Lease, seat: &SeatSave) -> Option<Vec<Bytes>> {
@@ -276,17 +306,21 @@ fn check_seats(
         if seat.stash.is_some() != lease.requires_stash {
             return Ok(Some(RejectReason::Shape));
         }
-        let reported = seat.attached_mgen;
+        if !attachment_ok(lease.attached_mgen, seat.attached_mgen, seat.is_final) {
+            return refuse(Refusal::Lpro);
+        }
         let first_save = seat.save_seq == 1;
-        if (reported != 0 && lease.attached_mgen.is_some_and(|m| m != reported))
-            || (reported > group.mgen)
-            || (seat.is_final && reported == 0 && lease.attached_mgen.is_none())
-        {
+        // An attachment after the capture cannot be in the group, whatever the seat reports.
+        if seat.attached_mgen > group.mgen || lease.attached_mgen.is_some_and(|m| m > group.mgen) {
             return Ok(Some(RejectReason::Membership));
         }
         // A seat outside the required set joined after the capture or has not saved yet.
         let required = lease.attached_mgen.is_some_and(|m| m <= group.mgen);
         if !required && !(lease.state == LeaseState::Active && first_save) {
+            return Ok(Some(RejectReason::Membership));
+        }
+        // `0` is never stored: the attachment comes from the lease, the seat or the first group.
+        if saved_attachment(lease, seat, group.mgen).is_none() {
             return Ok(Some(RejectReason::Membership));
         }
     }
@@ -405,6 +439,11 @@ pub(crate) fn t_save(
                 return Ok(SaveOutcome::Stale);
             }
             Ok(_) => return Err(TxError::Invalid("unexpected realm save reply")),
+            Err(reason) if counter_exhausted(reason) => {
+                s.rollback_to("kv")?;
+                s.rollback_to("pre")?;
+                return Ok(SaveOutcome::Busy);
+            }
             Err(_) => {
                 s.rollback_to("kv")?;
                 return reject(s, &mut game, RejectReason::Kv);
@@ -434,10 +473,7 @@ pub(crate) fn t_save(
     for seat in &group.seats {
         let mut lease = leases[&seat.lease].clone();
         lease.last_save_seq = seat.save_seq;
-        lease.attached_mgen = lease
-            .attached_mgen
-            .or(nonzero(seat.attached_mgen))
-            .or((seat.save_seq == 1).then_some(group.mgen));
+        lease.attached_mgen = saved_attachment(&lease, seat, group.mgen);
         if seat.is_final {
             lease.final_group_id = Some(group.group_id.to_vec());
             end_lease(s, ctx, &mut lease, EndState::Released)?;

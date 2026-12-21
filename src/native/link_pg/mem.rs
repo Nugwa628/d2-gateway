@@ -21,6 +21,7 @@ pub(crate) struct MemState {
     pub receipts: BTreeMap<(Id16, i64), Receipt>,
     pub bindings: BTreeMap<String, Binding>,
     pub keys: BTreeMap<i16, TicketKey>,
+    pub key_acks: BTreeMap<(String, i16), Ts>,
     pub db: Db,
 }
 
@@ -50,6 +51,7 @@ impl MemState {
             receipts: BTreeMap::new(),
             bindings: BTreeMap::new(),
             keys: BTreeMap::new(),
+            key_acks: BTreeMap::new(),
             db: Db::new(),
         }
     }
@@ -560,6 +562,26 @@ impl LinkStore for MemStore<'_> {
 
     fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()> {
         self.state.keys.insert(key.key_id, key.clone());
+        Ok(())
+    }
+
+    fn key_acked(&mut self, node_id: &str, key_id: i16) -> TxResult<bool> {
+        Ok(self
+            .state
+            .key_acks
+            .contains_key(&(node_id.to_owned(), key_id)))
+    }
+
+    fn put_key_ack(&mut self, node_id: &str, key_id: i16, at: Ts) -> TxResult<()> {
+        if !self.state.nodes.contains_key(node_id) || !self.state.keys.contains_key(&key_id) {
+            return Err(TxError::Invalid("key ack foreign key violation"));
+        }
+        self.state.key_acks.insert((node_id.to_owned(), key_id), at);
+        Ok(())
+    }
+
+    fn clear_key_acks(&mut self, node_id: &str) -> TxResult<()> {
+        self.state.key_acks.retain(|(node, _), _| node != node_id);
         Ok(())
     }
 

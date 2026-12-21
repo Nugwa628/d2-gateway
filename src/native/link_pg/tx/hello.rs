@@ -1,6 +1,6 @@
 //! T-STARTUP, T-HELLO (R1/R1′/R2/R3, §R4.3/§R5.1/§R5.3), T-SWEEP and T-GC.
 
-use super::{Ctx, Held, Local, end_lease, nonzero};
+use super::{Ctx, Held, Local, all_distinct, attached_after, attachment_ok, end_lease};
 use crate::native::link_pg::{
     journal::JournalOp,
     model::*,
@@ -137,6 +137,9 @@ pub(crate) fn t_hello(
 
     // §R5.1: a foreign lease anywhere in Held ends the Hello before any branch.
     let ids: Vec<i64> = req.held.iter().map(|h| h.lease).collect();
+    if !all_distinct(&ids) {
+        return refuse(Refusal::Lpro);
+    }
     let rows = s.leases(&ids)?;
     if rows.iter().any(|lease| lease.owner_node != req.node_id) {
         return refuse(Refusal::Lpro);
@@ -252,6 +255,7 @@ pub(crate) fn t_hello(
     s.put_node(&node)?;
 
     let verdicts = if case == HelloCase::Fresh {
+        s.clear_key_acks(&req.node_id)?;
         retire_node(s, ctx, &req.node_id)?;
         req.held
             .iter()
@@ -343,14 +347,11 @@ fn reconcile(
         }
         if matches!(held.local, Local::Attached | Local::PendingFinal) {
             // §R5.5: `0` is never stored, and a mismatch is a protocol violation.
-            let reported = held.attached_mgen;
-            if reported != 0 && lease.attached_mgen.is_some_and(|m| m != reported) {
+            let pending_final = held.local == Local::PendingFinal;
+            if !attachment_ok(lease.attached_mgen, held.attached_mgen, pending_final) {
                 return refuse(Refusal::Lpro);
             }
-            if held.local == Local::PendingFinal && reported == 0 {
-                return refuse(Refusal::Lpro);
-            }
-            lease.attached_mgen = lease.attached_mgen.or(nonzero(reported));
+            lease.attached_mgen = attached_after(lease.attached_mgen, held.attached_mgen);
         }
         lease.link_epoch = node.link_epoch;
         if held.local == Local::PendingFinal {

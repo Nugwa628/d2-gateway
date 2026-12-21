@@ -414,6 +414,19 @@ impl Chain {
             .map(|(_, e)| e)
     }
 
+    /// Is the intent at `seq` the backup's head, and did it commit (the database holding it proves a pending one)?
+    fn holds_backup_head(&self, seq: i64, head: Option<&[u8]>) -> bool {
+        if seq == 0 {
+            return head.is_none();
+        }
+        self.intents().any(|(i, entry)| {
+            entry.seq == seq
+                && head == Some(entry.hash.as_slice())
+                && (self.unresolved == Some(i)
+                    || self.resolution_of(i) == Some(Resolution::Committed))
+        })
+    }
+
     /// The conservative maximum: aborted intents count, as `setval` is not transactional.
     pub(crate) fn max_ceiling(&self, seq: Seq) -> Option<i64> {
         self.intents()
@@ -537,6 +550,10 @@ impl MemMirror {
 
     pub(crate) fn truncate(&self, len: usize) {
         self.lines.lock().unwrap().truncate(len);
+    }
+
+    pub(crate) fn replace(&self, lines: Vec<String>) {
+        *self.lines.lock().unwrap() = lines;
     }
 }
 
@@ -718,6 +735,36 @@ impl Journal {
         }
         if meta_head != head {
             return Err(invalid("database journal head does not match the journal"));
+        }
+        Ok(())
+    }
+
+    /// A restore needs the backup's own journal: identical off-box, holding its head, nothing unresolved past it.
+    pub(crate) fn check_restore(
+        &mut self,
+        meta_seq: i64,
+        meta_head: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let remote = Chain::verify(&self.mirror.lines()?)?;
+        if remote.entries.len() != self.chain.entries.len()
+            || remote.last_hash != self.chain.last_hash
+        {
+            return Err(invalid("mirror tail differs from the local journal"));
+        }
+        if self.chain.last_intent < meta_seq {
+            return Err(invalid("journal is shorter than the backup's position"));
+        }
+        if let Some(at) = self.chain.unresolved
+            && self.chain.entries[at].seq > meta_seq
+        {
+            return Err(invalid(
+                "unresolved intent after the backup: the backup cannot say whether it applied",
+            ));
+        }
+        for chain in [&self.chain, &remote] {
+            if !chain.holds_backup_head(meta_seq, meta_head) {
+                return Err(invalid("journal does not contain the backup's head entry"));
+            }
         }
         Ok(())
     }

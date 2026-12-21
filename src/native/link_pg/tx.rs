@@ -102,21 +102,39 @@ pub(crate) fn p_session(s: &mut dyn LinkStore, session: &Session) -> TxResult<No
     Ok(node)
 }
 
-/// `OWN_GAME`: the game is this node's and was opened by its current boot.
+/// `OWN_GAME` (§R5.7): the game is this node's, was opened by its current boot and is not a reservation.
 pub(crate) fn own_game(s: &mut dyn LinkStore, session: &Session, game_uid: i64) -> TxResult<Game> {
     match s.game(game_uid)? {
-        Some(game)
-            if game.node_id == session.node_id
-                && game.opened_boot.as_deref() == Some(session.boot_id.as_slice()) =>
-        {
-            Ok(game)
-        }
+        Some(game) if owns(&game, session) => Ok(game),
         _ => refuse(Refusal::Lpro),
     }
 }
 
+pub(crate) fn owns(game: &Game, session: &Session) -> bool {
+    game.node_id == session.node_id
+        && game.state != GameState::Reserved
+        && game.opened_boot.as_deref() == Some(session.boot_id.as_slice())
+}
+
+/// A list a node reports about itself names every row once.
+pub(crate) fn all_distinct<T: Ord>(items: &[T]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    items.iter().all(|item| seen.insert(item))
+}
+
 pub(crate) fn nonzero(mgen: i64) -> Option<i64> {
     (mgen != 0).then_some(mgen)
+}
+
+/// §R5.5 at every persistence site: `pending_final` reports a real value, and a stored one never changes.
+pub(crate) fn attachment_ok(stored: Option<i64>, reported: i64, pending_final: bool) -> bool {
+    !(pending_final && reported == 0)
+        && (reported == 0 || stored.is_none() || stored == Some(reported))
+}
+
+/// `attached_mgen := COALESCE(attached_mgen, NULLIF($reported, 0))`: `0` is never stored.
+pub(crate) fn attached_after(stored: Option<i64>, reported: i64) -> Option<i64> {
+    stored.or(nonzero(reported))
 }
 
 /// `identity_ref = SHA-256("d2-tickets/uh/v1\0" || user_hash)[..16]`.

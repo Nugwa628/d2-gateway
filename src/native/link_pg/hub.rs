@@ -241,13 +241,11 @@ impl Hub {
         }
 
         let wall = clock.wall();
-        // A restored database cannot say whether the crashed intent ever applied: replay it.
-        let seen = if restoring {
-            i64::MAX
-        } else {
-            meta.journal_seq
-        };
-        if let Some(recovered) = journal.recover(seen, wall)? {
+        // A restore proves the journal is the backup's own before it changes anything.
+        if restoring {
+            journal.check_restore(meta.journal_seq, meta.journal_head.as_deref())?;
+        }
+        if let Some(recovered) = journal.recover(meta.journal_seq, wall)? {
             alerts.push(format!(
                 "journal intent {} {} at startup",
                 recovered.seq,

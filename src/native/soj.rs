@@ -6,6 +6,8 @@ use sha1::{Digest, Sha1};
 
 use super::{Bytes, Db, Reply, Result, Value, blob, number, roster};
 
+pub(super) const SALE_EXHAUSTED: &str = "sale counter exhausted";
+
 #[cfg(test)]
 mod store_tests;
 
@@ -59,7 +61,7 @@ impl Head {
     }
 
     fn advance(&mut self, weight: u32, proposal: u32) -> Result<()> {
-        self.sold = self.sold.checked_add(1).ok_or("sale counter exhausted")?;
+        self.sold = self.sold.checked_add(1).ok_or(SALE_EXHAUSTED)?;
         if self.target == 0 {
             self.target = proposal;
         }
@@ -72,7 +74,7 @@ impl Head {
             self.epoch = self
                 .epoch
                 .checked_add(1 + excess / proposal)
-                .ok_or("sale counter exhausted")?;
+                .ok_or(SALE_EXHAUSTED)?;
             self.progress = excess % proposal;
             self.target = if self.progress == 0 { 0 } else { proposal };
         }
@@ -482,23 +484,17 @@ mod tests {
         let (mut db, keys, args) = seller();
         submit(&mut db, 2, u32::MAX, 1).unwrap();
         let before = db.clone();
-        assert_eq!(submit(&mut db, 3, 1, 1), Err("sale counter exhausted"));
+        assert_eq!(submit(&mut db, 3, 1, 1), Err(SALE_EXHAUSTED));
         assert_eq!(db, before);
         submit(&mut db, 3, 1, 2).unwrap();
         let before = db.clone();
-        assert_eq!(
-            sale(&mut db, &keys, &args, true),
-            Err("sale counter exhausted")
-        );
+        assert_eq!(sale(&mut db, &keys, &args, true), Err(SALE_EXHAUSTED));
         assert_eq!(db, before);
         let ledger = fields(&mut db);
         ledger.insert(b"head".to_vec(), b"4294967295:1".to_vec());
         ledger.insert(b"4294967295".to_vec(), b"1".to_vec());
         let before = db.clone();
-        assert_eq!(
-            sale(&mut db, &keys, &args, true),
-            Err("sale counter exhausted")
-        );
+        assert_eq!(sale(&mut db, &keys, &args, true), Err(SALE_EXHAUSTED));
         assert_eq!(db, before);
     }
 }

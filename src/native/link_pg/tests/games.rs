@@ -171,7 +171,8 @@ fn a_foreign_node_changes_nothing_in_another_nodes_game<R: Rig>(rig: &mut R) {
         seats: Vec::new(),
     };
     assert_eq!(refusal(rig.link(|l| l.renew(&x, &beat))), Refusal::Lpro);
-    let reject = rig.link(|l| l.reject(&x, uid, [0x42; 16], [1; 32], RejectReason::Shape));
+    let foreign = reject_req(rig, uid, [0x42; 16], [1; 32], RejectReason::Shape);
+    let reject = rig.link(|l| l.reject(&x, &foreign));
     assert_eq!(refusal(reject), Refusal::Lpro);
     // V-ISO-1: zero rows changed, and Y's game goes on to commit.
     assert_eq!(dump(rig), before);
@@ -248,10 +249,68 @@ fn close_and_abort_follow_the_seats<R: Rig>(rig: &mut R) {
         rig.link(|l| l.close_game(&a, h)).unwrap(),
         CloseOutcome::Closed
     );
-    // A node may abandon a reservation it never opened.
+}
+
+fn snapshot_entry(game_uid: i64, local_id: i32) -> SnapshotEntry {
+    SnapshotEntry {
+        game_uid,
+        local_id,
+        mgen: 1,
+        name: "game".into(),
+        password_digest: None,
+        difficulty: 2,
+        game_flags: 0x20,
+        creator_level: 30,
+        level_difference: 5,
+        max_players: 8,
+    }
+}
+
+fn a_reservation_is_not_an_owned_game<R: Rig>(rig: &mut R) {
+    let a = link_node(rig, "a", 1, 1, 1);
     let uid = reserve(rig, "a", None);
-    assert!(rig.link(|l| l.abort_game(&a, uid)).unwrap().is_empty());
+    let before = dump(rig);
+    // §R5.7: OWN_GAME requires `state <> 'reserved'`, so every game path refuses it untouched.
+    assert_eq!(refusal(rig.link(|l| l.abort_game(&a, uid))), Refusal::Lpro);
+    assert_eq!(refusal(rig.link(|l| l.close_game(&a, uid))), Refusal::Lpro);
+    let entries = [snapshot_entry(uid, 1)];
+    assert_eq!(
+        refusal(rig.link(|l| l.games_snapshot(&a, &entries))),
+        Refusal::Lpro
+    );
+    assert_eq!(dump(rig), before);
+    assert_eq!(game(rig, uid).state, GameState::Reserved);
+    // Only the sweep ends an expired reservation.
+    rig.clock().advance(secs(11));
+    rig.link(|l| l.sweep()).unwrap();
     assert_eq!(game(rig, uid).state, GameState::Aborted);
+}
+
+fn the_snapshot_refuses_games_the_session_does_not_own<R: Rig>(rig: &mut R) {
+    let a = link_node(rig, "a", 1, 1, 1);
+    let b = link_node(rig, "b", 2, 2, 2);
+    let old = open_game(rig, &a, 1);
+    let foreign = open_game(rig, &b, 1);
+    // A fresh boot of `a` retires its old game: the new boot did not open it.
+    let a2 = relink(rig, "a", 1, 3);
+    let before = dump(rig);
+    let mut wrong_node = snapshot_entry(foreign, 1);
+    wrong_node.name = "stolen".into();
+    for (session, entry) in [(&a2, snapshot_entry(old, 1)), (&a2, wrong_node)] {
+        let entries = [snapshot_entry(0, 9), entry];
+        let result = rig.link(|l| l.games_snapshot(session, &entries));
+        assert_eq!(refusal(result), Refusal::Lpro);
+    }
+    assert_eq!(dump(rig), before);
+    // A terminal game of this very boot is a verdict, and an unknown id too.
+    let own = open_game(rig, &a2, 2);
+    rig.link(|l| l.close_game(&a2, own)).unwrap();
+    let entries = [snapshot_entry(own, 2), snapshot_entry(777_777, 3)];
+    let out = rig.link(|l| l.games_snapshot(&a2, &entries)).unwrap();
+    assert_eq!(
+        out.verdicts,
+        vec![(own, GameVerdict::Abort), (777_777, GameVerdict::Abort)]
+    );
 }
 
 scenarios!(
@@ -260,4 +319,6 @@ scenarios!(
     a_foreign_node_changes_nothing_in_another_nodes_game,
     the_snapshot_keeps_updates_and_aborts,
     close_and_abort_follow_the_seats,
+    a_reservation_is_not_an_owned_game,
+    the_snapshot_refuses_games_the_session_does_not_own,
 );

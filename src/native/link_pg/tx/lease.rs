@@ -1,7 +1,8 @@
 //! Seat lifecycle: T-GRANT, T-CLAIM, T-TAKE, T-ABORT, T-RENEW and T-ENT.
 
 use super::{
-    Ctx, Local, Session, end_lease, hello::released_by_final, identity_ref, nonzero, p_session,
+    Ctx, Local, Session, all_distinct, attached_after, attachment_ok, end_lease,
+    hello::released_by_final, identity_ref, p_session,
 };
 use crate::native::{
     FenceToken, Reply,
@@ -21,6 +22,10 @@ fn realm_keys(account: &str, character: &str, mode: &str) -> [Bytes; 4] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GrantReq {
     pub node_id: String,
+    /// The generation of the node's live session, as the hub holds it for this connection.
+    pub expected_link_epoch: i64,
+    /// The active ticket key this offer will be signed with.
+    pub key_id: i16,
     /// The canonical lowercase account, as the realm keys spell it.
     pub account: String,
     /// The cased character name, as the realm keys spell it.
@@ -36,9 +41,12 @@ pub(crate) struct GrantReq {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
+    /// Unknown, revoked, not linked, or the request's session generation is not the live one.
     Node,
     Game,
     Request,
+    /// The signing key is not the active one, or the node has not acknowledged it.
+    Key,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,16 +88,30 @@ pub(crate) fn t_grant(
     {
         return Ok(GrantOutcome::Unavailable(Unavailable::Request));
     }
-    // P_GRANT: a linked node, and a game it has opened.
+    // P_GRANT (§5.4): a live session, a game open on its current boot, an acknowledged active key.
     let Some(node) = s.node(&req.node_id)? else {
         return Ok(GrantOutcome::Unavailable(Unavailable::Node));
     };
-    if node.revoked_at.is_some() || s.current_boot(&node.node_id)?.is_none() {
+    let boot = s.current_boot(&node.node_id)?;
+    let live_session = node.revoked_at.is_none()
+        && node.link_epoch > 0
+        && node.link_epoch == req.expected_link_epoch;
+    let Some(boot) = boot.filter(|_| live_session) else {
         return Ok(GrantOutcome::Unavailable(Unavailable::Node));
-    }
+    };
     match s.game(req.game_uid)? {
-        Some(game) if game.node_id == node.node_id && game.state == GameState::Open => {}
+        Some(game)
+            if game.node_id == node.node_id
+                && game.state == GameState::Open
+                && game.opened_boot.as_deref() == Some(boot.boot_id.as_slice()) => {}
         _ => return Ok(GrantOutcome::Unavailable(Unavailable::Game)),
+    }
+    let active = s
+        .ticket_keys()?
+        .iter()
+        .any(|key| key.key_id == req.key_id && key.state == KeyState::Active);
+    if !active || !s.key_acked(&node.node_id, req.key_id)? {
+        return Ok(GrantOutcome::Unavailable(Unavailable::Key));
     }
     let character_key = req.character.to_ascii_lowercase();
     let stash_scope = format!("{}:{}", req.account, req.stash_mode);
@@ -176,6 +198,35 @@ pub(crate) fn t_grant(
 
 fn stash_scope_name(scope: &str) -> String {
     stash_scope(scope)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyAckOutcome {
+    Acked,
+    /// Not a key a node can hold: unknown, retired or compromised.
+    Unusable,
+}
+
+/// T-KEYS-ACK: the node reports holding a staged, active or previous ticket key.
+pub(crate) fn t_ack_key(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    session: &Session,
+    key_id: i16,
+) -> TxResult<KeyAckOutcome> {
+    let node = p_session(s, session)?;
+    let usable = s.ticket_keys()?.iter().any(|key| {
+        key.key_id == key_id
+            && matches!(
+                key.state,
+                KeyState::Next | KeyState::Active | KeyState::Previous
+            )
+    });
+    if !usable {
+        return Ok(KeyAckOutcome::Unusable);
+    }
+    s.put_key_ack(&node.node_id, key_id, ctx.now)?;
+    Ok(KeyAckOutcome::Acked)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +446,10 @@ pub(crate) fn t_renew(
 ) -> TxResult<RenewOutcome> {
     let now = ctx.now;
     let node = p_session(s, session)?;
+    let ids: Vec<i64> = beat.seats.iter().map(|seat| seat.lease).collect();
+    if !all_distinct(&ids) {
+        return refuse(Refusal::Lpro);
+    }
     for &(game_uid, mgen) in &beat.games {
         let mut game = super::own_game(s, session, game_uid)?;
         if game.state == GameState::Open && mgen > game.membership_gen {
@@ -402,7 +457,6 @@ pub(crate) fn t_renew(
             s.put_game(&game, false)?;
         }
     }
-    let ids: Vec<i64> = beat.seats.iter().map(|seat| seat.lease).collect();
     let rows = s.leases(&ids)?;
     let mut verdicts = Vec::with_capacity(beat.seats.len());
     let mut presented = std::collections::BTreeSet::new();
@@ -439,13 +493,11 @@ pub(crate) fn t_renew(
             continue;
         }
         // §R5.5: the immutable `attached_mgen` is stored once, and `0` never.
-        let reported = seat.attached_mgen;
-        if (reported != 0 && lease.attached_mgen.is_some_and(|m| m != reported))
-            || (seat.local == Local::PendingFinal && reported == 0 && lease.attached_mgen.is_none())
-        {
+        let pending_final = seat.local == Local::PendingFinal;
+        if !attachment_ok(lease.attached_mgen, seat.attached_mgen, pending_final) {
             return refuse(Refusal::Lpro);
         }
-        lease.attached_mgen = lease.attached_mgen.or(nonzero(reported));
+        lease.attached_mgen = attached_after(lease.attached_mgen, seat.attached_mgen);
         lease.expires_at = now.plus(node.ttl());
         lease.unlisted_beats = 0;
         if seat.local == Local::PendingFinal {

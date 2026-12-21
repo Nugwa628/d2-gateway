@@ -76,6 +76,11 @@ pub(crate) trait LinkStore {
 
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>>;
     fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()>;
+    /// Has the node acknowledged holding this ticket key since its current boot began?
+    fn key_acked(&mut self, node_id: &str, key_id: i16) -> TxResult<bool>;
+    fn put_key_ack(&mut self, node_id: &str, key_id: i16, at: Ts) -> TxResult<()>;
+    /// A fresh boot has seen no keys yet.
+    fn clear_key_acks(&mut self, node_id: &str) -> TxResult<()>;
 
     fn savepoint(&mut self, name: &str) -> TxResult<()>;
     fn rollback_to(&mut self, name: &str) -> TxResult<()>;

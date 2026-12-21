@@ -283,7 +283,39 @@ fn the_committed_final_answers_after_a_generation_bump<R: Rig>(rig: &mut R) {
     );
 }
 
+fn a_lease_listed_twice_in_held_ends_the_hello_without_effect<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let lease = seat(rig, &s, g, "alice", "Iris", 1);
+    let inc = meta(rig).incarnation;
+    let before = dump(rig);
+    let node_before = rig.link(|l| l.read(|s| s.node("a"))).unwrap();
+    // An `aborting` entry would revoke the seat and the later `attached` one would keep it.
+    for entries in [
+        [
+            held(&lease, Local::Aborting, 0),
+            held(&lease, Local::Attached, 1),
+        ],
+        [
+            held(&lease, Local::Attached, 1),
+            held(&lease, Local::Aborting, 0),
+        ],
+    ] {
+        let mut req = hello_req("a", 1, 1, 9, s.generation, inc);
+        req.held = entries.to_vec();
+        assert_eq!(refused(rig, &req), Refusal::Lpro);
+    }
+    assert_eq!(dump(rig), before);
+    assert_eq!(rig.link(|l| l.read(|s| s.node("a"))).unwrap(), node_before);
+    assert_eq!(lease_state(rig, lease.lease_id), LeaseState::Active);
+}
+
+fn lease_state<R: Rig>(rig: &mut R, id: i64) -> LeaseState {
+    lease(rig, id).state
+}
+
 scenarios!(
+    a_lease_listed_twice_in_held_ends_the_hello_without_effect,
     fresh_then_resume_advances_the_generation,
     lost_welcome_on_a_fresh_boot_is_retried_with_zero_generation,
     lost_welcome_after_a_resume_keeps_every_seat,

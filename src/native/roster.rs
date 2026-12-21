@@ -98,10 +98,10 @@ fn snapshot_row(
 
 // Compare the original decimal bytes first. Only a successful mutation needs
 // the signed integer conversion and overflow check of INCR.
+pub(super) const REVISION_OVERFLOW: &str = "character revision overflow";
+
 fn next_revision(current: &[u8]) -> Result<Bytes> {
-    let next = number(current)?
-        .checked_add(1)
-        .ok_or("character revision overflow")?;
+    let next = number(current)?.checked_add(1).ok_or(REVISION_OVERFLOW)?;
     Ok(next.to_string().into_bytes())
 }
 

@@ -244,16 +244,13 @@ fn a_reject_ends_the_game_and_later_writes_find_it_terminal<R: Rig>(rig: &mut R)
     let image_before = kv(rig, "realmd:char:alice:Iris");
     let seat1 = seat_save(rig, &lease, 1, 9, false);
     // V-PG-11: the ingest layer found the group invalid.
-    let out = rig
-        .link(|l| l.reject(&s, g, [0x70; 16], [1; 32], RejectReason::Shape))
-        .unwrap();
+    let req = reject_req(rig, g, [0x70; 16], [1; 32], RejectReason::Shape);
+    let out = rig.link(|l| l.reject(&s, &req)).unwrap();
     assert_eq!(out, SaveOutcome::Rejected(RejectReason::Shape));
     assert_eq!(game_state(rig, g), GameState::Aborted);
     assert_eq!(lease_row(rig, &lease).state, LeaseState::Revoked);
     // The same group answers the same way, and any other group finds the game terminal.
-    let again = rig
-        .link(|l| l.reject(&s, g, [0x70; 16], [1; 32], RejectReason::Shape))
-        .unwrap();
+    let again = rig.link(|l| l.reject(&s, &req)).unwrap();
     assert_eq!(again, out);
     let later = group(g, 1, 1, ZERO_ID, 0x71, inc, vec![seat1]);
     assert_eq!(
@@ -269,7 +266,8 @@ fn a_reject_ends_the_game_and_later_writes_find_it_terminal<R: Rig>(rig: &mut R)
     );
     // Another node's game is never touched by a reject from here.
     let b = link_node(rig, "b", 2, 2, 2);
-    let r = rig.link(|l| l.reject(&b, g, [0x72; 16], [1; 32], RejectReason::Shape));
+    let foreign = reject_req(rig, g, [0x72; 16], [1; 32], RejectReason::Shape);
+    let r = rig.link(|l| l.reject(&b, &foreign));
     assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
 }
 
@@ -334,7 +332,8 @@ fn a_joiner_may_save_first_even_if_not_required<R: Rig>(rig: &mut R) {
     assert_eq!(receipts.len(), 2);
     assert!(receipts[0].lease_id < receipts[1].lease_id);
     assert_eq!(lease_row(rig, &b).attached_mgen, Some(1));
-    // A seat cannot claim to have attached after the capture it is saved in.
+    // A stored attachment never changes: another value is a protocol violation, nothing written.
+    let before = dump(rig);
     let mut late = next_seat(rig, &b, 2, 10, false);
     late.attached_mgen = 3;
     let again = group(
@@ -346,10 +345,118 @@ fn a_joiner_may_save_first_even_if_not_required<R: Rig>(rig: &mut R) {
         inc,
         vec![next_seat(rig, &a, 2, 10, false), late],
     );
+    let r = rig.link(|l| l.save(&s, &again));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(dump(rig), before);
+}
+
+fn the_attachment_sentinel_rules_hold_at_every_save<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let a = seat(rig, &s, g, "alice", "Iris", 1);
+    let inc = meta(rig).incarnation;
+    attach(rig, &s, &a, 1);
+    // A final group reports a real attach generation even when one is already stored.
+    let before = dump(rig);
+    let mut zero_final = next_seat(rig, &a, 1, 9, true);
+    zero_final.attached_mgen = 0;
+    let bad = group(g, 1, 1, ZERO_ID, 0x90, inc, vec![zero_final]);
+    let r = rig.link(|l| l.save(&s, &bad));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(dump(rig), before);
+
+    // A group at mgen 0 cannot attach a first-save seat: `0` is never stored.
+    let b = seat(rig, &s, g, "bob", "Bo", 2);
+    let mut joiner = next_seat(rig, &b, 1, 9, false);
+    joiner.attached_mgen = 0;
+    let zero_mgen = group(g, 0, 1, ZERO_ID, 0x91, inc, vec![joiner]);
     assert_eq!(
-        save_group(rig, &s, &again),
+        save_group(rig, &s, &zero_mgen),
         SaveOutcome::Rejected(RejectReason::Membership)
     );
+    assert_eq!(lease_row(rig, &b).attached_mgen, None);
+    assert_eq!(game_state(rig, g), GameState::Aborted);
+
+    // A first-save seat whose stored attachment is after the capture is refused even when it reports 0.
+    let h = open_game(rig, &s, 2);
+    let c = seat(rig, &s, h, "carol", "Cy", 3);
+    attach(rig, &s, &c, 5);
+    let mut first = next_seat(rig, &c, 1, 9, false);
+    first.attached_mgen = 0;
+    let late = group(h, 2, 1, ZERO_ID, 0x92, inc, vec![first]);
+    assert_eq!(
+        save_group(rig, &s, &late),
+        SaveOutcome::Rejected(RejectReason::Membership)
+    );
+    assert_eq!(lease_row(rig, &c).attached_mgen, Some(5));
+    assert_eq!(lease_row(rig, &c).last_save_seq, 0);
+}
+
+fn a_counter_overflow_is_busy_and_leaves_the_game_alone<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let lease = seat(rig, &s, g, "alice", "Iris", 1);
+    let inc = meta(rig).incarnation;
+    rig.seed(
+        b"realmd:charver:alice/Iris",
+        crate::native::Value::Blob(i64::MAX.to_string().into_bytes()),
+    );
+    let full = group(
+        g,
+        1,
+        1,
+        ZERO_ID,
+        0xA0,
+        inc,
+        vec![seat_save(rig, &lease, 1, 9, false)],
+    );
+    let before = dump(rig);
+    // §5.4 step 7: the only retriable outcome; no group row, no abort, no revocation.
+    assert_eq!(save_group(rig, &s, &full), SaveOutcome::Busy);
+    assert_eq!(dump(rig), before);
+    assert_eq!(game_state(rig, g), GameState::Open);
+    assert_eq!(lease_row(rig, &lease).state, LeaseState::Active);
+    assert!(
+        rig.link(|l| l.read(|s| s.group(&full.group_id)))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(save_group(rig, &s, &full), SaveOutcome::Busy);
+}
+
+fn a_standalone_reject_checks_the_incarnation_before_any_replay<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let lease = seat(rig, &s, g, "alice", "Iris", 1);
+    let inc = meta(rig).incarnation;
+    let first = group(
+        g,
+        1,
+        1,
+        ZERO_ID,
+        0xB0,
+        inc,
+        vec![seat_save(rig, &lease, 1, 9, false)],
+    );
+    committed(save_group(rig, &s, &first));
+    let mut old = reject_req(
+        rig,
+        g,
+        first.group_id,
+        first.payload_sha256,
+        RejectReason::Shape,
+    );
+    let before = dump(rig);
+    old.incarnation = [0xEE; 16];
+    let r = rig.link(|l| l.reject(&s, &old));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(dump(rig), before);
+    // The current incarnation still reads the stored receipts.
+    old.incarnation = inc;
+    assert!(matches!(
+        rig.link(|l| l.reject(&s, &old)).unwrap(),
+        SaveOutcome::Duplicate(_)
+    ));
 }
 
 fn seat_order_fences_and_shape_are_enforced<R: Rig>(rig: &mut R) {
@@ -565,6 +672,9 @@ scenarios!(
     a_reject_ends_the_game_and_later_writes_find_it_terminal,
     the_required_set_and_late_joiners,
     a_joiner_may_save_first_even_if_not_required,
+    the_attachment_sentinel_rules_hold_at_every_save,
+    a_counter_overflow_is_busy_and_leaves_the_game_alone,
+    a_standalone_reject_checks_the_incarnation_before_any_replay,
     seat_order_fences_and_shape_are_enforced,
     a_final_group_releases_without_a_hold,
     release_fences_touches_only_the_holder_and_sweep_only_live_rows,

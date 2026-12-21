@@ -1051,6 +1051,33 @@ impl LinkStore for PgStore<'_, '_> {
         .map(drop)
     }
 
+    fn key_acked(&mut self, node_id: &str, key_id: i16) -> TxResult<bool> {
+        Ok(!self
+            .query(
+                "SELECT 1 FROM d2link.node_key_acks WHERE node_id = $1 AND key_id = $2",
+                &params![node_id.to_owned(), key_id],
+            )?
+            .is_empty())
+    }
+
+    fn put_key_ack(&mut self, node_id: &str, key_id: i16, at: Ts) -> TxResult<()> {
+        self.exec(
+            "INSERT INTO d2link.node_key_acks (node_id, key_id, acked_at)
+             VALUES ($1, $2, d2link.from_us($3::bigint))
+             ON CONFLICT (node_id, key_id) DO UPDATE SET acked_at = EXCLUDED.acked_at",
+            &params![node_id.to_owned(), key_id, at.0],
+        )
+        .map(drop)
+    }
+
+    fn clear_key_acks(&mut self, node_id: &str) -> TxResult<()> {
+        self.exec(
+            "DELETE FROM d2link.node_key_acks WHERE node_id = $1",
+            &params![node_id.to_owned()],
+        )
+        .map(drop)
+    }
+
     fn savepoint(&mut self, name: &str) -> TxResult<()> {
         self.tx
             .batch_execute(&format!("SAVEPOINT {name}"))

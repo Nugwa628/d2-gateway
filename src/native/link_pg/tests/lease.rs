@@ -9,7 +9,7 @@ use crate::native::link_pg::{
         identity_ref,
         lease::{
             AbortOutcome, Busy, ClaimOutcome, EntOutcome, GrantOutcome, HbSeat, HbVerdict,
-            Heartbeat, TakeOutcome, Unavailable,
+            Heartbeat, KeyAckOutcome, TakeOutcome, Unavailable,
         },
     },
 };
@@ -35,7 +35,8 @@ fn grant_outcome<R: Rig>(
     rig: &mut R,
     req: &crate::native::link_pg::tx::lease::GrantReq,
 ) -> GrantOutcome {
-    rig.link(|l| l.grant(req)).unwrap()
+    let req = ready(rig, req);
+    rig.link(|l| l.grant(&req)).unwrap()
 }
 
 /// Leave the real-time startup window, in which abnormal ends hold their scopes.
@@ -481,6 +482,134 @@ fn a_final_reported_without_an_attach_generation_is_a_violation<R: Rig>(rig: &mu
     assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Active);
 }
 
+fn the_sentinel_rules_hold_even_after_the_seat_attached<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    let out = rig
+        .link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 4)])))
+        .unwrap();
+    assert_eq!(out.verdicts, vec![(seated.lease_id, HbVerdict::Renewed)]);
+    assert_eq!(lease(rig, seated.lease_id).attached_mgen, Some(4));
+    let before = dump(rig);
+    // §R5.5: a pending final reports a real value, whether or not one is already stored.
+    let r = rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::PendingFinal, 0)])));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    // The stored value never changes, and `0` is accepted from an attached seat without storing it.
+    let r = rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 5)])));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(dump(rig), before);
+    rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 0)])))
+        .unwrap();
+    assert_eq!(lease(rig, seated.lease_id).attached_mgen, Some(4));
+}
+
+fn duplicate_heartbeat_seats_are_a_protocol_violation<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    let before = dump(rig);
+    let twice = beat(vec![
+        hb(&seated, Local::Attached, 1),
+        hb(&seated, Local::PendingFinal, 1),
+    ]);
+    let r = rig.link(|l| l.renew(&s, &twice));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(dump(rig), before);
+    assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Active);
+}
+
+fn a_grant_needs_the_live_session_and_an_acknowledged_active_key<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    seed_character(rig, "bob", "Bo", 37, 2);
+    bind(rig, "alice");
+    bind(rig, "bob");
+    let live = |rig: &mut R, req: &crate::native::link_pg::tx::lease::GrantReq| {
+        let outcome = grant_outcome(rig, req);
+        assert!(
+            matches!(outcome, GrantOutcome::Granted { .. }),
+            "{outcome:?}"
+        );
+    };
+    let mut req = grant_req("a", g, "alice", "Iris", 1);
+    req.expected_link_epoch = s.generation;
+    req.key_id = 1;
+    let refused = |rig: &mut R, req: &crate::native::link_pg::tx::lease::GrantReq, why| {
+        let outcome = rig.link(|l| l.grant(req)).unwrap();
+        assert!(
+            matches!(outcome, GrantOutcome::Unavailable(u) if u == why),
+            "{outcome:?}"
+        );
+    };
+    // No such key, then a staged one, then an active one the node has not acknowledged.
+    refused(rig, &req, Unavailable::Key);
+    rig.link(|l| l.key_stage(1, &[1; 32])).unwrap();
+    refused(rig, &req, Unavailable::Key);
+    rig.link(|l| l.key_activate(1)).unwrap();
+    refused(rig, &req, Unavailable::Key);
+    assert_eq!(
+        rig.link(|l| l.ack_key(&s, 9)).unwrap(),
+        KeyAckOutcome::Unusable
+    );
+    refused(rig, &req, Unavailable::Key);
+    // An acknowledged key that is only staged is not the key to sign with.
+    rig.link(|l| l.key_stage(2, &[2; 32])).unwrap();
+    assert_eq!(
+        rig.link(|l| l.ack_key(&s, 2)).unwrap(),
+        KeyAckOutcome::Acked
+    );
+    refused(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            key_id: 2,
+            ..req.clone()
+        },
+        Unavailable::Key,
+    );
+    assert_eq!(
+        rig.link(|l| l.ack_key(&s, 1)).unwrap(),
+        KeyAckOutcome::Acked
+    );
+    // The generation must be the live session's, whatever else is right.
+    for stale in [0, s.generation - 1, s.generation + 1] {
+        refused(
+            rig,
+            &crate::native::link_pg::tx::lease::GrantReq {
+                expected_link_epoch: stale,
+                ..req.clone()
+            },
+            Unavailable::Node,
+        );
+    }
+    assert!(
+        rig.link(|l| l.read(|s| s.leases_of_game(g)))
+            .unwrap()
+            .is_empty()
+    );
+    live(rig, &req);
+    // A fresh boot starts with no acknowledged keys, and the old session can no longer ack.
+    let s2 = relink(rig, "a", 1, 2);
+    let g2 = open_game(rig, &s2, 1);
+    let mut next = grant_req("a", g2, "bob", "Bo", 2);
+    next.expected_link_epoch = s2.generation;
+    next.key_id = 1;
+    refused(rig, &next, Unavailable::Key);
+    let r = rig.link(|l| l.ack_key(&s, 1));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lsup))), "{r:?}");
+    refused(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            expected_link_epoch: s.generation,
+            ..next.clone()
+        },
+        Unavailable::Node,
+    );
+    rig.link(|l| l.ack_key(&s2, 1)).unwrap();
+    live(rig, &next);
+}
+
 fn taking_seats_get_the_hubs_state<R: Rig>(rig: &mut R) {
     let s = link_node(rig, "a", 1, 1, 1);
     let g = open_game(rig, &s, 1);
@@ -566,6 +695,9 @@ scenarios!(
     abort_ends_only_seats_that_never_attached,
     renew_answers_each_seat_by_the_stored_row,
     a_final_reported_without_an_attach_generation_is_a_violation,
+    the_sentinel_rules_hold_even_after_the_seat_attached,
+    duplicate_heartbeat_seats_are_a_protocol_violation,
+    a_grant_needs_the_live_session_and_an_acknowledged_active_key,
     taking_seats_get_the_hubs_state,
     seats_missing_from_two_heartbeats_are_revoked,
     entitlements_are_stored_for_live_seats_only,

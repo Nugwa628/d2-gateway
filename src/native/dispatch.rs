@@ -3,8 +3,9 @@
 //! The embedded store never runs supplied code.
 
 use super::{
-    Bytes, Db, Expiry, Namespace, Reply, Result, commands, fence::Access, number, pair, roster,
-    soj, stash_key,
+    Bytes, Db, Expiry, Namespace, Reply, Result, commands,
+    fence::{Access, GatewayOp},
+    number, pair, roster, soj, stash_key,
 };
 use std::{ops::Range, sync::LazyLock};
 
@@ -136,7 +137,8 @@ pub(super) fn access(cmd: &[Bytes]) -> Access {
         | b"D2PAIR.SAVE1" | b"D2PAIR.SOJ1" | b"D2PAIR.SAVE2" | b"D2PAIR.SOJ2" => Access::Write,
         b"EVAL" => match rest.first().map(Vec::as_slice) {
             Some(s) if s == script!("names") || s == script!("snapshot") => Access::Read,
-            Some(s) if s == script!("register") || s == script!("change") => Access::Gateway,
+            Some(s) if s == script!("register") => Access::Gateway(GatewayOp::Register),
+            Some(s) if s == script!("change") => Access::Gateway(GatewayOp::Change),
             Some(s)
                 if s == script!("save_character")
                     || s == SAVE_SALE.as_slice()

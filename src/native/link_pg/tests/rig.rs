@@ -28,7 +28,7 @@ use crate::native::{
             games::{OpenOutcome, ReserveOutcome, ReserveReq},
             hello::{HelloOutcome, HelloReq, Welcome},
             lease::{ClaimOutcome, GrantOutcome, GrantReq, TakeOutcome},
-            save::{SaveGroup, SeatSave, StashBlock},
+            save::{RejectReason, RejectRequest, SaveGroup, SeatSave, StashBlock},
         },
     },
     sha256::sha256,
@@ -370,6 +370,8 @@ pub(super) fn grant_req(
 ) -> GrantReq {
     GrantReq {
         node_id: node.to_owned(),
+        expected_link_epoch: 0,
+        key_id: 0,
         account: account.to_owned(),
         character: name.to_owned(),
         stash_mode: MODE.to_owned(),
@@ -381,8 +383,67 @@ pub(super) fn grant_req(
     }
 }
 
+/// The node's live session as the hub holds it, if it has one.
+pub(super) fn session_of<R: Rig>(rig: &mut R, node_id: &str) -> Option<Session> {
+    let (node, boot) = rig
+        .link(|l| l.read(|s| Ok((s.node(node_id)?, s.current_boot(node_id)?))))
+        .unwrap();
+    Some(Session {
+        node_id: node_id.to_owned(),
+        generation: node?.link_epoch,
+        boot_id: boot?.boot_id,
+    })
+}
+
+/// The active ticket key, staging and activating the first one when there is none.
+pub(super) fn active_key<R: Rig>(rig: &mut R) -> i16 {
+    let keys = rig.link(|l| l.read(|s| s.ticket_keys())).unwrap();
+    if let Some(key) = keys.iter().find(|k| k.state == KeyState::Active) {
+        return key.key_id;
+    }
+    let id = keys.iter().map(|k| k.key_id).max().unwrap_or(0) + 1;
+    rig.link(|l| l.key_stage(id, &[id as u8; 32])).unwrap();
+    rig.link(|l| l.key_activate(id)).unwrap();
+    id
+}
+
+/// Fill what a gateway holding the node's session would: its generation, and an acknowledged active key.
+pub(super) fn ready<R: Rig>(rig: &mut R, req: &GrantReq) -> GrantReq {
+    let mut req = req.clone();
+    let key_id = active_key(rig);
+    if let Some(session) = session_of(rig, &req.node_id) {
+        // A revoked node cannot acknowledge anything: its grant is refused on the session instead.
+        let _ = rig.link(|l| l.ack_key(&session, key_id));
+        if req.expected_link_epoch == 0 {
+            req.expected_link_epoch = session.generation;
+        }
+    }
+    if req.key_id == 0 {
+        req.key_id = key_id;
+    }
+    req
+}
+
+/// A `T-REJECT` request under the current incarnation.
+pub(super) fn reject_req<R: Rig>(
+    rig: &mut R,
+    game_uid: i64,
+    group_id: Id16,
+    payload: [u8; 32],
+    reason: RejectReason,
+) -> RejectRequest {
+    RejectRequest {
+        incarnation: meta(rig).incarnation,
+        game_uid,
+        group_id,
+        payload_sha256: payload,
+        reason,
+    }
+}
+
 pub(super) fn grant<R: Rig>(rig: &mut R, req: &GrantReq) -> Lease {
-    match rig.link(|l| l.grant(req)).unwrap() {
+    let req = ready(rig, req);
+    match rig.link(|l| l.grant(&req)).unwrap() {
         GrantOutcome::Granted { lease, .. } => lease,
         other => panic!("grant failed: {other:?}"),
     }

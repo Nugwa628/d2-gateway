@@ -1,6 +1,8 @@
 //! Game rows: reservation (§R4.9), the atomic open (§R5.7), close, abort and the snapshot.
 
-use super::{Ctx, Session, own_game, p_session, password_digest, revoke_game_leases};
+use super::{
+    Ctx, Session, all_distinct, own_game, owns, p_session, password_digest, revoke_game_leases,
+};
 use crate::native::link_pg::{model::*, store::LinkStore};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,10 +153,8 @@ pub(crate) fn t_game_abort(
     game_uid: i64,
 ) -> TxResult<Vec<i64>> {
     p_session(s, session)?;
-    let mut game = match s.game(game_uid)? {
-        Some(g) if g.node_id == session.node_id && g.state == GameState::Reserved => g,
-        _ => own_game(s, session, game_uid)?,
-    };
+    // An expired reservation is aborted by T-SWEEP: a reservation has no boot to own it.
+    let mut game = own_game(s, session, game_uid)?;
     if !matches!(game.state, GameState::Open | GameState::Reserved) {
         return Ok(Vec::new());
     }
@@ -199,6 +199,11 @@ pub(crate) fn t_games_snapshot(
     entries: &[SnapshotEntry],
 ) -> TxResult<SnapshotOutcome> {
     p_session(s, session)?;
+    let uids: Vec<i64> = entries.iter().map(|e| e.game_uid).collect();
+    let locals: Vec<i32> = entries.iter().map(|e| e.local_id).collect();
+    if !all_distinct(&uids) || !all_distinct(&locals) {
+        return refuse(Refusal::Lpro);
+    }
     let mut verdicts = Vec::with_capacity(entries.len());
     let mut kept = std::collections::BTreeSet::new();
     for entry in entries {
@@ -206,11 +211,11 @@ pub(crate) fn t_games_snapshot(
             verdicts.push((entry.game_uid, GameVerdict::Abort));
             continue;
         };
-        if game.node_id != session.node_id {
+        // A game this session does not own is a protocol violation, not a verdict.
+        if !owns(&game, session) {
             return refuse(Refusal::Lpro);
         }
         let agrees = game.state == GameState::Open
-            && game.opened_boot.as_deref() == Some(session.boot_id.as_slice())
             && game.local_id == Some(entry.local_id)
             && game.password_digest == entry.password_digest;
         if !agrees {

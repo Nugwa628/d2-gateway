@@ -13,9 +13,9 @@ use super::{
         hello::{self, HelloOutcome, HelloReq, SweepReport},
         lease::{
             self, AbortOutcome, ClaimOutcome, EntOutcome, GrantOutcome, GrantReq, Heartbeat,
-            RenewOutcome, TakeOutcome,
+            KeyAckOutcome, RenewOutcome, TakeOutcome,
         },
-        save::{self, RejectReason, SaveGroup, SaveOutcome},
+        save::{self, RejectRequest, SaveGroup, SaveOutcome},
     },
 };
 use crate::native::{FenceToken, GatewayFence, fence::GatewayScopes};
@@ -109,6 +109,11 @@ impl Link<'_> {
         self.run(|s, c| lease::t_grant(s, c, req))
     }
 
+    /// `KeysAck`: record that the session's node holds `key_id`, which T-GRANT then accepts.
+    pub(crate) fn ack_key(&mut self, session: &Session, key_id: i16) -> TxResult<KeyAckOutcome> {
+        self.run(|s, c| lease::t_ack_key(s, c, session, key_id))
+    }
+
     pub(crate) fn claim(
         &mut self,
         session: &Session,
@@ -175,12 +180,9 @@ impl Link<'_> {
     pub(crate) fn reject(
         &mut self,
         session: &Session,
-        game_uid: i64,
-        group_id: Id16,
-        payload: [u8; 32],
-        reason: RejectReason,
+        req: &RejectRequest,
     ) -> TxResult<SaveOutcome> {
-        self.run(|s, c| save::t_reject(s, c, session, game_uid, group_id, payload, reason))
+        self.run(|s, c| save::t_reject(s, c, session, req))
     }
 
     pub(crate) fn bind(&mut self, account_key: &str, user_hash: [u8; 32]) -> TxResult<BindOutcome> {

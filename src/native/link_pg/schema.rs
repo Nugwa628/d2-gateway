@@ -173,6 +173,13 @@ CREATE TABLE IF NOT EXISTS d2link.ticket_keys (
   state text NOT NULL CHECK (state IN ('next', 'active', 'previous', 'retired', 'compromised')),
   changed_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+CREATE TABLE IF NOT EXISTS d2link.node_key_acks (
+  node_id text NOT NULL REFERENCES d2link.nodes(node_id),
+  key_id smallint NOT NULL REFERENCES d2link.ticket_keys(key_id),
+  acked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (node_id, key_id)
+);
 "#;
 
 const FUNCTIONS: &str = r#"
