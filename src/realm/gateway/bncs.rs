@@ -4,7 +4,7 @@
 use std::{
     io, mem,
     net::SocketAddrV4,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::Receiver},
     time::Instant,
 };
 
@@ -15,7 +15,11 @@ use d2_bnet::{
     wire::{CBytes, text_bytes},
 };
 
-use super::{games, limits::Origin, lock_games};
+use super::{
+    chat, games,
+    limits::{Limits, Origin},
+    lock_games,
+};
 use crate::{
     native::link_pg::tx::admin::BindOutcome,
     realm::{store::Store, wire::valid_identity},
@@ -62,8 +66,11 @@ enum Phase<'a> {
     },
     SignedIn {
         tokens: Tokens,
+        // Drop before `account` so ChatHub unsubscribes before releasing the Tickets BNCS lease.
+        seat: chat::ChatSeat,
         account: Arc<str>,
         chat: Option<bs::EnterChat>,
+        outbox: Receiver<Server>,
         identity: Option<VerifiedIdentity>,
     },
     /// The connection is closing; nothing more is accepted.
@@ -102,16 +109,25 @@ struct AddrVerdicts {
 pub(super) struct Session<'a> {
     phase: Phase<'a>,
     origin: Option<Origin>,
+    limits: Arc<Limits>,
+    chat: chat::ChatHub,
     verdicts: AddrVerdicts,
     // Set when the realm requires a verified Battle.net identity after the password.
     identity: Option<IdentityGate<'a>>,
 }
 
 impl<'a> Session<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new() -> Self {
+        Self::with_runtime(Arc::default(), chat::ChatHub::default())
+    }
+
+    pub(super) fn with_runtime(limits: Arc<Limits>, chat: chat::ChatHub) -> Self {
         Self {
             phase: Phase::Connected,
             origin: None,
+            limits,
+            chat,
             verdicts: AddrVerdicts::default(),
             identity: None,
         }
@@ -126,10 +142,26 @@ impl<'a> Session<'a> {
 
     /// A session on a QUIC connection: tickets bind to its `ConnId` and requests are rate limited.
     pub(super) fn quic(origin: Origin) -> Self {
+        let limits = origin.limits.clone();
         Self {
             origin: Some(origin),
-            ..Self::new()
+            ..Self::with_runtime(limits, chat::ChatHub::default())
         }
+    }
+
+    pub(super) fn with_chat(self, chat: chat::ChatHub) -> Self {
+        Self { chat, ..self }
+    }
+
+    pub(super) fn drain_outbox(&mut self) -> Vec<Server> {
+        let Phase::SignedIn { outbox, .. } = &self.phase else {
+            return Vec::new();
+        };
+        let mut messages = Vec::new();
+        while let Ok(message) = outbox.try_recv() {
+            messages.push(message);
+        }
+        messages
     }
 
     fn allow_logon(&mut self, account: &str) -> bool {
@@ -229,10 +261,13 @@ impl<'a> Session<'a> {
     /// Admits a password logon: straight to the realm, or to the 0xE6 challenge when an identity is required.
     fn sign_in(&mut self, tokens: Tokens, account: Arc<str>) -> io::Result<Vec<Server>> {
         let Some(gate) = &self.identity else {
+            let (seat, outbox) = self.chat.register(&account);
             self.phase = Phase::SignedIn {
                 tokens,
                 account,
                 chat: None,
+                seat,
+                outbox,
                 identity: None,
             };
             return Ok(Vec::new());
@@ -282,10 +317,13 @@ impl<'a> Session<'a> {
         if bound == BindOutcome::BoundToAnother {
             return Ok(Step::refusal(RealmIdentityResult::BoundToAnotherIdentity));
         }
+        let (seat, outbox) = self.chat.register(&account);
         self.phase = Phase::SignedIn {
             tokens,
             account,
             chat: None,
+            seat,
+            outbox,
             identity: Some(verified),
         };
         Ok(Step::replies(vec![
@@ -464,22 +502,13 @@ impl<'a> Session<'a> {
                 *chat = None;
                 return Ok(Vec::new());
             }
-            (SignedIn { account, .. }, Client::ChatCommand(_)) => {
-                let limited = self
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| !origin.limits.chat(account));
-                return Ok(limited
-                    .then(|| {
-                        bs::ChatEvent {
-                            event_id: bs::chat_event::ERROR,
-                            text: CBytes(b"You are sending messages too quickly.".to_vec()),
-                            ..Default::default()
-                        }
-                        .into()
-                    })
-                    .into_iter()
-                    .collect());
+            (SignedIn { account, seat, .. }, Client::ChatCommand(request)) => {
+                if !self.limits.chat(account) {
+                    return Ok(vec![chat::error_event(
+                        "You are sending messages too quickly.",
+                    )]);
+                }
+                return chat::handle_command(&self.chat, seat.id(), account, &request.text);
             }
             // A game ending leaves the account signed in for the next MCP handoff.
             (SignedIn { .. }, Client::LeaveGame(_) | Client::Other { .. }) => {

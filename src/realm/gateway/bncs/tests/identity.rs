@@ -129,7 +129,13 @@ fn a_proof_bound_to_this_connection_binds_the_account_and_unlocks_the_realm() {
     let mut lobby =
         crate::realm::gateway::mcp::Session::new(crate::realm::gateway::roster::Profile::Legacy);
     let replies = lobby
-        .handle(startup.into(), &mut peer.store, &peer.tickets, &peer.games)
+        .handle(
+            startup.into(),
+            &mut peer.store,
+            &peer.tickets,
+            &peer.games,
+            &chat::ChatHub::default(),
+        )
         .unwrap();
     let [McpServer::Startup(started)] = &replies[..] else {
         panic!()

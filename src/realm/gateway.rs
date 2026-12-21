@@ -3,6 +3,9 @@
 
 mod bncs;
 pub(crate) mod characters;
+mod chat;
+#[cfg(test)]
+mod chat_tests;
 mod games;
 #[cfg(test)]
 mod identity_tests;
@@ -164,8 +167,8 @@ struct Gateway {
     mcp: SocketAddrV4,
     tickets: bncs::Tickets,
     games: Mutex<games::Games>,
-    #[cfg_attr(not(feature = "quic"), allow(dead_code))]
     limits: Arc<limits::Limits>,
+    chat: chat::ChatHub,
     // Some under a required Battle.net identity: every logon then proves it on its own connection.
     identity: Option<Arc<bncs::IdentityVerifier>>,
     // The `d2link` store that holds the account bindings.
@@ -244,12 +247,16 @@ impl Gateway {
         origin: Option<limits::Origin>,
     ) -> io::Result<()> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let read_timeout = match protocol {
+            Protocol::Bncs => Duration::from_millis(50),
+            Protocol::Mcp => Duration::from_millis(250),
+        };
+        stream.set_read_timeout(Some(read_timeout))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut store = Store::for_namespace(self.store_addr, self.namespace);
         let mut bncs = match &origin {
-            Some(origin) => bncs::Session::quic(origin.clone()),
-            None => bncs::Session::new(),
+            Some(origin) => bncs::Session::quic(origin.clone()).with_chat(self.chat.clone()),
+            None => bncs::Session::with_runtime(self.limits.clone(), self.chat.clone()),
         };
         if let Some(verifier) = self.identity.as_deref() {
             bncs = bncs.requiring_identity(bncs::IdentityGate {
@@ -289,11 +296,15 @@ impl Gateway {
                 ));
             }
             // An idle connection that skipped its identity proof ends at the deadline.
-            if matches!(protocol, Protocol::Bncs)
-                && let Some(step) = bncs.expire()
-            {
-                write_bncs(stream, step.replies)?;
-                return Ok(());
+            if matches!(protocol, Protocol::Bncs) {
+                if let Some(step) = bncs.expire() {
+                    write_bncs(stream, step.replies)?;
+                    return Ok(());
+                }
+                let outbox = bncs.drain_outbox();
+                if !outbox.is_empty() {
+                    write_bncs(stream, outbox)?;
+                }
             }
             let size = match stream.read(&mut block) {
                 Ok(0) => break,
@@ -344,10 +355,16 @@ impl Gateway {
                         if step.close {
                             return Ok(());
                         }
+                        let outbox = bncs.drain_outbox();
+                        if !outbox.is_empty() {
+                            write_bncs(stream, outbox)?;
+                        }
                     }
                     Protocol::Mcp => {
                         let request = McpClient::decode(frame.id, frame.body).map_err(malformed)?;
-                        for reply in mcp.handle(request, &mut store, &self.tickets, &self.games)? {
+                        for reply in
+                            mcp.handle(request, &mut store, &self.tickets, &self.games, &self.chat)?
+                        {
                             let body = reply.encode_body().map_err(malformed)?;
                             stream.write_all(&mcp_frame(reply.id(), &body).map_err(malformed)?)?;
                         }
@@ -488,6 +505,7 @@ impl Serving {
                 .requiring_identity(identity.verifier.is_some()),
             games: Mutex::new(games),
             limits: Arc::default(),
+            chat: chat::ChatHub::default(),
             identity: identity.verifier,
             link: identity.link,
             stop,
