@@ -1,6 +1,11 @@
 //! The link hub over the in-memory `d2link` store: every frame handler, the isolation gates and the admin command line.
 
-use std::{ffi::OsString, thread, time::Duration};
+use std::{
+    ffi::OsString,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 
 use d2_link::{
     SaveGroup as WireGroup,
@@ -16,9 +21,11 @@ use d2_save::offline_import::sha256::sha256;
 use super::{
     Close, Flow, Handler, HubConfig, LobbyEvent, Outbound,
     cli::{self, AdminCmd},
-    keys::Keys,
+    keys::{self, Keys},
+    session::{HelloGate, PromoteError},
 };
 use crate::native::link_pg::{
+    TxError,
     model::{GameState, Lease, LeaseState},
     tx::lease::{GrantOutcome, GrantReq},
 };
@@ -1029,6 +1036,8 @@ fn a_configured_manifest_refuses_a_hello_and_a_take_that_present_another() {
         expected_manifest: Some([7; 32]),
         ..HubConfig::default()
     });
+    assert_eq!(rig.hub.manifest_digest(), [7; 32]);
+    assert_eq!(Rig::new().hub.manifest_digest(), [0; 32]);
     rig.enroll("node-a", 3, 0x11);
     let node = Node::new("node-a", 0x11, 1);
     let mut wrong = node.open(&rig);
@@ -1340,6 +1349,8 @@ const DB: &[&str] = &[
     "realm",
     "--link-journal-dir",
     "journal",
+    "--link-journal-mirror",
+    "mirror",
 ];
 
 fn with_db(args: &[&str]) -> Vec<String> {
@@ -1540,19 +1551,25 @@ fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
     assert!(!leaked.to_string().contains("fixture"));
 }
 
+fn parse_link(
+    args: &[&str],
+    rotw: bool,
+) -> Result<Option<cli::LinkServe>, Box<dyn std::error::Error>> {
+    let mut link = cli::LinkArgs::default();
+    let mut it = args.iter().map(OsString::from);
+    while let Some(flag) = it.next() {
+        let name = flag.into_string().unwrap();
+        let mut raw = || it.next().ok_or_else(|| "missing value".to_owned());
+        assert!(link.flag(&name, &mut raw)?, "{name}");
+    }
+    link.finish(true, true, rotw)
+}
+
+const MANIFEST: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
 #[test]
 fn link_flags_need_link_mode_and_its_prerequisites() {
-    use cli::LinkArgs;
-    let parse = |args: &[&str]| -> Result<Option<cli::LinkServe>, Box<dyn std::error::Error>> {
-        let mut link = LinkArgs::default();
-        let mut it = args.iter().map(OsString::from);
-        while let Some(flag) = it.next() {
-            let name = flag.into_string().unwrap();
-            let mut raw = || it.next().ok_or_else(|| "missing value".to_owned());
-            assert!(link.flag(&name, &mut raw)?, "{name}");
-        }
-        link.finish(true, true)
-    };
+    let parse = |args: &[&str]| parse_link(args, true);
     assert!(parse(&[]).unwrap().is_none());
     // Account bindings live in the d2link store, which only link mode opens.
     assert!(parse(&["--require-identity"]).is_err());
@@ -1560,16 +1577,29 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
         &["--link-journal-dir", "j"][..],
         &["--ticket-key-dir", "k"],
         &["--link-journal-mirror", "m"],
+        &["--manifest-sha256", MANIFEST],
+        &["--data-hash", MANIFEST],
+        &["--edition-mask", "3"],
         &["--restore-recovery", "--restore-generation", "2"],
     ] {
         assert!(parse(orphan).is_err(), "{orphan:?}");
     }
     #[cfg(feature = "quic")]
     {
-        let ok = parse(&["--link-bind", "[::]:6114", "--link-journal-dir", "j"]).unwrap();
-        let serve = ok.unwrap();
+        let base = [
+            "--link-bind",
+            "[::]:6114",
+            "--link-journal-dir",
+            "j",
+            "--link-journal-mirror",
+            "m",
+            "--manifest-sha256",
+            MANIFEST,
+        ];
+        let serve = parse(&base).unwrap().unwrap();
         assert_eq!(serve.bind.to_string(), "[::]:6114");
         assert_eq!(serve.restore_generation, None);
+        assert_eq!(serve.journal_mirror, std::path::PathBuf::from("m"));
         let restore = parse(&[
             "--link-bind",
             "127.0.0.1:6114",
@@ -1577,6 +1607,8 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
             "j",
             "--link-journal-mirror",
             "m",
+            "--manifest-sha256",
+            MANIFEST,
             "--ticket-key-dir",
             "k",
             "--restore-recovery",
@@ -1594,6 +1626,10 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
                 "127.0.0.1:6114",
                 "--link-journal-dir",
                 "j",
+                "--link-journal-mirror",
+                "m",
+                "--manifest-sha256",
+                MANIFEST,
                 "--restore-recovery",
             ],
             &[
@@ -1601,13 +1637,17 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
                 "127.0.0.1:6114",
                 "--link-journal-dir",
                 "j",
+                "--link-journal-mirror",
+                "m",
+                "--manifest-sha256",
+                MANIFEST,
                 "--restore-generation",
                 "3",
             ],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
-        let mut link = LinkArgs::default();
+        let mut link = cli::LinkArgs::default();
         let mut once = ["127.0.0.1:1", "127.0.0.1:2"]
             .into_iter()
             .map(OsString::from);
@@ -1619,7 +1659,661 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
         );
     }
     #[cfg(not(feature = "quic"))]
-    assert!(parse(&["--link-bind", "127.0.0.1:6114", "--link-journal-dir", "j"]).is_err());
+    assert!(
+        parse(&[
+            "--link-bind",
+            "127.0.0.1:6114",
+            "--link-journal-dir",
+            "j",
+            "--link-journal-mirror",
+            "m",
+            "--manifest-sha256",
+            MANIFEST,
+        ])
+        .is_err()
+    );
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn link_mode_needs_an_independent_mirror_and_the_realm_manifest() {
+    let base = |extra: &[&str]| {
+        let mut args = vec!["--link-bind", "127.0.0.1:6114", "--link-journal-dir", "j"];
+        args.extend_from_slice(extra);
+        parse_link(&args, true)
+    };
+    // A. No mirror at all: the journal could silently lose its tail.
+    assert!(base(&["--manifest-sha256", MANIFEST]).is_err());
+    // B. The mirror is the journal's own directory, spelled any way.
+    for same in ["j", "./j", "j/", "j/../j", "k/../j"] {
+        let error = base(&["--link-journal-mirror", same, "--manifest-sha256", MANIFEST])
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("different directory"),
+            "{same}: {error}"
+        );
+    }
+    // Symlinks to the journal directory are the same directory too.
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.path().join("alias")).unwrap();
+    let (real, alias) = (real.to_str().unwrap(), root.path().join("alias"));
+    let aliased = parse_link(
+        &[
+            "--link-bind",
+            "127.0.0.1:6114",
+            "--link-journal-dir",
+            real,
+            "--link-journal-mirror",
+            alias.to_str().unwrap(),
+            "--manifest-sha256",
+            MANIFEST,
+        ],
+        true,
+    );
+    assert!(aliased.is_err());
+    // C. Link mode never signs tickets with an unset manifest.
+    assert!(base(&["--link-journal-mirror", "m"]).is_err());
+    assert!(base(&["--link-journal-mirror", "m", "--manifest-sha256", "xyz"]).is_err());
+    let serve = base(&["--link-journal-mirror", "m", "--manifest-sha256", MANIFEST])
+        .unwrap()
+        .unwrap();
+    assert_eq!(serve.manifest, [0x5a; 32]);
+    let config = serve.hub_config();
+    assert_eq!(config.expected_manifest, Some([0x5a; 32]));
+    assert_eq!(config.expected_data_hash, None);
+    assert_eq!(config.supported_editions, 0b111);
+    assert_eq!(config.expected_protocol, 1);
+    // The editions follow --no-rotw unless named, and a mask never exceeds them.
+    let full = ["--link-journal-mirror", "m", "--manifest-sha256", MANIFEST];
+    let no_rotw = |extra: &[&str]| {
+        let mut args = vec!["--link-bind", "127.0.0.1:6114", "--link-journal-dir", "j"];
+        args.extend_from_slice(&full);
+        args.extend_from_slice(extra);
+        parse_link(&args, false)
+    };
+    assert_eq!(
+        no_rotw(&[])
+            .unwrap()
+            .unwrap()
+            .hub_config()
+            .supported_editions,
+        0b011
+    );
+    assert!(no_rotw(&["--edition-mask", "0b100"]).is_err());
+    assert_eq!(
+        no_rotw(&["--edition-mask", "0b010"])
+            .unwrap()
+            .unwrap()
+            .editions,
+        0b010
+    );
+    let data = "11".repeat(32);
+    let named = base(&[
+        "--link-journal-mirror",
+        "m",
+        "--manifest-sha256",
+        MANIFEST,
+        "--data-hash",
+        data.as_str(),
+        "--edition-mask",
+        "0x3",
+    ])
+    .unwrap()
+    .unwrap()
+    .hub_config();
+    assert_eq!(named.expected_data_hash, Some([0x11; 32]));
+    assert_eq!(named.supported_editions, 0b011);
+    for bad in ["0", "8", "0b1000", "x", "65536"] {
+        let rejected = base(&[
+            "--link-journal-mirror",
+            "m",
+            "--manifest-sha256",
+            MANIFEST,
+            "--edition-mask",
+            bad,
+        ]);
+        assert!(rejected.is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn admin_commands_need_an_independent_journal_mirror() {
+    let revoke = ["node", "revoke", "--id", "a"];
+    let db = [
+        "--postgres",
+        "--db-host",
+        "h",
+        "--db-user",
+        "u",
+        "--db-name",
+        "n",
+    ];
+    let with = |journal: &[&str]| {
+        let mut args = revoke.to_vec();
+        args.extend_from_slice(&db);
+        args.extend_from_slice(journal);
+        admin(&args)
+    };
+    assert!(with(&["--link-journal-dir", "j"]).is_err(), "no mirror");
+    assert!(with(&["--link-journal-mirror", "m"]).is_err(), "no journal");
+    for same in ["j", "./j", "j/../j"] {
+        let error = with(&["--link-journal-dir", "j", "--link-journal-mirror", same])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("different directory"), "{same}");
+    }
+    let job = with(&["--link-journal-dir", "j", "--link-journal-mirror", "m"]).unwrap();
+    assert_eq!(job.journal_mirror, std::path::PathBuf::from("m"));
+}
+
+#[test]
+fn a_mirror_missing_the_journal_tail_fails_recovery_instead_of_being_taken_for_current() {
+    use crate::native::link_pg::{MemBackend, hub::Hub, mem::MemState};
+    let (journal, mirror) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mirror_log = mirror.path().join("mirror.log");
+    let start = |backend: &mut MemBackend, restore: Option<i64>| {
+        Hub::start(
+            backend,
+            cli::settings(journal.path(), mirror.path(), restore).unwrap(),
+        )
+    };
+    let mut backend = MemBackend {
+        state: MemState::new(crate::native::Namespace::Native34, [9; 16]),
+    };
+    let mut hub = start(&mut backend, None).unwrap();
+    for (id, fp) in [("n1", 1u8), ("n2", 2), ("n3", 3), ("n4", 4)] {
+        let spec = crate::native::link_pg::tx::admin::NodeSpec {
+            node_id: id.into(),
+            gsid: i32::from(fp),
+            tier: 1,
+            max_seats: 8,
+            lease_ttl_ms: 30_000,
+            fingerprint: [fp; 32],
+        };
+        crate::native::link_pg::link::Link {
+            hub: &mut hub,
+            backend: &mut backend,
+        }
+        .node_add(&spec)
+        .unwrap();
+    }
+    drop(hub);
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+    let local = read(&journal.path().join("journal.log"));
+    // The mirror holds every entry, in its own directory and file.
+    assert_eq!(read(&mirror_log), local);
+    let lines: Vec<&str> = local.lines().collect();
+
+    // Losing the mirror's last entry is caught when a restore demands identical tails.
+    let cut = |lines: &[&str], keep: usize| {
+        let mut text = lines[..keep].join("\n");
+        text.push('\n');
+        std::fs::write(&mirror_log, text).unwrap();
+    };
+    cut(&lines, lines.len() - 1);
+    let error = start(&mut backend, Some(2))
+        .err()
+        .expect("a restore must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("mirror is missing the journal tail"),
+        "{error}"
+    );
+    // A normal start only catches up a mirror that lags by the last operation.
+    start(&mut backend, None).unwrap();
+    let local = read(&journal.path().join("journal.log"));
+    assert_eq!(read(&mirror_log), local);
+    let lines: Vec<&str> = local.lines().collect();
+
+    // A mirror that lost more than that, or all of it, is no copy at all.
+    cut(&lines, lines.len() - 4);
+    assert!(start(&mut backend, None).is_err());
+    std::fs::remove_file(&mirror_log).unwrap();
+    assert!(start(&mut backend, None).is_err());
+    // The local journal truncated while the mirror keeps its tail is an ahead-of-local mirror.
+    std::fs::write(&mirror_log, &local).unwrap();
+    let mut shorter = lines[..lines.len() - 1].join("\n");
+    shorter.push('\n');
+    std::fs::write(journal.path().join("journal.log"), shorter).unwrap();
+    assert!(start(&mut backend, None).is_err());
+}
+
+// ---- compatibility, generations and the handshake deadline -------------------------------------------------------
+
+fn connected(rig: &Rig, node: &str, generation: i64) -> bool {
+    rig.hub
+        .link()
+        .with_mem(|hub, _| hub.is_connected(node, generation))
+        .unwrap()
+}
+
+/// Everything a `Hello` writes: the meta row, the nodes and the boots.
+fn hello_state(rig: &Rig) -> String {
+    rig.hub
+        .link()
+        .with_mem(|_, backend| {
+            let state = &backend.state;
+            format!("{:?}|{:?}|{:?}", state.meta, state.nodes, state.boots)
+        })
+        .unwrap()
+}
+
+fn hello_of(node: &Node, edit: impl FnOnce(&mut ctl::Hello)) -> ctl::Hello {
+    let ControlFrame::Hello(mut hello) = node.hello(0, 9, 4, Vec::new()) else {
+        unreachable!()
+    };
+    edit(&mut hello);
+    hello
+}
+
+#[test]
+fn an_incompatible_hello_is_refused_before_t_hello_and_changes_nothing() {
+    let rig = Rig::with(HubConfig {
+        expected_data_hash: Some([3; 32]),
+        expected_manifest: Some([7; 32]),
+        supported_editions: 0b011,
+        ..HubConfig::default()
+    });
+    rig.enroll("node-a", 3, 0x11);
+    let node = Node::new("node-a", 0x11, 1);
+    let good = |hello: &mut ctl::Hello| {
+        hello.data_hash = [3; 32];
+        hello.manifest = [7; 32];
+        hello.edition_mask = 0b001;
+    };
+    type Spoil = fn(&mut ctl::Hello);
+    let spoiled: [(&str, Spoil); 6] = [
+        ("version", |h| h.version = 2),
+        ("protocol", |h| h.protocol = 2),
+        ("data hash", |h| h.data_hash = [4; 32]),
+        ("manifest", |h| h.manifest = [8; 32]),
+        ("no edition", |h| h.edition_mask = 0),
+        ("an edition the realm does not serve", |h| {
+            h.edition_mask = 0b100
+        }),
+    ];
+    let before = hello_state(&rig);
+    for (what, spoil) in spoiled {
+        let mut conn = node.open(&rig);
+        let hello = hello_of(&node, |h| {
+            good(h);
+            spoil(h);
+        });
+        assert_eq!(
+            conn.handler.on_frame(ControlFrame::Hello(hello)),
+            Flow::Close(Close::Lref),
+            "{what}"
+        );
+        let out = conn.inbox.drain();
+        let r = refused(&frames(out.clone()));
+        assert_eq!(
+            (r.hello_nonce, r.attempt_no, r.code),
+            ([9; 16], 4, code(Close::Lref)),
+            "{what}"
+        );
+        assert_eq!(out.last(), Some(&Outbound::Close(Close::Lref)), "{what}");
+        assert_eq!(
+            hello_state(&rig),
+            before,
+            "{what}: T-HELLO must not have run"
+        );
+        assert!(rig.hub.online_nodes().is_empty());
+        assert!(conn.handler.live().is_none());
+    }
+    // One shared edition is enough, and the matching terms are welcomed.
+    let mut conn = node.open(&rig);
+    let hello = hello_of(&node, |h| {
+        good(h);
+        h.edition_mask = 0b110 | 0b010;
+    });
+    assert_eq!(
+        conn.handler.on_frame(ControlFrame::Hello(hello)),
+        Flow::Continue
+    );
+    assert_ne!(hello_state(&rig), before);
+}
+
+#[test]
+fn a_hello_that_committed_earlier_never_displaces_a_newer_generation() {
+    let rig = Rig::new();
+    rig.enroll("fi-1", 3, 0x11);
+    let node = Node::new("fi-1", 0x11, 1);
+    // G commits its T-HELLO and stops before it registers.
+    let mut slow = node.open(&rig);
+    let slow_hello = hello_of(&node, |_| ());
+    let Ok(admitted) = slow.handler.admit_hello(&slow_hello) else {
+        panic!("the hello is admitted")
+    };
+    let g = admitted.generation();
+    assert!(connected(&rig, "fi-1", g));
+    // G+1, a newer boot of the node, commits and registers meanwhile.
+    rig.secs(11);
+    let mut newer = Node::new("fi-1", 0x11, 2);
+    let (mut fast, w) = newer.connect(&rig);
+    assert_eq!(i64::try_from(w.gen_).unwrap(), g + 1);
+    // G wakes up: it is refused with LSUP, gets no Welcome or promotion, and G+1 is left alone.
+    assert_eq!(
+        slow.handler.activate(&slow_hello, admitted),
+        Flow::Close(Close::Lsup)
+    );
+    let out = slow.inbox.drain();
+    assert_eq!(refused(&frames(out.clone())).code, code(Close::Lsup));
+    assert!(!out.contains(&Outbound::Promote));
+    assert!(
+        frames(out)
+            .iter()
+            .all(|f| !matches!(f, ControlFrame::Welcome(_)))
+    );
+    assert!(slow.handler.live().is_none());
+    assert_eq!(fast.inbox.forced_close(), None);
+    assert!(
+        fast.inbox.drain().is_empty(),
+        "nothing is sent to the newer session"
+    );
+    assert_eq!(rig.hub.online_nodes()[0].generation, g + 1);
+    assert!(connected(&rig, "fi-1", g + 1));
+    assert!(rig.hub.drain_lobby_events().is_empty());
+    // The newer session still serves its node.
+    let (flow, _) = fast.send(heartbeat(1, vec![], vec![], 0x11));
+    assert_eq!(flow, Flow::Continue);
+}
+
+#[test]
+fn a_failure_after_t_hello_releases_the_connected_guard() {
+    let rig = Rig::new();
+    rig.enroll("fi-1", 3, 0x11);
+    let node = Node::new("fi-1", 0x11, 1);
+    // Nothing after the commit ever runs: the guard goes with the admission.
+    let mut dropped = node.open(&rig);
+    let Ok(admitted) = dropped.handler.admit_hello(&hello_of(&node, |_| ())) else {
+        panic!("the hello is admitted")
+    };
+    let g = admitted.generation();
+    assert!(connected(&rig, "fi-1", g));
+    drop(admitted);
+    assert!(!connected(&rig, "fi-1", g));
+    // The handshake deadline passes between T-HELLO and the Welcome: refused, no Welcome, guard released.
+    rig.secs(11);
+    let node = Node::new("fi-1", 0x11, 2);
+    let (mut late, inbox) =
+        Handler::with_deadline(rig.hub.clone(), Some([0x11; 32]), Instant::now());
+    let hello = hello_of(&node, |_| ());
+    let Ok(admitted) = late.admit_hello(&hello) else {
+        panic!("the hello is admitted")
+    };
+    let g = admitted.generation();
+    assert!(connected(&rig, "fi-1", g));
+    assert_eq!(late.activate(&hello, admitted), Flow::Close(Close::Lpro));
+    let out = inbox.drain();
+    assert_eq!(refused(&frames(out.clone())).code, code(Close::Lpro));
+    assert!(!out.contains(&Outbound::Promote));
+    assert!(
+        frames(out)
+            .iter()
+            .all(|f| !matches!(f, ControlFrame::Welcome(_)))
+    );
+    assert!(!connected(&rig, "fi-1", g));
+    assert!(rig.hub.online_nodes().is_empty());
+    // The node comes back cleanly afterwards.
+    rig.secs(11);
+    let mut node = Node::new("fi-1", 0x11, 3);
+    let (_conn, w) = node.connect(&rig);
+    assert_eq!(i64::try_from(w.gen_).unwrap(), g + 1);
+    assert!(connected(&rig, "fi-1", g + 1));
+}
+
+#[test]
+fn the_hello_gate_promotes_only_before_its_one_absolute_deadline() {
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(5);
+    let runs = Arc::new(Mutex::new(0));
+    let promote = || {
+        let runs = Arc::clone(&runs);
+        move || {
+            *runs.lock().unwrap() += 1;
+            Ok(())
+        }
+    };
+    let gate = HelloGate::new(deadline);
+    assert!(gate.admits_at(t0 + Duration::from_secs(4)));
+    assert!(
+        gate.promote_at(t0 + Duration::from_secs(4), promote())
+            .is_ok()
+    );
+    assert!(gate.promoted());
+    // Promoted stays promoted, and the connection can no longer be expired.
+    assert!(
+        gate.promote_at(deadline + Duration::from_secs(9), promote())
+            .is_ok()
+    );
+    assert!(gate.admits_at(deadline + Duration::from_secs(9)));
+    assert!(!gate.expire());
+    assert_eq!(*runs.lock().unwrap(), 1);
+
+    // At the deadline itself the connection is out of time: the promotion never runs.
+    let gate = HelloGate::new(deadline);
+    assert!(matches!(
+        gate.promote_at(deadline, promote()),
+        Err(PromoteError::Expired)
+    ));
+    assert!(gate.expired());
+    assert!(matches!(
+        gate.promote_at(t0, promote()),
+        Err(PromoteError::Expired)
+    ));
+    assert!(!gate.admits_at(t0));
+    assert_eq!(*runs.lock().unwrap(), 1, "an expired gate never promotes");
+
+    // Welcome is refused the moment time is up, even before anyone tried to promote.
+    let gate = HelloGate::new(deadline);
+    assert!(!gate.admits_at(deadline));
+    assert!(gate.expired());
+    let gate = HelloGate::new(deadline);
+    assert!(gate.expire());
+    assert!(matches!(
+        gate.promote_at(t0, promote()),
+        Err(PromoteError::Expired)
+    ));
+    assert_eq!(*runs.lock().unwrap(), 1);
+}
+
+#[test]
+fn a_terminal_close_stops_dispatch_and_closes_the_transport_before_anything_more_is_committed() {
+    // Returns the store before and after a valid group reaches a connection that took two bad streams.
+    fn run(close_first: bool) -> (String, String, Vec<Close>) {
+        let rig = Rig::new();
+        let (_node, conn) = up(&rig, "node-a", 3, 0x11, 1);
+        let game = open_game(&rig, &_node, 1);
+        let lease = seat(&rig, &_node, game, "alice", "Iris", 1);
+        let bytes = group_bytes(
+            &rig,
+            game,
+            1,
+            [0; 16],
+            0xB0,
+            vec![wire_seat(&rig, &lease, 1, 9, false)],
+        );
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        {
+            let closed = Arc::clone(&closed);
+            conn.handler
+                .terminal()
+                .set_hook(move |close| closed.lock().unwrap().push(close));
+        }
+        let live = conn.live();
+        // Nothing drains the outbox: the writer is stalled behind whatever it is writing.
+        if close_first {
+            assert_eq!(live.on_bad_stream(), Flow::Continue);
+            assert!(closed.lock().unwrap().is_empty());
+            assert_eq!(live.on_bad_stream(), Flow::Close(Close::Lpro));
+            assert_eq!(
+                *closed.lock().unwrap(),
+                vec![Close::Lpro],
+                "the transport is closed before the second strike returns"
+            );
+            assert!(live.is_closed());
+        }
+        let before = rig.dump();
+        let flow = live.on_save_group(&bytes);
+        assert_eq!(
+            flow,
+            if close_first {
+                Flow::Close(Close::Lpro)
+            } else {
+                Flow::Continue
+            }
+        );
+        let after = rig.dump();
+        if close_first {
+            // Every other way in is shut as well.
+            assert_eq!(
+                live.on_frame(heartbeat(1, vec![], vec![], 0x11)),
+                Flow::Close(Close::Lpro)
+            );
+            assert_eq!(live.on_journal(b"D2JR junk"), Flow::Close(Close::Lpro));
+            assert_eq!(live.on_bad_stream(), Flow::Close(Close::Lpro));
+            assert_eq!(rig.dump(), after);
+            assert!(frames(conn.inbox.drain()).iter().all(|f| !matches!(
+                f,
+                ControlFrame::SaveReceipt(_) | ControlFrame::HeartbeatAck(_)
+            )));
+        }
+        let closes = closed.lock().unwrap().clone();
+        (before, after, closes)
+    }
+    let (before, after, closes) = run(false);
+    assert_ne!(
+        before, after,
+        "the control: an open connection commits the group"
+    );
+    assert!(closes.is_empty());
+    let (before, after, closes) = run(true);
+    assert_eq!(before, after, "a closed connection commits nothing");
+    assert_eq!(
+        closes,
+        vec![Close::Lpro],
+        "and the close callback ran exactly once"
+    );
+}
+
+#[test]
+fn a_goodbye_ends_dispatch_but_leaves_its_ack_queued_ahead_of_the_close() {
+    let rig = Rig::new();
+    let (_node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    {
+        let closed = Arc::clone(&closed);
+        conn.handler
+            .terminal()
+            .set_hook(move |close| closed.lock().unwrap().push(close));
+    }
+    let (flow, out) = conn.send(ControlFrame::Goodbye { reason: 0 });
+    assert_eq!(flow, Flow::Close(Close::Lbye));
+    assert!(matches!(&out[..], [ControlFrame::GoodbyeAck]));
+    assert!(
+        closed.lock().unwrap().is_empty(),
+        "a goodbye lets the ack reach the peer first"
+    );
+    assert_eq!(conn.inbox.forced_close(), None);
+    assert!(conn.live().is_closed());
+    assert_eq!(conn.live().on_bad_stream(), Flow::Close(Close::Lbye));
+}
+
+// ---- key staging ---------------------------------------------------------------------------------------------------
+
+/// An owner-only key directory, as the ticket key tool requires.
+fn key_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    dir
+}
+
+fn stage(rig: &Rig, dir: &std::path::Path, id: u8) -> Result<String, Box<dyn std::error::Error>> {
+    rig.link(|l| cli::stage_key(l, dir, id))
+}
+
+fn key_rows(rig: &Rig) -> usize {
+    rig.hub
+        .link()
+        .with_mem(|_, backend| backend.state.keys.len())
+        .unwrap()
+}
+
+#[test]
+fn a_key_whose_record_may_have_committed_keeps_its_private_file() {
+    use crate::native::link_pg::hub::Fault;
+    let rig = Rig::new();
+    let dir = key_dir();
+    let file = keys::key_path(dir.path(), 1);
+    // The database commits, then the commit marker fails: the operator only sees an error.
+    rig.hub
+        .link()
+        .with_mem(|hub, _| hub.fault = Some(Fault::AfterCommit))
+        .unwrap();
+    let error = stage(&rig, dir.path(), 1).unwrap_err().to_string();
+    assert!(error.contains("was kept"), "{error}");
+    assert_eq!(key_rows(&rig), 1, "the key really was recorded");
+    assert!(file.exists(), "its private key must survive");
+}
+
+#[test]
+fn a_store_error_before_the_commit_is_confirmed_absent_by_reading_the_record_back() {
+    use crate::native::link_pg::hub::Fault;
+    let rig = Rig::new();
+    let dir = key_dir();
+    rig.hub
+        .link()
+        .with_mem(|hub, _| hub.fault = Some(Fault::AfterIntent))
+        .unwrap();
+    let error = stage(&rig, dir.path(), 1).unwrap_err().to_string();
+    assert!(!error.contains("was kept"), "{error}");
+    assert_eq!(key_rows(&rig), 0);
+    assert!(!keys::key_path(dir.path(), 1).exists());
+}
+
+#[test]
+fn a_key_file_is_removed_only_when_its_record_is_certainly_absent() {
+    use crate::native::link_pg::model::Refusal;
+    let store = || TxError::Store(std::io::Error::other("commit lost"));
+    let unread = || -> Option<bool> { panic!("a definite refusal needs no read") };
+    assert!(cli::record_absent(
+        &TxError::Invalid("ids only increase"),
+        unread
+    ));
+    assert!(cli::record_absent(&TxError::Refuse(Refusal::Lpro), unread));
+    // Anything else needs the durable record to say the key is not there.
+    assert!(cli::record_absent(&store(), || Some(false)));
+    assert!(cli::record_absent(&TxError::Busy("busy".into()), || Some(
+        false
+    )));
+    assert!(!cli::record_absent(&store(), || Some(true)));
+    assert!(
+        !cli::record_absent(&store(), || None),
+        "an unreadable record is not an absent one"
+    );
+    // Through the command: a refused stage removes its own file and nothing else.
+    let rig = Rig::new();
+    let first = key_dir();
+    let second = key_dir();
+    stage(&rig, first.path(), 1).unwrap();
+    assert!(
+        stage(&rig, second.path(), 1).is_err(),
+        "ticket key ids only increase"
+    );
+    assert!(!keys::key_path(second.path(), 1).exists());
+    assert!(keys::key_path(first.path(), 1).exists());
+    // An existing key file is never replaced, and never removed by the refusal that follows.
+    assert!(stage(&rig, first.path(), 1).is_err());
+    assert!(keys::key_path(first.path(), 1).exists());
+    assert_eq!(key_rows(&rig), 1);
 }
 
 #[test]

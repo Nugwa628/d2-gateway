@@ -265,7 +265,7 @@ impl Node {
             protocol: 1,
             data_hash: [0; 32],
             manifest: [0; 32],
-            edition_mask: 0,
+            edition_mask: 0b111,
             boot_id: [self.boot; 16],
             hello_nonce: [nonce; 16],
             attempt_no: attempt,
@@ -550,20 +550,23 @@ impl Sim {
                                 (script.open, script.reply, local)
                             };
                             if open {
-                                conn.send(ControlFrame::GameOpen(ctl::GameOpen {
-                                    game_uid: request.game_uid,
-                                    local_id: local,
-                                    mgen: 0,
-                                    name: request.name.clone(),
-                                    difficulty: request.difficulty,
-                                    game_flags: request.game_flags,
-                                    creator_level: request.creator_level,
-                                    level_difference: request.level_difference,
-                                    max_players: request.max_players,
-                                }));
+                                // Call `on_frame` directly: `conn.send` drains `conn.inbox` and can
+                                // swallow an outbound offer pushed right after the reply wakes the caller.
+                                let _ =
+                                    conn.handler.on_frame(ControlFrame::GameOpen(ctl::GameOpen {
+                                        game_uid: request.game_uid,
+                                        local_id: local,
+                                        mgen: 0,
+                                        name: request.name.clone(),
+                                        difficulty: request.difficulty,
+                                        game_flags: request.game_flags,
+                                        creator_level: request.creator_level,
+                                        level_difference: request.level_difference,
+                                        max_players: request.max_players,
+                                    }));
                             }
                             if reply {
-                                conn.send(ControlFrame::Reply(ctl::RpcBody {
+                                let _ = conn.handler.on_frame(ControlFrame::Reply(ctl::RpcBody {
                                     request_id: body.request_id,
                                     kind: ctl::REQUEST_KIND_CREATE_GAME,
                                     payload: Vec::new(),
@@ -578,7 +581,7 @@ impl Sim {
                             lock(&seen).offers.push((offer.clone(), decoded));
                             Self::wait(&script, "offer");
                             let ok = lock(&script).ack;
-                            conn.send(ControlFrame::SeatOfferAck {
+                            let _ = conn.handler.on_frame(ControlFrame::SeatOfferAck {
                                 lease_id: offer.lease_id,
                                 lease_epoch: offer.lease_epoch,
                                 ok,

@@ -60,13 +60,21 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --quic-threads N      QUIC worker threads (default 2)
   --quic-cc cubic|bbr   QUIC congestion control (default cubic)
   --link-bind ADDR:PORT Serve nodes over d2-node/1 (mTLS) on this UDP port (link mode; implies
-                        --require-identity; needs --postgres, --link-journal-dir, a QUIC identity
-                        and a build with the quic feature)
+                        --require-identity; needs --postgres, --link-journal-dir,
+                        --link-journal-mirror, --manifest-sha256, a QUIC identity and a build
+                        with the quic feature)
   --require-identity    Require a Battle.net identity proof at logon (link mode only; --link-bind implies it)
   --link-journal-dir PATH
                         Write-ahead authority journal of the link (link mode)
   --link-journal-mirror PATH
-                        Off-box copy of the journal, on another filesystem (link mode)
+                        Directory of the journal's off-box copy, never the journal directory and
+                        preferably on another filesystem (link mode; required)
+  --manifest-sha256 HEX Realm mod manifest digest, 64 hex digits: nodes presenting another one are
+                        refused and join tickets carry it (link mode; required)
+  --data-hash HEX       Realm data hash, 64 hex digits: nodes presenting another one are refused
+                        (link mode)
+  --edition-mask MASK   Editions the realm serves as 1 << (edition - 1), for example 0b011 or 3
+                        (link mode; default 0b111, or 0b011 with --no-rotw)
   --restore-recovery    Start after a database restore (needs --restore-generation)
   --restore-generation N
                         Restore generation, above every earlier one (with --restore-recovery)
@@ -77,8 +85,8 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   -h, --help            Print help
   --version             Print the version
 
-Admin commands (offline: stop the gateway first; each needs --postgres, the --db-* options
-and --link-journal-dir PATH, optionally --link-journal-mirror PATH):
+Admin commands (offline: stop the gateway first; each needs --postgres, the --db-* options,
+--link-journal-dir PATH and --link-journal-mirror PATH, two different directories):
   d2-gateway node add --id ID --fp HEX --gsid N [--tier operator|community] [--max-seats N]
         [--lease-ttl-ms N] [--hub-endpoint HOST:PORT --hub-fp HEX --bundle-out PATH]
   d2-gateway node rekey --id ID --fp HEX
@@ -103,7 +111,7 @@ enum Command {
         stop: StopHandle,
         backend: Backend,
         exit_on_input_end: bool,
-        link: Option<LinkServe>,
+        link: Option<Box<LinkServe>>,
     },
 }
 
@@ -251,7 +259,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             | "--link-journal-mirror"
             | "--restore-recovery"
             | "--restore-generation"
-            | "--ticket-key-dir" => {
+            | "--ticket-key-dir"
+            | "--manifest-sha256"
+            | "--data-hash"
+            | "--edition-mask" => {
                 link.flag(flag, &mut raw_value)?;
             }
             "--store-bind" => {
@@ -321,7 +332,9 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     if !quic.only && !(bind.is_ipv4() && mcp_bind.is_ipv4()) {
         return Err("TCP gateway listeners must be IPv4".into());
     }
-    let link = link.finish(postgres, quic.only)?;
+    let link = link
+        .finish(postgres, quic.only, rotw_enabled)?
+        .map(Box::new);
     if link.is_some() && characters.is_none() {
         return Err("--link-bind requires --profile 3.4".into());
     }
@@ -379,7 +392,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             })?;
             let service = match (&link, backend) {
                 (Some(link), Backend::Postgres(db)) => {
-                    native::start_link(config.store_addr, db, config.namespace(), link.settings())?
+                    native::start_link(config.store_addr, db, config.namespace(), link.settings()?)?
                 }
                 (_, backend) => native::start(config.store_addr, backend, config.namespace())?,
             };

@@ -19,7 +19,7 @@ use d2_transport::quic::{
 
 use super::{
     hub::LinkHub,
-    session::{Close, Flow, Handler, Inbox, LiveSession, Outbound},
+    session::{Close, Flow, Handler, HelloGate, Inbox, LiveSession, Outbound, PromoteError},
 };
 use crate::host::StopHandle;
 
@@ -129,7 +129,7 @@ impl Read for Until<'_> {
 }
 
 fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
-    let deadline = Instant::now() + hub.config().hello_deadline;
+    let hello_deadline = Instant::now() + hub.config().hello_deadline;
     let Some(fingerprint) = conn.peer_fingerprint() else {
         return close_with(conn, Close::Naut);
     };
@@ -141,7 +141,7 @@ fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
     }
     let hello = match read_control_frame(&mut Until {
         stream: &mut stream,
-        deadline,
+        deadline: hello_deadline,
     }) {
         Ok(hello @ ControlFrame::Hello(_)) => hello,
         Ok(_) => return close_with(conn, Close::Lpro),
@@ -154,13 +154,20 @@ fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
     let Ok(writer_stream) = stream.try_clone() else {
         return close_with(conn, Close::Lref);
     };
-    let (mut handler, inbox) = Handler::new(hub.clone(), Some(fingerprint));
+    let (mut handler, inbox) =
+        Handler::with_deadline(hub.clone(), Some(fingerprint), hello_deadline);
+    let closer = conn.clone();
+    handler
+        .terminal()
+        .set_hook(move |close| close_with(&closer, close));
+    let gate = Arc::clone(handler.gate());
     let (promoted_tx, promoted_rx) = mpsc::channel();
     thread::scope(|scope| {
         let writer = thread::Builder::new()
             .name("link-node-writer".into())
-            .spawn_scoped(scope, move || {
-                write_loop(conn, writer_stream, &inbox, &promoted_tx);
+            .spawn_scoped(scope, {
+                let gate = Arc::clone(&gate);
+                move || write_loop(conn, writer_stream, &inbox, &gate, &promoted_tx)
             });
         if writer.is_err() {
             return close_with(conn, Close::Lref);
@@ -171,16 +178,16 @@ fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
         let Some(live) = handler.live().cloned() else {
             return;
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if promoted_rx.recv_timeout(left.max(WRITER_TICK)).is_err() {
-            handler.end(Close::Lpro);
+        let promoted = promoted_rx.recv_timeout(gate.remaining()).is_ok();
+        if !promoted && gate.expire() {
+            handler.terminate(Close::Lpro);
             return;
         }
         let ingest = thread::Builder::new()
             .name("link-node-ingest".into())
             .spawn_scoped(scope, move || ingest_loop(scope, hub, conn, &live));
         if ingest.is_err() {
-            handler.end(Close::Lref);
+            handler.terminate(Close::Lref);
             return;
         }
         let _ = stream.set_read_timeout(None);
@@ -199,7 +206,7 @@ fn control_loop(handler: &mut Handler, stream: &mut QuicStream) {
                 }
             }
             Err(LinkError::Protocol(_)) => {
-                handler.end(Close::Lpro);
+                handler.terminate(Close::Lpro);
                 return;
             }
             Err(_) => return,
@@ -223,8 +230,41 @@ fn send_record(conn: &QuicConn, record: &[u8]) -> io::Result<()> {
     uni.finish_and_drain(OFFER_DRAIN)
 }
 
+/// `Welcome` goes out only before the `Hello` deadline, and its write cannot run past it.
+fn write_welcome(
+    stream: &mut QuicStream,
+    gate: &HelloGate,
+    frame: &ControlFrame,
+) -> Result<(), Close> {
+    if !gate.admits() {
+        return Err(Close::Lpro);
+    }
+    let window = gate
+        .remaining()
+        .min(WRITE_TIMEOUT)
+        .max(Duration::from_millis(1));
+    stream
+        .set_write_timeout(Some(window))
+        .map_err(|_| Close::Lref)?;
+    let written = write_frame(stream, frame);
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    written.map_err(|_| {
+        if gate.admits() {
+            Close::Lref
+        } else {
+            Close::Lpro
+        }
+    })
+}
+
 /// Drains the outbox in order. `Promote` follows `Welcome`, so credit is raised only once `Welcome` is written.
-fn write_loop(conn: &QuicConn, mut stream: QuicStream, inbox: &Inbox, promoted: &mpsc::Sender<()>) {
+fn write_loop(
+    conn: &QuicConn,
+    mut stream: QuicStream,
+    inbox: &Inbox,
+    gate: &HelloGate,
+    promoted: &mpsc::Sender<()>,
+) {
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     loop {
         if let Some(close) = inbox.forced_close() {
@@ -234,17 +274,24 @@ fn write_loop(conn: &QuicConn, mut stream: QuicStream, inbox: &Inbox, promoted: 
             return;
         }
         let failed = match inbox.recv(WRITER_TICK) {
+            Ok(Outbound::Frame(frame @ ControlFrame::Welcome(_))) => {
+                match write_welcome(&mut stream, gate, &frame) {
+                    Ok(()) => false,
+                    Err(close) => return inbox.terminal().interrupt(close),
+                }
+            }
             Ok(Outbound::Frame(frame)) => write_frame(&mut stream, &frame).is_err(),
             Ok(Outbound::Offer { frame, record }) => {
                 write_frame(&mut stream, &frame).is_err() || send_record(conn, &record).is_err()
             }
-            Ok(Outbound::Promote) => {
-                let promotion = conn.promote_authenticated_node();
-                if promotion.is_ok() {
+            Ok(Outbound::Promote) => match gate.promote(|| conn.promote_authenticated_node()) {
+                Ok(()) => {
                     let _ = promoted.send(());
+                    false
                 }
-                promotion.is_err()
-            }
+                Err(PromoteError::Expired) => return inbox.terminal().interrupt(Close::Lpro),
+                Err(PromoteError::Failed) => true,
+            },
             Ok(Outbound::Close(close)) => {
                 // Whatever was queued before the close reaches the peer first.
                 let _ = stream.finish_and_drain(CLOSE_DRAIN);
@@ -266,13 +313,13 @@ fn ingest_loop<'scope, 'env>(
     conn: &'env QuicConn,
     live: &Arc<LiveSession>,
 ) {
-    loop {
+    while !live.is_closed() {
         let Ok(recv) = conn.accept_uni() else {
             return;
         };
         // Unread, the stream's data holds the sender back through QUIC flow control.
         let permit = loop {
-            if conn.is_closed() {
+            if conn.is_closed() || live.is_closed() {
                 return;
             }
             if let Some(permit) = hub.permits().acquire(live.node_id(), WRITER_TICK) {
@@ -294,6 +341,9 @@ fn ingest_stream(live: &LiveSession, mut recv: QuicRecvStream) {
         live.on_bad_stream();
         return;
     };
+    if live.is_closed() {
+        return;
+    }
     match bytes.get(..4) {
         Some(magic) if magic == MAGIC_SAVE_GROUP => live.on_save_group(&bytes),
         Some(magic) if magic == MAGIC_JOURNAL && bytes.len() <= MAX_JOURNAL_LEN => {

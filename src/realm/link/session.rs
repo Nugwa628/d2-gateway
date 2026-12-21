@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
+    io,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -32,7 +33,7 @@ use crate::native::link_pg::{
     tx::{
         Session,
         games::{CloseOutcome, GameVerdict as StoredVerdict, OpenOutcome},
-        hello::HelloOutcome,
+        hello::{HelloOutcome, Welcome},
         lease::{AbortOutcome, ClaimOutcome, KeyAckOutcome, TakeOutcome},
         owns,
     },
@@ -121,11 +122,162 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+type CloseHook = Arc<dyn Fn(Close) + Send + Sync>;
+
+#[derive(Default)]
+struct TerminalState {
+    closing: Option<Close>,
+    forced: Option<Close>,
+    hook: Option<CloseHook>,
+}
+
+/// The terminal state of one connection, shared by its control reader, writer and uni-stream tasks.
+#[derive(Default)]
+pub(crate) struct Terminal(Mutex<TerminalState>);
+
+impl Terminal {
+    /// The transport's close callback, run synchronously by [`Terminal::interrupt`].
+    pub(crate) fn set_hook(&self, hook: impl Fn(Close) + Send + Sync + 'static) {
+        lock(&self.0).hook = Some(Arc::new(hook));
+    }
+
+    /// The close that ended the connection's dispatch, if any: no frame or stream is handled after it.
+    pub(crate) fn closing(&self) -> Option<Close> {
+        lock(&self.0).closing
+    }
+
+    /// The close that skips whatever is still queued, if any.
+    pub(crate) fn forced(&self) -> Option<Close> {
+        lock(&self.0).forced
+    }
+
+    /// Stop dispatching, but let the queued replies reach the peer first (a goodbye).
+    fn mark(&self, close: Close) {
+        lock(&self.0).closing.get_or_insert(close);
+    }
+
+    /// Stop dispatching and close the transport right now, ahead of anything queued.
+    pub(crate) fn interrupt(&self, close: Close) {
+        let hook = {
+            let mut state = lock(&self.0);
+            state.closing.get_or_insert(close);
+            if state.forced.is_some() {
+                return;
+            }
+            state.forced = Some(close);
+            state.hook.clone()
+        };
+        if let Some(hook) = hook {
+            hook(close);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateState {
+    Pending,
+    Promoted,
+    Expired,
+}
+
+/// Why a connection could not be promoted.
+#[derive(Debug)]
+pub(crate) enum PromoteError {
+    Expired,
+    Failed,
+}
+
+/// The single absolute deadline of the handshake: `T-HELLO`, the `Welcome` write and the promotion all end at it.
+pub(crate) struct HelloGate {
+    deadline: Instant,
+    state: Mutex<GateState>,
+}
+
+impl HelloGate {
+    pub(crate) fn new(deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            deadline,
+            state: Mutex::new(GateState::Pending),
+        })
+    }
+
+    /// What is left of the handshake; zero once the deadline has passed.
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Whether `Welcome` may still be queued or written: promoted already, or pending before the deadline.
+    pub(crate) fn admits(&self) -> bool {
+        self.admits_at(Instant::now())
+    }
+
+    pub(super) fn admits_at(&self, now: Instant) -> bool {
+        let mut state = lock(&self.state);
+        match *state {
+            GateState::Promoted => true,
+            GateState::Expired => false,
+            GateState::Pending if now >= self.deadline => {
+                *state = GateState::Expired;
+                false
+            }
+            GateState::Pending => true,
+        }
+    }
+
+    /// Run `promote` only while the gate is pending before its deadline; it is never run once expired.
+    pub(crate) fn promote(
+        &self,
+        promote: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), PromoteError> {
+        self.promote_at(Instant::now(), promote)
+    }
+
+    pub(super) fn promote_at(
+        &self,
+        now: Instant,
+        promote: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), PromoteError> {
+        let mut state = lock(&self.state);
+        match *state {
+            GateState::Promoted => return Ok(()),
+            GateState::Expired => return Err(PromoteError::Expired),
+            GateState::Pending if now >= self.deadline => {
+                *state = GateState::Expired;
+                return Err(PromoteError::Expired);
+            }
+            GateState::Pending => {}
+        }
+        promote().map_err(|_| PromoteError::Failed)?;
+        *state = GateState::Promoted;
+        Ok(())
+    }
+
+    /// Give up waiting for the promotion; `false` when the connection was promoted after all.
+    pub(crate) fn expire(&self) -> bool {
+        let mut state = lock(&self.state);
+        if *state == GateState::Promoted {
+            return false;
+        }
+        *state = GateState::Expired;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expired(&self) -> bool {
+        *lock(&self.state) == GateState::Expired
+    }
+
+    #[cfg(test)]
+    pub(crate) fn promoted(&self) -> bool {
+        *lock(&self.state) == GateState::Promoted
+    }
+}
+
 /// The queueing end of a connection, shared by its handler and the hub.
 #[derive(Clone)]
 pub(crate) struct Outbox {
     queue: SyncSender<Outbound>,
-    forced: Arc<Mutex<Option<Close>>>,
+    terminal: Arc<Terminal>,
 }
 
 impl Outbox {
@@ -141,7 +293,7 @@ impl Outbox {
 
     /// An immediate close that skips whatever is still queued (a superseded link).
     fn force_close(&self, close: Close) {
-        lock(&self.forced).get_or_insert(close);
+        self.terminal.interrupt(close);
         let _ = self.queue.try_send(Outbound::Wake);
     }
 }
@@ -149,7 +301,7 @@ impl Outbox {
 /// The writer end: what the transport drains.
 pub(crate) struct Inbox {
     queue: Receiver<Outbound>,
-    forced: Arc<Mutex<Option<Close>>>,
+    terminal: Arc<Terminal>,
 }
 
 impl Inbox {
@@ -158,7 +310,11 @@ impl Inbox {
     }
 
     pub(crate) fn forced_close(&self) -> Option<Close> {
-        *lock(&self.forced)
+        self.terminal.forced()
+    }
+
+    pub(crate) fn terminal(&self) -> &Arc<Terminal> {
+        &self.terminal
     }
 
     /// Everything queued right now, without waiting.
@@ -170,14 +326,49 @@ impl Inbox {
 
 fn outbox() -> (Outbox, Inbox) {
     let (queue, rx) = mpsc::sync_channel(OUTBOUND_DEPTH);
-    let forced = Arc::new(Mutex::new(None));
+    let terminal = Arc::new(Terminal::default());
     (
         Outbox {
             queue,
-            forced: Arc::clone(&forced),
+            terminal: Arc::clone(&terminal),
         },
-        Inbox { queue: rx, forced },
+        Inbox {
+            queue: rx,
+            terminal,
+        },
     )
+}
+
+/// Releases the hub's connection guard of one generation, on whichever path the session ends (a no-op once obsolete).
+struct DisconnectGuard {
+    hub: LinkHub,
+    session: Session,
+    released: AtomicBool,
+}
+
+impl DisconnectGuard {
+    fn new(hub: LinkHub, session: Session) -> Self {
+        Self {
+            hub,
+            session,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            let _ = self.hub.link().with(|l| {
+                l.disconnect(&self.session);
+                Ok(())
+            });
+        }
+    }
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// A welcomed node link: shared by the control loop and the uni-stream workers, registered with the hub.
@@ -191,6 +382,7 @@ pub(crate) struct LiveSession {
     acked: Mutex<BTreeSet<u8>>,
     outbox: Outbox,
     strikes: Mutex<VecDeque<Instant>>,
+    guard: DisconnectGuard,
     torn_down: AtomicBool,
 }
 
@@ -241,9 +433,27 @@ impl LiveSession {
         self.outbox.push(Outbound::Frame(frame));
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.outbox.terminal.closing().is_some()
+    }
+
+    /// A terminal close: dispatch stops and the transport closes now, before this returns; the queue only mirrors it.
     fn close(&self, close: Close) -> Flow {
+        self.outbox.terminal.interrupt(close);
+        let _ = self.outbox.try_push(Outbound::Close(close));
+        Flow::Close(close)
+    }
+
+    /// A goodbye: dispatch stops, and the replies queued before it still reach the peer.
+    fn close_gracefully(&self, close: Close) -> Flow {
+        self.outbox.terminal.mark(close);
         self.outbox.push(Outbound::Close(close));
         Flow::Close(close)
+    }
+
+    /// `Flow::Close` when the connection already ended: nothing more is dispatched or committed.
+    fn ended(&self) -> Option<Flow> {
+        self.outbox.terminal.closing().map(Flow::Close)
     }
 
     fn tx<T>(&self, body: impl FnOnce(&mut Link<'_>) -> TxResult<T>) -> TxResult<T> {
@@ -275,6 +485,9 @@ impl LiveSession {
     }
 
     pub(crate) fn on_frame(&self, frame: ControlFrame) -> Flow {
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         macro_rules! int {
             ($value:expr) => {
                 match convert::int($value) {
@@ -563,7 +776,7 @@ impl LiveSession {
             }
             ControlFrame::Goodbye { .. } => {
                 self.send(ControlFrame::GoodbyeAck);
-                self.close(Close::Lbye)
+                self.close_gracefully(Close::Lbye)
             }
             // Hub-to-node frames, a second `Hello` and the rest of the node-only gaps.
             ControlFrame::Hello(_)
@@ -598,6 +811,9 @@ impl LiveSession {
 
     /// One `D2SG` uni stream: strict decode, `T-SAVE`, then the receipt on the control stream.
     pub(crate) fn on_save_group(&self, bytes: &[u8]) -> Flow {
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         let requires_stash = |lease_id: u64| -> LinkResult<bool> {
             let id = i64::try_from(lease_id).map_err(|_| LinkError::Protocol("lease id"))?;
             let row = self
@@ -633,6 +849,9 @@ impl LiveSession {
 
     /// One `D2JR` stream: checked and accepted, kept nowhere yet.
     pub(crate) fn on_journal(&self, bytes: &[u8]) -> Flow {
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         match JournalRecord::decode(bytes) {
             Ok(_) => Flow::Continue,
             Err(_) => self.on_bad_stream(),
@@ -641,6 +860,9 @@ impl LiveSession {
 
     /// A malformed or reset uni stream is dropped without a receipt; the second inside a minute ends the link.
     pub(crate) fn on_bad_stream(&self) -> Flow {
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         let now = Instant::now();
         let mut strikes = lock(&self.strikes);
         strikes.retain(|at| now.duration_since(*at) < STRIKE_WINDOW);
@@ -659,11 +881,22 @@ impl LiveSession {
         if self.torn_down.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.tx(|l| {
-            l.disconnect(&self.session);
-            Ok(())
-        });
+        self.guard.release();
         self.hub.unregister(self);
+    }
+}
+
+/// A `Hello` whose `T-HELLO` committed: the connection guard is held until a [`LiveSession`] takes it over.
+pub(super) struct Admitted {
+    guard: DisconnectGuard,
+    generation: i64,
+    welcome: Welcome,
+}
+
+impl Admitted {
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> i64 {
+        self.generation
     }
 }
 
@@ -672,27 +905,54 @@ pub(crate) struct Handler {
     hub: LinkHub,
     fingerprint: Option<[u8; 32]>,
     outbox: Outbox,
+    gate: Arc<HelloGate>,
     live: Option<Arc<LiveSession>>,
 }
 
 impl Handler {
-    /// `fingerprint` is the mTLS peer certificate's SHA-256, `None` when the transport saw no certificate.
+    /// A handler whose `Hello` deadline starts now; `fingerprint` is the mTLS peer certificate's SHA-256 (`None`: no certificate).
+    #[cfg(test)]
     pub(crate) fn new(hub: LinkHub, fingerprint: Option<[u8; 32]>) -> (Self, Inbox) {
+        let deadline = Instant::now() + hub.config().hello_deadline;
+        Self::with_deadline(hub, fingerprint, deadline)
+    }
+
+    /// As [`Handler::new`], with the connection's absolute `Hello` deadline.
+    pub(crate) fn with_deadline(
+        hub: LinkHub,
+        fingerprint: Option<[u8; 32]>,
+        deadline: Instant,
+    ) -> (Self, Inbox) {
         let (outbox, inbox) = outbox();
         (
             Self {
                 hub,
                 fingerprint,
                 outbox,
+                gate: HelloGate::new(deadline),
                 live: None,
             },
             inbox,
         )
     }
 
+    pub(crate) fn gate(&self) -> &Arc<HelloGate> {
+        &self.gate
+    }
+
+    pub(crate) fn terminal(&self) -> &Arc<Terminal> {
+        &self.outbox.terminal
+    }
+
     /// Queue a close behind everything already queued; the connection's writer performs it.
     pub(crate) fn end(&self, close: Close) {
+        self.outbox.terminal.mark(close);
         self.outbox.push(Outbound::Close(close));
+    }
+
+    /// Close the transport right now, ahead of anything queued.
+    pub(crate) fn terminate(&self, close: Close) {
+        self.outbox.terminal.interrupt(close);
     }
 
     pub(crate) fn live(&self) -> Option<&Arc<LiveSession>> {
@@ -708,7 +968,7 @@ impl Handler {
     }
 
     fn refuse_unwelcomed(&self, close: Close) -> Flow {
-        self.outbox.push(Outbound::Close(close));
+        self.end(close);
         Flow::Close(close)
     }
 
@@ -724,39 +984,53 @@ impl Handler {
     }
 
     fn hello(&mut self, hello: &ctl::Hello) -> Flow {
-        let Some(fingerprint) = self.fingerprint else {
-            return self.refuse(hello, Close::Naut, "no client certificate");
-        };
-        if self
-            .hub
-            .config()
-            .expected_manifest
-            .is_some_and(|expected| expected != hello.manifest)
-        {
-            return self.refuse(hello, Close::Lref, "mod manifest mismatch");
-        }
-        let Ok(req) = convert::hello_req(hello, fingerprint) else {
-            return self.refuse(hello, Close::Lpro, "malformed hello");
-        };
-        match self.hub.link().with(|l| l.hello(&req)) {
-            Ok(HelloOutcome::Welcome(welcome)) => self.welcomed(hello, fingerprint, &welcome),
-            Ok(HelloOutcome::Refused(refusal)) => {
-                self.refuse(hello, Close::of(refusal), Close::of(refusal).reason())
-            }
-            Err(TxError::Store(error)) => {
-                eprintln!("link store failure during hello: {error}");
-                self.refuse(hello, Close::Lref, "hub store unavailable")
-            }
-            Err(_) => self.refuse(hello, Close::Lref, "hub busy"),
+        match self.admit_hello(hello) {
+            Ok(admitted) => self.activate(hello, admitted),
+            Err(flow) => flow,
         }
     }
 
-    fn welcomed(
-        &mut self,
-        hello: &ctl::Hello,
-        fingerprint: [u8; 32],
-        welcome: &crate::native::link_pg::tx::hello::Welcome,
-    ) -> Flow {
+    /// Everything up to and including `T-HELLO`: a refusal here has changed nothing in the store.
+    pub(super) fn admit_hello(&mut self, hello: &ctl::Hello) -> Result<Admitted, Flow> {
+        let Some(fingerprint) = self.fingerprint else {
+            return Err(self.refuse(hello, Close::Naut, "no client certificate"));
+        };
+        if let Err(why) = self.hub.config().compatible(hello) {
+            return Err(self.refuse(hello, Close::Lref, why));
+        }
+        let Ok(req) = convert::hello_req(hello, fingerprint) else {
+            return Err(self.refuse(hello, Close::Lpro, "malformed hello"));
+        };
+        match self.hub.link().with(|l| l.hello(&req)) {
+            Ok(HelloOutcome::Welcome(welcome)) => Ok(Admitted {
+                // Installed before anything else can fail: every exit past this point releases the guard.
+                guard: DisconnectGuard::new(
+                    self.hub.clone(),
+                    Session {
+                        node_id: hello.node_id.clone(),
+                        generation: welcome.generation,
+                        boot_id: hello.boot_id.to_vec(),
+                    },
+                ),
+                generation: welcome.generation,
+                welcome,
+            }),
+            Ok(HelloOutcome::Refused(refusal)) => {
+                Err(self.refuse(hello, Close::of(refusal), Close::of(refusal).reason()))
+            }
+            Err(TxError::Store(error)) => {
+                eprintln!("link store failure during hello: {error}");
+                Err(self.refuse(hello, Close::Lref, "hub store unavailable"))
+            }
+            Err(_) => Err(self.refuse(hello, Close::Lref, "hub busy")),
+        }
+    }
+
+    /// Make the committed `Hello` a live session, or refuse it; `admitted` is released on every refusal.
+    pub(super) fn activate(&mut self, hello: &ctl::Hello, admitted: Admitted) -> Flow {
+        let Some(fingerprint) = self.fingerprint else {
+            return self.refuse(hello, Close::Naut, "no client certificate");
+        };
         let read = self.hub.link().with(|l| {
             l.read(|s| {
                 let node = s.node(&hello.node_id)?;
@@ -774,13 +1048,17 @@ impl Handler {
         let Ok((Some(node), acked)) = read else {
             return self.refuse(hello, Close::Lref, "hub store unavailable");
         };
+        if !self.gate.admits() {
+            return self.refuse(hello, Close::Lpro, "hello deadline passed");
+        }
+        let Admitted {
+            guard,
+            generation,
+            welcome,
+        } = admitted;
         let live = Arc::new(LiveSession {
             hub: self.hub.clone(),
-            session: Session {
-                node_id: hello.node_id.clone(),
-                generation: welcome.generation,
-                boot_id: hello.boot_id.to_vec(),
-            },
+            session: guard.session.clone(),
             gsid: node.gsid,
             max_seats: hello
                 .max_seats
@@ -790,24 +1068,30 @@ impl Handler {
             acked: Mutex::new(acked),
             outbox: self.outbox.clone(),
             strikes: Mutex::new(VecDeque::new()),
+            guard,
             torn_down: AtomicBool::new(false),
         });
-        // `Welcome` is queued before the session is visible, so nothing the hub pushes can overtake it.
-        self.outbox
-            .push(Outbound::Frame(ControlFrame::Welcome(ctl::Welcome {
-                hello_nonce: hello.hello_nonce,
-                attempt_no: hello.attempt_no,
-                gen_: uint(welcome.generation),
-                incarnation: welcome.incarnation,
-                hub_unix_ms: self.hub.hub_unix_ms(),
-                heartbeat_ms: self.hub.config().heartbeat_ms,
-                ttl_ms: u32::try_from(node.lease_ttl_ms).unwrap_or(0),
-                margin_ms: self.hub.margin_ms(),
-                keys: self.hub.public_keys(),
-                verdicts: convert::welcome_verdicts(&welcome.verdicts),
-            })));
-        self.outbox.push(Outbound::Promote);
-        self.hub.register(&live);
+        let frame = ControlFrame::Welcome(ctl::Welcome {
+            hello_nonce: hello.hello_nonce,
+            attempt_no: hello.attempt_no,
+            gen_: uint(generation),
+            incarnation: welcome.incarnation,
+            hub_unix_ms: self.hub.hub_unix_ms(),
+            heartbeat_ms: self.hub.config().heartbeat_ms,
+            ttl_ms: u32::try_from(node.lease_ttl_ms).unwrap_or(0),
+            margin_ms: self.hub.margin_ms(),
+            keys: self.hub.public_keys(),
+            verdicts: convert::welcome_verdicts(&welcome.verdicts),
+        });
+        // `Welcome` is queued as the session becomes visible, so nothing the hub pushes can overtake it.
+        let outbox = self.outbox.clone();
+        let registered = self.hub.register(&live, || {
+            outbox.push(Outbound::Frame(frame));
+            outbox.push(Outbound::Promote);
+        });
+        if registered.is_err() {
+            return self.refuse(hello, Close::Lsup, Close::Lsup.reason());
+        }
         self.live = Some(live);
         Flow::Continue
     }

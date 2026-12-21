@@ -46,13 +46,24 @@ pub(crate) struct SojTerms {
     pub threshold: u32,
 }
 
+/// The native editions a node can host, as `1 << (edition - 1)`: classic, expansion and Reign of the Warlock.
+pub(crate) const EDITIONS_ALL: u16 = 0b111;
+/// Every native edition but Reign of the Warlock.
+pub(crate) const EDITIONS_NO_ROTW: u16 = 0b011;
+
 #[derive(Clone, Debug)]
 pub(crate) struct HubConfig {
     pub heartbeat_ms: u32,
-    /// Stream 0 and a valid `Hello` must arrive, and the `Welcome` be written, within this.
+    /// Stream 0 and a valid `Hello` must arrive, the `Welcome` be written and the connection promoted, within this.
     pub hello_deadline: Duration,
+    /// The link protocol a `Hello` must present.
+    pub expected_protocol: u32,
+    /// The realm's data hash: a `Hello` presenting another one is refused (unchecked when `None`).
+    pub expected_data_hash: Option<[u8; 32]>,
     /// The realm's mod manifest digest: a `Hello` or `SeatTake` presenting another one is refused.
     pub expected_manifest: Option<[u8; 32]>,
+    /// The editions the realm serves: a `Hello` must offer at least one of them.
+    pub supported_editions: u16,
     pub soj: SojTerms,
     pub ingest_per_node: usize,
     pub ingest_total: usize,
@@ -63,7 +74,10 @@ impl Default for HubConfig {
         Self {
             heartbeat_ms: d2_link::HEARTBEAT_INTERVAL_MS,
             hello_deadline: Duration::from_secs(10),
+            expected_protocol: u32::from(d2_link::LINK_PROTOCOL_VERSION),
+            expected_data_hash: None,
             expected_manifest: None,
+            supported_editions: EDITIONS_ALL,
             soj: SojTerms {
                 scope: 0,
                 threshold: 1,
@@ -71,6 +85,34 @@ impl Default for HubConfig {
             ingest_per_node: 2,
             ingest_total: 8,
         }
+    }
+}
+
+impl HubConfig {
+    /// Why a `Hello` cannot join this realm, checked before anything is committed.
+    pub(super) fn compatible(&self, hello: &d2_link::control::Hello) -> Result<(), &'static str> {
+        if hello.version != d2_link::LINK_PROTOCOL_VERSION {
+            return Err("link version mismatch");
+        }
+        if hello.protocol != self.expected_protocol {
+            return Err("link protocol mismatch");
+        }
+        if self
+            .expected_data_hash
+            .is_some_and(|expected| expected != hello.data_hash)
+        {
+            return Err("data hash mismatch");
+        }
+        if self
+            .expected_manifest
+            .is_some_and(|expected| expected != hello.manifest)
+        {
+            return Err("mod manifest mismatch");
+        }
+        if hello.edition_mask & self.supported_editions == 0 {
+            return Err("no supported edition");
+        }
+        Ok(())
     }
 }
 
@@ -118,6 +160,10 @@ pub(crate) struct OnlineNode {
     pub cert_sha256: [u8; 32],
     pub acked_key_ids: Vec<u8>,
 }
+
+/// A session of generation `G` tried to register while `G` or a newer generation is already live.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StaleGeneration;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -454,12 +500,30 @@ impl LinkHub {
 
     // ---- sessions ----------------------------------------------------------------------------------------------
 
-    /// Make `live` the node's session; an older one is told to close with `LSUP`, outside any transaction.
-    pub(super) fn register(&self, live: &Arc<LiveSession>) {
-        let previous = lock(&self.0.live).insert(live.node_id().to_owned(), Arc::clone(live));
+    /// Make `live` the node's session and run `activate` (queueing its `Welcome`) in the same step.
+    ///
+    /// A session of an older generation never displaces a newer one: it is rejected, nothing is sent to anyone and
+    /// `activate` does not run. An older registered session is told to close with `LSUP`, outside any lock.
+    pub(super) fn register(
+        &self,
+        live: &Arc<LiveSession>,
+        activate: impl FnOnce(),
+    ) -> Result<(), StaleGeneration> {
+        let previous = {
+            let mut sessions = lock(&self.0.live);
+            if sessions
+                .get(live.node_id())
+                .is_some_and(|current| current.generation() >= live.generation())
+            {
+                return Err(StaleGeneration);
+            }
+            activate();
+            sessions.insert(live.node_id().to_owned(), Arc::clone(live))
+        };
         if let Some(previous) = previous {
             previous.supersede();
         }
+        Ok(())
     }
 
     /// Drop `live` from the map only while it is still the node's current session (R5(g)).

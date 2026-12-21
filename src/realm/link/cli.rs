@@ -6,19 +6,24 @@ use std::{
     fs, io,
     net::{SocketAddr, ToSocketAddrs},
     num::{NonZeroU16, NonZeroU32},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use d2_link::LinkBundle;
 use d2_transport::parse_fingerprint_hex;
 
-use super::keys::Keys;
+use super::{
+    hub::{EDITIONS_ALL, EDITIONS_NO_ROTW},
+    keys::{self, Keys},
+};
 use crate::native::{
     self, Namespace,
     link_pg::{
+        TxError,
         clock::SystemClock,
         hub::Settings,
         journal::{FsMirror, Mirror},
+        link::Link,
         tx::{Policy, admin::NodeSpec},
     },
     pg,
@@ -27,8 +32,8 @@ use crate::native::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Raw<'a> = &'a mut dyn FnMut() -> std::result::Result<OsString, String>;
 
-/// The journal file the hub keeps inside `--link-journal-dir`.
-const JOURNAL_FILE: &str = "journal.log";
+/// The journal's off-box copy inside `--link-journal-mirror`.
+const MIRROR_FILE: &str = "mirror.log";
 const DEFAULT_MAX_SEATS: i32 = 64;
 const HEARTBEAT_MS: u32 = d2_link::HEARTBEAT_INTERVAL_MS;
 
@@ -74,6 +79,63 @@ fn valid_host(host: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+fn hex_digest(value: OsString, flag: &str) -> Result<[u8; 32]> {
+    parse_fingerprint_hex(&text(value, flag)?)
+        .ok_or_else(|| format!("{flag} requires 64 hex digits").into())
+}
+
+/// `0b101`, `0x5` or `5`: the editions as `1 << (edition - 1)`, never empty and never beyond the three native ones.
+fn edition_mask(value: &str) -> Result<u16> {
+    let parsed = match value.get(..2) {
+        Some("0b") => u16::from_str_radix(&value[2..], 2),
+        Some("0x") => u16::from_str_radix(&value[2..], 16),
+        _ => value.parse(),
+    };
+    match parsed {
+        Ok(mask) if mask != 0 && mask & !EDITIONS_ALL == 0 => Ok(mask),
+        _ => Err("--edition-mask requires a non-empty subset of the editions 0b111".into()),
+    }
+}
+
+/// `path` as an absolute, normalized path whose existing part has its symlinks resolved.
+fn resolved(path: &Path) -> io::Result<PathBuf> {
+    let mut normal = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    let mut missing = Vec::new();
+    let mut base = normal.as_path();
+    loop {
+        match fs::canonicalize(base) {
+            Ok(real) => return Ok(missing.iter().rev().fold(real, |dir, part| dir.join(part))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (base.file_name(), base.parent()) else {
+                    return Err(error);
+                };
+                missing.push(name);
+                base = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The mirror is an independent copy: it never shares a directory with the journal it guards.
+fn check_independent(journal_dir: &Path, mirror_dir: &Path) -> Result<()> {
+    if resolved(journal_dir)? == resolved(mirror_dir)? {
+        return Err(
+            "--link-journal-mirror must be a different directory from --link-journal-dir".into(),
+        );
+    }
+    Ok(())
 }
 
 /// The PostgreSQL flags, shared by `serve-gateway` and the admin subcommands.
@@ -159,6 +221,9 @@ pub(crate) struct LinkArgs {
     pub restore_recovery: bool,
     pub restore_generation: Option<i64>,
     pub ticket_key_dir: Option<PathBuf>,
+    manifest: Option<[u8; 32]>,
+    data_hash: Option<[u8; 32]>,
+    edition_mask: Option<u16>,
 }
 
 impl LinkArgs {
@@ -193,13 +258,27 @@ impl LinkArgs {
                 )?;
             }
             "--ticket-key-dir" => set_once(&mut self.ticket_key_dir, PathBuf::from(raw()?), flag)?,
+            "--manifest-sha256" => set_once(&mut self.manifest, hex_digest(raw()?, flag)?, flag)?,
+            "--data-hash" => set_once(&mut self.data_hash, hex_digest(raw()?, flag)?, flag)?,
+            "--edition-mask" => {
+                set_once(
+                    &mut self.edition_mask,
+                    edition_mask(&text(raw()?, flag)?)?,
+                    flag,
+                )?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Validates the combination. `postgres` and `quic_identity` say what the rest of the command line gave.
-    pub(crate) fn finish(self, postgres: bool, quic_identity: bool) -> Result<Option<LinkServe>> {
+    /// Validates the combination. `postgres`, `quic_identity` and `rotw_enabled` say what the rest of the command line gave.
+    pub(crate) fn finish(
+        self,
+        postgres: bool,
+        quic_identity: bool,
+        rotw_enabled: bool,
+    ) -> Result<Option<LinkServe>> {
         let Some(bind) = self.bind else {
             if self.require_identity {
                 return Err(
@@ -212,6 +291,9 @@ impl LinkArgs {
                 || self.restore_recovery
                 || self.restore_generation.is_some()
                 || self.ticket_key_dir.is_some()
+                || self.manifest.is_some()
+                || self.data_hash.is_some()
+                || self.edition_mask.is_some()
             {
                 return Err("the link options require --link-bind".into());
             }
@@ -234,6 +316,24 @@ impl LinkArgs {
         let journal_dir = self
             .journal_dir
             .ok_or("--link-bind requires --link-journal-dir")?;
+        let journal_mirror = self
+            .journal_mirror
+            .ok_or("--link-bind requires --link-journal-mirror")?;
+        check_independent(&journal_dir, &journal_mirror)?;
+        let manifest = self
+            .manifest
+            .ok_or("--link-bind requires --manifest-sha256")?;
+        let editions = match (self.edition_mask, rotw_enabled) {
+            (Some(mask), true) => mask,
+            (Some(mask), false) if mask & !EDITIONS_NO_ROTW == 0 => mask,
+            (Some(_), false) => {
+                return Err(
+                    "--edition-mask offers Reign of the Warlock but --no-rotw is set".into(),
+                );
+            }
+            (None, true) => EDITIONS_ALL,
+            (None, false) => EDITIONS_NO_ROTW,
+        };
         let restore_generation = match (self.restore_recovery, self.restore_generation) {
             (true, Some(generation)) => Some(generation),
             (false, None) => None,
@@ -245,9 +345,12 @@ impl LinkArgs {
         Ok(Some(LinkServe {
             bind,
             journal_dir,
-            journal_mirror: self.journal_mirror,
+            journal_mirror,
             restore_generation,
             ticket_key_dir: self.ticket_key_dir,
+            manifest,
+            data_hash: self.data_hash,
+            editions,
         }))
     }
 }
@@ -256,49 +359,67 @@ impl LinkArgs {
 pub(crate) struct LinkServe {
     pub bind: SocketAddr,
     pub journal_dir: PathBuf,
-    pub journal_mirror: Option<PathBuf>,
+    pub journal_mirror: PathBuf,
     pub restore_generation: Option<i64>,
     pub ticket_key_dir: Option<PathBuf>,
+    pub manifest: [u8; 32],
+    pub data_hash: Option<[u8; 32]>,
+    pub editions: u16,
 }
 
-/// No off-box copy: the mirror is the local journal itself, so it can never be behind.
-struct LocalMirror(PathBuf);
+/// The journal's copy in a directory of its own: every entry is appended and fsynced before the hub goes on.
+struct DirMirror(FsMirror);
 
-impl Mirror for LocalMirror {
+impl DirMirror {
+    fn open(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        Ok(Self(FsMirror::new(dir.join(MIRROR_FILE))))
+    }
+}
+
+impl Mirror for DirMirror {
     fn lines(&mut self) -> io::Result<Vec<String>> {
-        match fs::read_to_string(&self.0) {
-            Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
+        self.0.lines()
     }
 
-    fn append(&mut self, _: &str) -> io::Result<()> {
-        Ok(())
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        self.0.append(line)
     }
 }
 
-fn settings(dir: &Path, mirror: Option<&Path>, restore_generation: Option<i64>) -> Settings {
-    let mirror: Box<dyn Mirror> = match mirror {
-        Some(path) => Box::new(FsMirror::new(path)),
-        None => Box::new(LocalMirror(dir.join(JOURNAL_FILE))),
-    };
-    Settings {
+pub(super) fn settings(
+    dir: &Path,
+    mirror: &Path,
+    restore_generation: Option<i64>,
+) -> Result<Settings> {
+    check_independent(dir, mirror)?;
+    Ok(Settings {
         dir: dir.to_owned(),
-        mirror,
+        mirror: Box::new(DirMirror::open(mirror)?),
         clock: Box::new(SystemClock::new()),
         policy: Policy::REMOTE,
         restore_generation,
-    }
+    })
 }
 
 impl LinkServe {
-    pub(crate) fn settings(&self) -> Settings {
+    pub(crate) fn settings(&self) -> Result<Settings> {
         settings(
             &self.journal_dir,
-            self.journal_mirror.as_deref(),
+            &self.journal_mirror,
             self.restore_generation,
         )
+    }
+
+    /// The hub's compatibility terms: the realm's manifest and data hash, and the editions it serves.
+    #[cfg(any(test, feature = "quic"))]
+    pub(crate) fn hub_config(&self) -> super::HubConfig {
+        super::HubConfig {
+            expected_manifest: Some(self.manifest),
+            expected_data_hash: self.data_hash,
+            supported_editions: self.editions,
+            ..super::HubConfig::default()
+        }
     }
 }
 
@@ -320,14 +441,7 @@ impl LinkRuntime {
         threads: usize,
         stop: &crate::host::StopHandle,
     ) -> io::Result<Self> {
-        let hub = super::LinkHub::new(
-            handle,
-            link.ticket_key_dir.clone(),
-            super::HubConfig::default(),
-        )?;
-        if link.journal_mirror.is_none() {
-            eprintln!("link: no --link-journal-mirror, the journal has no off-box copy");
-        }
+        let hub = super::LinkHub::new(handle, link.ticket_key_dir.clone(), link.hub_config())?;
         if link.ticket_key_dir.is_none() {
             eprintln!("link: no --ticket-key-dir, no join tickets can be signed");
         }
@@ -371,7 +485,7 @@ impl LinkRuntime {
 pub(crate) struct AdminJob {
     pub db: pg::Config,
     pub journal_dir: PathBuf,
-    pub journal_mirror: Option<PathBuf>,
+    pub journal_mirror: PathBuf,
     pub cmd: AdminCmd,
 }
 
@@ -579,9 +693,13 @@ pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<Ad
     if !db.postgres {
         return Err("the admin commands require --postgres".into());
     }
+    let journal_dir = journal_dir.ok_or("the admin commands require --link-journal-dir")?;
+    let journal_mirror =
+        journal_mirror.ok_or("the admin commands require --link-journal-mirror")?;
+    check_independent(&journal_dir, &journal_mirror)?;
     Ok(AdminJob {
         db: db.into_config()?,
-        journal_dir: journal_dir.ok_or("the admin commands require --link-journal-dir")?,
+        journal_dir,
         journal_mirror,
         cmd,
     })
@@ -618,6 +736,82 @@ fn bundle_for(add: &NodeAdd) -> Result<Option<(LinkBundle, PathBuf)>> {
     Ok(Some((bundle, path.clone())))
 }
 
+/// Whether the key file of a failed `key_stage` can go: the record is certainly absent (`recorded` is `None` when unreadable).
+pub(super) fn record_absent(error: &TxError, recorded: impl FnOnce() -> Option<bool>) -> bool {
+    matches!(error, TxError::Refuse(_) | TxError::Invalid(_)) || recorded() == Some(false)
+}
+
+/// Generate the key file, record its public half, and keep the file unless the record is certainly absent.
+pub(super) fn stage_key(link: &mut Link<'_>, dir: &Path, key_id: u8) -> Result<String> {
+    let public = Keys::generate(dir, key_id)?;
+    let Err(error) = link.key_stage(i16::from(key_id), &public) else {
+        return Ok(format!("ticket key {key_id} staged"));
+    };
+    let path = keys::key_path(dir, key_id);
+    let absent = record_absent(&error, || {
+        let rows = link.read(|s| s.ticket_keys()).ok()?;
+        Some(rows.iter().any(|row| row.key_id == i16::from(key_id)))
+    });
+    if absent {
+        let _ = fs::remove_file(&path);
+        return Err(error.into());
+    }
+    Err(format!(
+        "ticket key {key_id} may be recorded ({error}); the private key file {} was kept: \
+         reconcile it with d2link.ticket_keys before removing it",
+        path.display()
+    )
+    .into())
+}
+
+fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
+    Ok(match cmd {
+        AdminCmd::NodeAdd(add) => {
+            link.node_add(&NodeSpec {
+                node_id: add.id.clone(),
+                gsid: add.gsid,
+                tier: add.tier,
+                max_seats: add.max_seats,
+                lease_ttl_ms: add.lease_ttl_ms,
+                fingerprint: add.fingerprint,
+            })?;
+            format!("node {} added", add.id)
+        }
+        AdminCmd::NodeRekey { id, fingerprint } => {
+            link.node_rekey(id, *fingerprint)?;
+            format!("node {id} rekeyed, the old fingerprint stays as previous")
+        }
+        AdminCmd::NodeRekeyFinish { id } => {
+            link.node_rekey_finish(id)?;
+            format!("node {id} rekey finished, the previous fingerprint is gone")
+        }
+        AdminCmd::NodeRevoke { id } => {
+            let leases = link.node_revoke(id)?;
+            format!("node {id} revoked, {} lease(s) ended", leases.len())
+        }
+        AdminCmd::KeyStage { key_id, dir } => stage_key(link, dir, *key_id)?,
+        AdminCmd::KeyActivate { key_id } => {
+            link.key_activate(i16::from(*key_id))?;
+            format!("ticket key {key_id} activated")
+        }
+        AdminCmd::KeyRetire { key_id } => {
+            link.key_retire(i16::from(*key_id))?;
+            format!("ticket key {key_id} retired")
+        }
+        AdminCmd::KeyEmergency { key_id } => {
+            link.key_emergency(i16::from(*key_id))?;
+            format!("ticket key {key_id} marked compromised, offered seats revoked")
+        }
+        AdminCmd::AccountUnbind { account } => {
+            if link.unbind(account)? {
+                format!("account {account} unbound from its Battle.net identity")
+            } else {
+                format!("account {account} had no binding")
+            }
+        }
+    })
+}
+
 /// Run one admin command offline: it takes the hub's session lock, so the gateway must be stopped.
 pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
     // Checked before anything is committed, so a bad bundle never follows a node that was added.
@@ -625,79 +819,13 @@ pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
         AdminCmd::NodeAdd(add) => bundle_for(add)?,
         _ => None,
     };
-    // Generated first: a recorded key without its file would leave a hub that cannot sign.
-    let staged = match &job.cmd {
-        AdminCmd::KeyStage { key_id, dir } => Some(Keys::generate(dir, *key_id)?),
-        _ => None,
-    };
     let mut store = native::open_link_admin(
         job.db,
         Namespace::Native34,
-        settings(&job.journal_dir, job.journal_mirror.as_deref(), None),
+        settings(&job.journal_dir, &job.journal_mirror, None)?,
     )?;
-    let result = store.with_link(|link| {
-        Ok(match &job.cmd {
-            AdminCmd::NodeAdd(add) => {
-                link.node_add(&NodeSpec {
-                    node_id: add.id.clone(),
-                    gsid: add.gsid,
-                    tier: add.tier,
-                    max_seats: add.max_seats,
-                    lease_ttl_ms: add.lease_ttl_ms,
-                    fingerprint: add.fingerprint,
-                })?;
-                format!("node {} added", add.id)
-            }
-            AdminCmd::NodeRekey { id, fingerprint } => {
-                link.node_rekey(id, *fingerprint)?;
-                format!("node {id} rekeyed, the old fingerprint stays as previous")
-            }
-            AdminCmd::NodeRekeyFinish { id } => {
-                link.node_rekey_finish(id)?;
-                format!("node {id} rekey finished, the previous fingerprint is gone")
-            }
-            AdminCmd::NodeRevoke { id } => {
-                let leases = link.node_revoke(id)?;
-                format!("node {id} revoked, {} lease(s) ended", leases.len())
-            }
-            AdminCmd::KeyStage { key_id, .. } => {
-                let public = staged.ok_or(crate::native::link_pg::TxError::Invalid(
-                    "no key was generated",
-                ))?;
-                link.key_stage(i16::from(*key_id), &public)?;
-                format!("ticket key {key_id} staged")
-            }
-            AdminCmd::KeyActivate { key_id } => {
-                link.key_activate(i16::from(*key_id))?;
-                format!("ticket key {key_id} activated")
-            }
-            AdminCmd::KeyRetire { key_id } => {
-                link.key_retire(i16::from(*key_id))?;
-                format!("ticket key {key_id} retired")
-            }
-            AdminCmd::KeyEmergency { key_id } => {
-                link.key_emergency(i16::from(*key_id))?;
-                format!("ticket key {key_id} marked compromised, offered seats revoked")
-            }
-            AdminCmd::AccountUnbind { account } => {
-                if link.unbind(account)? {
-                    format!("account {account} unbound from its Battle.net identity")
-                } else {
-                    format!("account {account} had no binding")
-                }
-            }
-        })
-    });
-    match result {
-        Ok(message) => println!("{message}"),
-        Err(error) => {
-            // The recorded key never made it: do not leave an orphan private key behind.
-            if let AdminCmd::KeyStage { key_id, dir } = &job.cmd {
-                let _ = fs::remove_file(super::keys::key_path(dir, *key_id));
-            }
-            return Err(error.into());
-        }
-    }
+    let message = store.with_link(|link| Ok(execute(link, &job.cmd)))??;
+    println!("{message}");
     if let Some((bundle, path)) = bundle {
         bundle.save_file(&path).map_err(|error| {
             format!("the node was added but the bundle was not written: {error}")

@@ -3,7 +3,7 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -35,8 +35,12 @@ struct Net {
 
 impl Net {
     fn new() -> Self {
+        Self::with_deadline(Duration::from_millis(600))
+    }
+
+    fn with_deadline(hello_deadline: Duration) -> Self {
         let rig = Rig::with(HubConfig {
-            hello_deadline: Duration::from_millis(600),
+            hello_deadline,
             ..HubConfig::default()
         });
         let identity = Identity::generate_self_signed(&["hub.test".to_owned()]).unwrap();
@@ -337,4 +341,71 @@ fn a_newer_connection_of_the_same_node_supersedes_the_older_with_lsup() {
     );
     assert!(!new_conn.is_closed());
     assert_eq!(net.rig.hub.online_nodes().len(), 1);
+}
+
+#[test]
+fn a_hello_whose_welcome_comes_after_the_deadline_is_closed_with_lpro_and_never_promoted() {
+    let deadline = Duration::from_millis(600);
+    let net = Net::with_deadline(deadline);
+    let peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    // The store is busy past the deadline: a valid Hello arrives in time, but T-HELLO cannot finish.
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let hub = net.rig.hub.clone();
+    let holder = thread::spawn(move || {
+        hub.link().with(|_| {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(WAIT);
+            Ok(())
+        })
+    });
+    held_rx.recv().unwrap();
+    let conn = peer.dial(&net).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    send(&mut stream, &peer.hello(1)).unwrap();
+    thread::sleep(deadline + Duration::from_millis(400));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    assert_eq!(closed_with(&conn, &mut stream), Some(Close::Lpro.code()));
+    assert!(net.rig.hub.online_nodes().is_empty(), "never welcomed");
+    let connected = net
+        .rig
+        .hub
+        .link()
+        .with_mem(|hub, _| hub.is_connected("node-a", 1))
+        .unwrap();
+    assert!(!connected, "the connected guard is released");
+}
+
+#[test]
+fn nothing_is_committed_after_a_terminal_close_even_for_a_valid_group() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (conn, mut stream) = peer.join(&net, 1);
+    let game = open_game(&net.rig, &peer.node, 1);
+    let lease = seat(&net.rig, &peer.node, game, "alice", "Iris", 1);
+    let bytes = group_bytes(
+        &net.rig,
+        game,
+        1,
+        [0; 16],
+        0xB0,
+        vec![wire_seat(&net.rig, &lease, 1, 9, false)],
+    );
+    let before = net.rig.dump();
+    sends_uni(&conn, b"D2SG not a group");
+    sends_uni(&conn, b"zzzz not a magic");
+    assert_eq!(closed_with(&conn, &mut stream), Some(Close::Lpro.code()));
+    // The connection is gone: a valid group sent now reaches nobody and commits nothing.
+    let sent = conn
+        .open_uni(Duration::from_millis(300))
+        .and_then(|mut uni| {
+            uni.write_all(&bytes)?;
+            uni.finish_and_drain(Duration::from_millis(300))
+        });
+    assert!(sent.is_err());
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(net.rig.dump(), before);
 }
