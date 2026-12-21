@@ -188,6 +188,8 @@ pub(crate) enum GameVerdict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotOutcome {
     pub verdicts: Vec<(i64, GameVerdict)>,
+    /// Reconciled kept entries carrying the hub's preserved `password_digest` and monotonic `mgen`.
+    pub kept: Vec<SnapshotEntry>,
     /// Open games the node no longer reports: aborted here, leases revoked.
     pub missing: Vec<i64>,
 }
@@ -211,6 +213,7 @@ pub(crate) fn t_games_snapshot(
         return refuse(Refusal::Lpro);
     }
     let mut verdicts = Vec::with_capacity(entries.len());
+    let mut kept_entries = Vec::with_capacity(entries.len());
     let mut kept = std::collections::BTreeSet::new();
     for entry in entries {
         let Some(mut game) = s.game(entry.game_uid)? else {
@@ -239,6 +242,10 @@ pub(crate) fn t_games_snapshot(
         game.max_players = entry.max_players;
         game.membership_gen = game.membership_gen.max(entry.mgen);
         s.put_game(&game, false)?;
+        let mut reconciled = entry.clone();
+        reconciled.password_digest = game.password_digest.clone();
+        reconciled.mgen = game.membership_gen;
+        kept_entries.push(reconciled);
         kept.insert(entry.game_uid);
         verdicts.push((entry.game_uid, GameVerdict::Keep));
     }
@@ -253,5 +260,9 @@ pub(crate) fn t_games_snapshot(
         revoke_game_leases(s, ctx, game.game_uid)?;
         missing.push(game.game_uid);
     }
-    Ok(SnapshotOutcome { verdicts, missing })
+    Ok(SnapshotOutcome {
+        verdicts,
+        kept: kept_entries,
+        missing,
+    })
 }

@@ -569,15 +569,10 @@ impl LiveSession {
                         })
                         .collect();
                     self.send(ControlFrame::GamesVerdict { entries: reply });
-                    let kept = entries
-                        .iter()
-                        .filter(|e| verdict_of(e.game_uid) == Some(StoredVerdict::Keep))
-                        .cloned()
-                        .collect();
                     self.hub.push_lobby(LobbyEvent::Snapshot {
                         node_id: node(),
                         gsid: self.gsid,
-                        games: kept,
+                        games: out.kept,
                     });
                     for &game_uid in &out.missing {
                         self.hub.push_lobby(LobbyEvent::GameAborted {

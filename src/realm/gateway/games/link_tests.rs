@@ -459,7 +459,7 @@ fn a_snapshot_replaces_one_nodes_games_and_keeps_the_population_of_those_that_pe
 
 #[test]
 fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_digest() {
-    let w = world();
+    let mut w = world();
     let created = w.create("Arena", "swordfish");
     assert_eq!((created.result, created.request_id), (result::OK, 41));
     let request = {
@@ -492,6 +492,58 @@ fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_di
     assert_eq!(w.leases(), 0);
     let joined = w.join("Arena", "swordfish", &seat(7));
     assert_eq!(joined.reply.result, result::OK);
+    // An R1 reconnect GamesSnapshot carrying [0; 32] (the node only knows password_present) must
+    // preserve the hub lobby's password digest rather than clearing it.
+    let snap = ctl::SnapshotGame {
+        game_uid: request.game_uid,
+        local_id: created.game_token,
+        mgen: 1,
+        name: "Arena".into(),
+        password_digest: [0; 32],
+        difficulty: request.difficulty,
+        game_flags: request.game_flags,
+        creator_level: request.creator_level,
+        level_difference: request.level_difference,
+        max_players: request.max_players,
+        seats: Vec::new(),
+    };
+    let (_, out) = {
+        let mut conn = w.sim.finish();
+        let res = conn.send(ControlFrame::GamesSnapshot { games: vec![snap] });
+        w.sim = Sim::start(conn);
+        res
+    };
+    assert_eq!(out.len(), 1);
+    lock(&w.games).tick().unwrap();
+    {
+        let games = lock(&w.games);
+        let handle = games.find("arena").unwrap();
+        assert!(games.games[&handle].passworded());
+    }
+    let mut rival = hero();
+    rival.account = "bob".into();
+    rival.name = "Nova".into();
+    seed_character(&w.rig, "bob", "Nova");
+    w.rig.link(|l| l.bind("bob", [0xbb; 32])).unwrap();
+    let rival_seat = Seat {
+        identity: Some(VerifiedIdentity {
+            user_hash: [0xbb; 32],
+            entitlements: 7,
+        }),
+        conn: Some(8),
+    };
+    let empty_pw = Access::Shared(&w.games)
+        .join(&rival, &join_req("Arena", ""), true, true, &rival_seat)
+        .unwrap();
+    assert_eq!(empty_pw.reply.result, result::JOIN_WRONG_PASSWORD);
+    let wrong_pw = Access::Shared(&w.games)
+        .join(&rival, &join_req("Arena", "swordfish "), true, true, &rival_seat)
+        .unwrap();
+    assert_eq!(wrong_pw.reply.result, result::JOIN_WRONG_PASSWORD);
+    let right_pw = Access::Shared(&w.games)
+        .join(&rival, &join_req("Arena", "swordfish"), true, true, &rival_seat)
+        .unwrap();
+    assert_eq!(right_pw.reply.result, result::OK);
     // A second create of the same name is refused while the first exists.
     assert_eq!(w.create("ARENA", "").result, result::GAME_EXISTS);
 }
