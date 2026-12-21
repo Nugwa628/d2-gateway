@@ -191,11 +191,25 @@ pub(crate) fn start(
 pub(crate) fn start_link(
     address: SocketAddr,
     config: pg::Config,
+    namespace: Namespace,
     settings: link_pg::hub::Settings,
 ) -> io::Result<listener::Service> {
-    let mut engine = Engine::open(Backend::Postgres(config), Namespace::Native34)?;
+    let mut engine = Engine::open(Backend::Postgres(config), namespace)?;
     engine.start_link(settings)?;
     listener::Service::start(address, engine)
+}
+
+/// Open the realm database for an offline admin command: takes the hub session lock like `start_link`.
+// Called by the admin CLI lane.
+#[allow(dead_code)]
+pub(crate) fn open_link_admin(
+    config: pg::Config,
+    namespace: Namespace,
+    settings: link_pg::hub::Settings,
+) -> io::Result<pg::Pg> {
+    let mut pg = pg::Pg::open(config, namespace)?;
+    pg.start_link(settings)?;
+    Ok(pg)
 }
 
 #[cfg(test)]
@@ -249,12 +263,57 @@ impl Claims {
     }
 }
 
-/// The seam the link hub uses to run `d2link` transactions on the store's PostgreSQL session.
+/// An in-memory `d2link` store with its hub, for deterministic tests with virtual clocks.
+#[cfg(test)]
+pub(crate) struct MemLink {
+    pub hub: link_pg::hub::Hub,
+    pub backend: link_pg::MemBackend,
+}
+
+/// The seam the link hub uses to run `d2link` transactions: the store's PostgreSQL session, or memory in tests.
 #[derive(Clone, Default)]
 #[allow(dead_code)]
-pub(crate) struct LinkHandle(Option<Weak<Mutex<Engine>>>);
+pub(crate) enum LinkHandle {
+    /// Not in link mode.
+    #[default]
+    None,
+    Postgres(Weak<Mutex<Engine>>),
+    #[cfg(test)]
+    Memory(std::sync::Arc<Mutex<MemLink>>),
+}
 
 impl LinkHandle {
+    #[allow(dead_code)] // called by the node and admin lanes
+    pub(crate) fn is_active(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Postgres(engine) => engine.strong_count() > 0,
+            #[cfg(test)]
+            Self::Memory(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory(hub: link_pg::hub::Hub, backend: link_pg::MemBackend) -> Self {
+        Self::Memory(std::sync::Arc::new(Mutex::new(MemLink { hub, backend })))
+    }
+
+    /// Inspect or drive the in-memory hub and backend; `None` when this is not a memory handle.
+    #[cfg(test)]
+    pub(crate) fn with_mem<T>(
+        &self,
+        f: impl FnOnce(&mut link_pg::hub::Hub, &mut link_pg::MemBackend) -> T,
+    ) -> Option<T> {
+        let Self::Memory(mem) = self else {
+            return None;
+        };
+        let mut mem = mem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let MemLink { hub, backend } = &mut *mem;
+        Some(f(hub, backend))
+    }
+
     #[allow(dead_code)] // called by the link hub lane
     pub(crate) fn with<T>(
         &self,
@@ -262,7 +321,16 @@ impl LinkHandle {
     ) -> link_pg::TxResult<T> {
         use link_pg::TxError;
         let store = || TxError::Store(io::Error::other(FAILED));
-        let engine = self.0.as_ref().and_then(Weak::upgrade).ok_or_else(store)?;
+        let engine = match self {
+            Self::None => return Err(TxError::Invalid("link mode is not running")),
+            #[cfg(test)]
+            Self::Memory(mem) => {
+                let mut mem = mem.lock().map_err(|_| store())?;
+                let MemLink { hub, backend } = &mut *mem;
+                return body(&mut link_pg::link::Link { hub, backend });
+            }
+            Self::Postgres(engine) => engine.upgrade().ok_or_else(store)?,
+        };
         let mut engine = engine.lock().map_err(|_| store())?;
         if engine.failed {
             return Err(store());
@@ -353,7 +421,7 @@ impl Storage {
     }
 }
 
-struct Engine {
+pub(crate) struct Engine {
     namespace: Namespace,
     fencing: FencingMode,
     storage: Storage,

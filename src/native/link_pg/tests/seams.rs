@@ -12,7 +12,10 @@ use crate::native::{
     Backend, Db, Engine, FenceToken, FencingMode, LinkHandle, Namespace, Reply, Storage, Value,
     dispatch,
     fence::Access,
-    link_pg::{clock::ManualClock, journal::MemMirror, link::Link, model::*},
+    link_pg::{
+        MemBackend, clock::ManualClock, hub::Hub, journal::MemMirror, link::Link, mem::MemState,
+        model::*,
+    },
     pg::{Fixture, Pg},
 };
 
@@ -150,7 +153,7 @@ impl EngineRig {
             .unwrap();
         assert_eq!(engine.fencing, FencingMode::Required);
         let engine = Arc::new(Mutex::new(engine));
-        let handle = LinkHandle(Some(Arc::downgrade(&engine)));
+        let handle = LinkHandle::Postgres(Arc::downgrade(&engine));
         Self {
             engine,
             handle,
@@ -344,17 +347,49 @@ fn a_database_with_d2link_but_no_profile_is_refused() {
 
 #[test]
 #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn link_mode_needs_the_native_profile() {
+fn link_mode_runs_on_the_legacy_profile() {
     let fixture = Fixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let mut legacy = Pg::open(fixture.config(), Namespace::Legacy).unwrap();
-    let error = legacy
-        .start_link(settings(
+    let mut legacy = crate::native::open_link_admin(
+        fixture.config(),
+        Namespace::Legacy,
+        settings(
             dir.path(),
             &MemMirror::default(),
             &ManualClock::new(T0),
             None,
-        ))
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        ),
+    )
+    .unwrap();
+    assert!(legacy.with_link(|link| link.read(|_| Ok(()))).is_ok());
+}
+
+#[test]
+fn a_memory_handle_runs_link_transactions_and_exposes_its_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(T0);
+    let mut backend = MemBackend {
+        state: MemState::new(Namespace::Native34, [9; 16]),
+    };
+    let hub = Hub::start(
+        &mut backend,
+        settings(dir.path(), &MemMirror::default(), &clock, None),
+    )
+    .unwrap();
+    let handle = LinkHandle::in_memory(hub, backend);
+    assert!(handle.is_active());
+    handle.with(|link| link.read(|_| Ok(()))).unwrap();
+    let nodes = handle.with_mem(|_hub, backend| backend.state.nodes.len());
+    assert_eq!(nodes, Some(0));
+}
+
+#[test]
+fn a_handle_outside_link_mode_is_inactive_and_refuses_transactions() {
+    let handle = LinkHandle::default();
+    assert!(!handle.is_active());
+    assert!(handle.with_mem(|_, _| ()).is_none());
+    assert!(matches!(
+        handle.with(|link| link.read(|_| Ok(()))),
+        Err(TxError::Invalid(_))
+    ));
 }

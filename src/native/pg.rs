@@ -30,7 +30,7 @@ pub(crate) struct Config {
     pub password_file: Option<PathBuf>,
 }
 
-pub(super) struct Pg {
+pub(crate) struct Pg {
     client: Client,
     namespace: Namespace,
     // PostgreSQL permits the same session to take a lock repeatedly. Track
@@ -243,13 +243,7 @@ impl Pg {
     }
 
     /// Take the single-hub session lock, migrate `d2link` and start the hub.
-    pub(super) fn start_link(&mut self, settings: Settings) -> io::Result<()> {
-        if self.namespace != Namespace::Native34 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "link mode requires the Native34 profile",
-            ));
-        }
+    pub(crate) fn start_link(&mut self, settings: Settings) -> io::Result<()> {
         if self.hub.is_some() {
             return Err(io::Error::other("link mode is already running"));
         }
@@ -288,7 +282,7 @@ impl Pg {
     }
 
     /// Run link transactions on this session. A store failure poisons the caller.
-    pub(super) fn with_link<T>(
+    pub(crate) fn with_link<T>(
         &mut self,
         body: impl FnOnce(&mut link_pg::link::Link<'_>) -> TxResult<T>,
     ) -> TxResult<T> {

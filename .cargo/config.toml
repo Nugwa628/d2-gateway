@@ -12,3 +12,5 @@ d2-realm-tls = { path = "../d2-proto/crates/d2-realm-tls" }
 d2-save = { path = "../d2-proto/crates/d2-save" }
 d2-tables = { path = "../d2-proto/crates/d2-tables" }
 d2-transport = { path = "../d2-proto/crates/d2-transport" }
+d2-link = { path = "../d2-proto/crates/d2-link" }
+d2-tickets = { path = "../d2-proto/crates/d2-tickets" }

@@ -10,10 +10,13 @@ publish = false
 
 [dependencies]
 bincode = "=2.0.1"
+bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a214d3f0045e78b83444143362ba996cf1da" }
 ctrlc = { version = "=3.5.2", features = ["termination"] }
 d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["server"] }
+d2-link = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-tickets = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-transport = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 getrandom = "=0.4.3"
 postgres = { version = "0.19", default-features = false }
@@ -23,7 +26,7 @@ serde_json = "1"
 subtle = "=2.6.1"
 
 [features]
-quic = ["d2-transport/quic", "d2-bnet/quic"]
+quic = ["d2-transport/quic", "d2-bnet/quic", "d2-link/quic"]
 
 [dev-dependencies]
 d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", features = ["client", "server"] }

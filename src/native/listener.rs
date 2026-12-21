@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Claims, Engine, LinkHandle, Namespace, Storage, resp};
+use super::{Claims, Engine, FencingMode, LinkHandle, Namespace, Storage, resp};
 
 // Leave space for the game hosts and registry alongside 256 lobby sessions.
 const MAX_CONNECTIONS: usize = 288;
@@ -41,10 +41,15 @@ impl Service {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let postgres = matches!(engine.storage, Storage::Postgres(_));
+        let linking = engine.fencing == FencingMode::Required;
         let namespace = engine.namespace;
         let engine = Arc::new(Mutex::new(engine));
         let claims = Claims(postgres.then(|| Arc::downgrade(&engine)));
-        let link = LinkHandle(postgres.then(|| Arc::downgrade(&engine)));
+        let link = if postgres && linking {
+            LinkHandle::Postgres(Arc::downgrade(&engine))
+        } else {
+            LinkHandle::None
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
