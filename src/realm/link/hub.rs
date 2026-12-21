@@ -1,0 +1,672 @@
+//! `LinkHub`: the live node sessions, the lobby event queue, request waiters, ticket keys and the maintenance sweep.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use d2_link::SeatRecord;
+use d2_link::control::{ControlFrame, LinkEvent, REQUEST_KIND_CREATE_GAME, RpcBody, SeatOffer};
+use d2_realm::GsEndpoint;
+use d2_tickets::{SignedTicket, TicketBody, TicketError};
+
+use super::{
+    keys::Keys,
+    session::{LiveSession, Outbound},
+};
+use crate::{
+    host::StopHandle,
+    native::{
+        LinkHandle,
+        link_pg::{
+            TxError, TxResult,
+            model::{Game, Lease},
+            tx::{games::SnapshotEntry, hello::SweepReport},
+        },
+    },
+};
+
+/// Why a swept or revoked lease is announced to its owner node (`LeaseRevoked.reason`).
+pub(crate) const REVOKE_EXPIRED: u8 = 0;
+pub(crate) const REVOKE_REVOKED: u8 = 1;
+
+const LOBBY_QUEUE_LIMIT: usize = 16_384;
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
+const GC_EVERY: Duration = Duration::from_secs(3600);
+const CERT_SYNC_EVERY: Duration = Duration::from_secs(10);
+const MAINTENANCE_TICK: Duration = Duration::from_millis(250);
+
+/// How a sale block on a `D2SG` seat maps onto the realm's sale ledger (the wire carries only id and count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SojTerms {
+    pub scope: u32,
+    pub threshold: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HubConfig {
+    pub heartbeat_ms: u32,
+    /// Stream 0 and a valid `Hello` must arrive, and the `Welcome` be written, within this.
+    pub hello_deadline: Duration,
+    /// The realm's mod manifest digest: a `Hello` or `SeatTake` presenting another one is refused.
+    pub expected_manifest: Option<[u8; 32]>,
+    pub soj: SojTerms,
+    pub ingest_per_node: usize,
+    pub ingest_total: usize,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_ms: d2_link::HEARTBEAT_INTERVAL_MS,
+            hello_deadline: Duration::from_secs(10),
+            expected_manifest: None,
+            soj: SojTerms {
+                scope: 0,
+                threshold: 1,
+            },
+            ingest_per_node: 2,
+            ingest_total: 8,
+        }
+    }
+}
+
+/// What the gateway lobby learns from the nodes, in arrival order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LobbyEvent {
+    /// A node's authenticated report after (re)connecting: the games the hub kept.
+    Snapshot {
+        node_id: String,
+        gsid: i32,
+        games: Vec<SnapshotEntry>,
+    },
+    GameOpened {
+        node_id: String,
+        gsid: i32,
+        game_uid: i64,
+        local_id: i32,
+    },
+    GameClosed {
+        node_id: String,
+        game_uid: i64,
+    },
+    GameAborted {
+        node_id: String,
+        game_uid: i64,
+    },
+    NodeDisconnected {
+        node_id: String,
+        gsid: i32,
+    },
+    RawEvents {
+        node_id: String,
+        gsid: i32,
+        events: Vec<LinkEvent>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OnlineNode {
+    pub node_id: String,
+    pub gsid: i32,
+    pub generation: i64,
+    pub max_seats: u16,
+    pub endpoint: GsEndpoint,
+    pub cert_sha256: [u8; 32],
+    pub acked_key_ids: Vec<u8>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+enum SlotState<T> {
+    Pending,
+    Done(T),
+    Closed,
+}
+
+/// One reply a caller waits for.
+pub(super) struct Slot<T> {
+    state: Mutex<SlotState<T>>,
+    ready: Condvar,
+}
+
+impl<T> Slot<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SlotState::Pending),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn finish(&self, next: SlotState<T>) {
+        let mut state = lock(&self.state);
+        if matches!(*state, SlotState::Pending) {
+            *state = next;
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> io::Result<T> {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        loop {
+            match std::mem::replace(&mut *state, SlotState::Pending) {
+                SlotState::Done(value) => return Ok(value),
+                SlotState::Closed => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "the node link closed before the reply",
+                    ));
+                }
+                SlotState::Pending => {}
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the node did not answer in time",
+                ));
+            };
+            state = self
+                .ready
+                .wait_timeout(state, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+type RpcKey = (String, i64, u64);
+type OfferKey = (String, i64, i64, i64);
+
+#[derive(Default)]
+struct Waiters {
+    rpc: BTreeMap<RpcKey, Arc<Slot<Vec<u8>>>>,
+    offers: BTreeMap<OfferKey, Arc<Slot<bool>>>,
+}
+
+#[derive(Default)]
+struct PermitState {
+    total: usize,
+    nodes: BTreeMap<String, usize>,
+}
+
+/// Bounded ingest of uni streams: a stream is read only while its node and the hub have a permit.
+pub(crate) struct Permits {
+    per_node: usize,
+    total: usize,
+    state: Mutex<PermitState>,
+    freed: Condvar,
+}
+
+impl Permits {
+    fn new(per_node: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            per_node: per_node.max(1),
+            total: total.max(1),
+            state: Mutex::default(),
+            freed: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn acquire(self: &Arc<Self>, node_id: &str, wait: Duration) -> Option<IngestPermit> {
+        let deadline = Instant::now() + wait;
+        let mut state = lock(&self.state);
+        loop {
+            let held = state.nodes.get(node_id).copied().unwrap_or(0);
+            if state.total < self.total && held < self.per_node {
+                state.total += 1;
+                *state.nodes.entry(node_id.to_owned()).or_default() += 1;
+                return Some(IngestPermit {
+                    permits: Arc::clone(self),
+                    node_id: node_id.to_owned(),
+                });
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            state = self
+                .freed
+                .wait_timeout(state, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+pub(crate) struct IngestPermit {
+    permits: Arc<Permits>,
+    node_id: String,
+}
+
+impl Drop for IngestPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.permits.state);
+        state.total -= 1;
+        if let Some(held) = state.nodes.get_mut(&self.node_id) {
+            *held -= 1;
+            if *held == 0 {
+                state.nodes.remove(&self.node_id);
+            }
+        }
+        drop(state);
+        self.permits.freed.notify_all();
+    }
+}
+
+struct Inner {
+    link: LinkHandle,
+    config: HubConfig,
+    key_dir: Option<PathBuf>,
+    keys: RwLock<Keys>,
+    live: Mutex<BTreeMap<String, Arc<LiveSession>>>,
+    lobby: Mutex<VecDeque<LobbyEvent>>,
+    waiters: Mutex<Waiters>,
+    permits: Arc<Permits>,
+    #[cfg(feature = "quic")]
+    allowlist: d2_transport::quic::NodeCertAllowlist,
+}
+
+/// The hub's shared state: clones are handles to the same hub.
+#[derive(Clone)]
+pub(crate) struct LinkHub(Arc<Inner>);
+
+impl LinkHub {
+    pub(crate) fn new(
+        link: LinkHandle,
+        key_dir: Option<PathBuf>,
+        config: HubConfig,
+    ) -> io::Result<Self> {
+        let hub = Self(Arc::new(Inner {
+            permits: Permits::new(config.ingest_per_node, config.ingest_total),
+            link,
+            config,
+            key_dir,
+            keys: RwLock::new(Keys::empty()),
+            live: Mutex::default(),
+            lobby: Mutex::default(),
+            waiters: Mutex::default(),
+            #[cfg(feature = "quic")]
+            allowlist: d2_transport::quic::NodeCertAllowlist::new(),
+        }));
+        hub.reload_keys_quiet()?;
+        hub.reload_certs().map_err(store_error)?;
+        Ok(hub)
+    }
+
+    pub(crate) fn link(&self) -> &LinkHandle {
+        &self.0.link
+    }
+
+    pub(super) fn config(&self) -> &HubConfig {
+        &self.0.config
+    }
+
+    pub(crate) fn permits(&self) -> &Arc<Permits> {
+        &self.0.permits
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn allowlist(&self) -> d2_transport::quic::NodeCertAllowlist {
+        self.0.allowlist.clone()
+    }
+
+    /// The hub's authorization clock in Unix milliseconds: what `Welcome`, acks and tickets are stamped with.
+    pub(crate) fn hub_unix_ms(&self) -> u64 {
+        let now = self
+            .0
+            .link
+            .with(|l| l.hub.auth_now().map_err(TxError::Store))
+            .map_or(0, |ts| ts.0);
+        u64::try_from(now / 1000).unwrap_or(0)
+    }
+
+    /// The fence margin `Welcome` tells nodes, from the hub's policy.
+    pub(super) fn margin_ms(&self) -> u32 {
+        let margin = self
+            .0
+            .link
+            .with(|l| Ok(l.hub.policy.margin))
+            .unwrap_or(Duration::ZERO);
+        u32::try_from(margin.as_millis()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn online_nodes(&self) -> Vec<OnlineNode> {
+        lock(&self.0.live).values().map(|s| s.online()).collect()
+    }
+
+    pub(super) fn session(&self, node_id: &str) -> Option<Arc<LiveSession>> {
+        lock(&self.0.live).get(node_id).cloned()
+    }
+
+    pub(crate) fn open_games(&self) -> TxResult<Vec<Game>> {
+        self.0.link.with(|l| l.open_games())
+    }
+
+    /// Re-read the certificates of every enrolled, unrevoked node into the live mTLS allowlist.
+    pub(crate) fn reload_certs(&self) -> TxResult<()> {
+        let certs = self.0.link.with(|l| l.certs())?;
+        #[cfg(feature = "quic")]
+        self.0.allowlist.replace(certs.iter().map(|cert| cert.fp));
+        #[cfg(not(feature = "quic"))]
+        drop(certs);
+        Ok(())
+    }
+
+    pub(crate) fn drain_lobby_events(&self) -> Vec<LobbyEvent> {
+        lock(&self.0.lobby).drain(..).collect()
+    }
+
+    pub(super) fn push_lobby(&self, event: LobbyEvent) {
+        let mut queue = lock(&self.0.lobby);
+        if queue.len() >= LOBBY_QUEUE_LIMIT {
+            queue.pop_front();
+        }
+        queue.push_back(event);
+    }
+
+    // ---- ticket keys -------------------------------------------------------------------------------------------
+
+    pub(crate) fn active_signing_key(&self) -> Option<u8> {
+        self.read_keys().active_key_id()
+    }
+
+    pub(crate) fn sign_ticket(
+        &self,
+        key_id: u8,
+        body: &TicketBody,
+    ) -> Result<SignedTicket, TicketError> {
+        self.read_keys().sign(key_id, body)
+    }
+
+    pub(super) fn public_keys(&self) -> Vec<d2_tickets::PublicKeyEntry> {
+        self.read_keys().public_entries().to_vec()
+    }
+
+    fn read_keys(&self) -> std::sync::RwLockReadGuard<'_, Keys> {
+        self.0
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reload_keys_quiet(&self) -> io::Result<()> {
+        let rows = self
+            .0
+            .link
+            .with(|l| l.read(|s| s.ticket_keys()))
+            .map_err(store_error)?;
+        let keys = match &self.0.key_dir {
+            Some(dir) => Keys::load(&rows, dir)?,
+            None if rows.is_empty() => Keys::empty(),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ticket keys are recorded: --ticket-key-dir is required",
+                ));
+            }
+        };
+        *self
+            .0
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
+        Ok(())
+    }
+
+    /// Re-read the recorded keys and files, then push the new public set to every connected node.
+    pub(crate) fn reload_keys(&self) -> io::Result<()> {
+        self.reload_keys_quiet()?;
+        self.broadcast_keys_update();
+        Ok(())
+    }
+
+    pub(crate) fn broadcast_keys_update(&self) {
+        let keys = self.public_keys();
+        let sessions: Vec<_> = lock(&self.0.live).values().cloned().collect();
+        for session in sessions {
+            session.try_send(ControlFrame::KeysUpdate { keys: keys.clone() });
+        }
+    }
+
+    // ---- sessions ----------------------------------------------------------------------------------------------
+
+    /// Make `live` the node's session; an older one is told to close with `LSUP`, outside any transaction.
+    pub(super) fn register(&self, live: &Arc<LiveSession>) {
+        let previous = lock(&self.0.live).insert(live.node_id().to_owned(), Arc::clone(live));
+        if let Some(previous) = previous {
+            previous.supersede();
+        }
+    }
+
+    /// Drop `live` from the map only while it is still the node's current session (R5(g)).
+    pub(super) fn unregister(&self, live: &LiveSession) {
+        let removed = {
+            let mut sessions = lock(&self.0.live);
+            match sessions.get(live.node_id()) {
+                Some(current) if std::ptr::eq(Arc::as_ptr(current), live) => {
+                    sessions.remove(live.node_id())
+                }
+                _ => None,
+            }
+        };
+        self.close_waiters(live.node_id(), live.generation());
+        if removed.is_some() {
+            self.push_lobby(LobbyEvent::NodeDisconnected {
+                node_id: live.node_id().to_owned(),
+                gsid: live.gsid(),
+            });
+        }
+    }
+
+    fn close_waiters(&self, node_id: &str, generation: i64) {
+        let mut waiters = lock(&self.0.waiters);
+        waiters.rpc.retain(|(node, gen_, _), slot| {
+            let ours = node == node_id && *gen_ == generation;
+            if ours {
+                slot.finish(SlotState::Closed);
+            }
+            !ours
+        });
+        waiters.offers.retain(|(node, gen_, ..), slot| {
+            let ours = node == node_id && *gen_ == generation;
+            if ours {
+                slot.finish(SlotState::Closed);
+            }
+            !ours
+        });
+    }
+
+    pub(super) fn complete_rpc(
+        &self,
+        node_id: &str,
+        generation: i64,
+        request_id: u64,
+        reply: Vec<u8>,
+    ) {
+        let slot = lock(&self.0.waiters)
+            .rpc
+            .get(&(node_id.to_owned(), generation, request_id))
+            .cloned();
+        if let Some(slot) = slot {
+            slot.finish(SlotState::Done(reply));
+        }
+    }
+
+    pub(super) fn complete_offer(
+        &self,
+        node_id: &str,
+        generation: i64,
+        lease: i64,
+        epoch: i64,
+        ok: bool,
+    ) {
+        let slot = lock(&self.0.waiters)
+            .offers
+            .get(&(node_id.to_owned(), generation, lease, epoch))
+            .cloned();
+        if let Some(slot) = slot {
+            slot.finish(SlotState::Done(ok));
+        }
+    }
+
+    // ---- hub to node -------------------------------------------------------------------------------------------
+
+    fn online(&self, node_id: &str) -> io::Result<Arc<LiveSession>> {
+        self.session(node_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the node has no live link"))
+    }
+
+    /// A control RPC to a node, waited for off every lock the caller holds; the payload is a `CreateGameRequest`.
+    pub(crate) fn send_request(
+        &self,
+        node_id: &str,
+        request_id: u16,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        let live = self.online(node_id)?;
+        let key = (node_id.to_owned(), live.generation(), u64::from(request_id));
+        let slot = Slot::new();
+        {
+            let mut waiters = lock(&self.0.waiters);
+            if waiters.rpc.contains_key(&key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "that request id is already in flight",
+                ));
+            }
+            waiters.rpc.insert(key.clone(), Arc::clone(&slot));
+        }
+        let frame = ControlFrame::Request(RpcBody {
+            request_id: u64::from(request_id),
+            kind: REQUEST_KIND_CREATE_GAME,
+            payload,
+        });
+        let result = if live.try_send(frame) {
+            slot.wait(timeout)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the node link is backed up",
+            ))
+        };
+        lock(&self.0.waiters).rpc.remove(&key);
+        result
+    }
+
+    /// `SeatOffer` then its `D2SR` record; `Ok(true)` when the node acknowledged the offer.
+    pub(crate) fn send_seat_offer(
+        &self,
+        node_id: &str,
+        offer: SeatOffer,
+        record: SeatRecord,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        let live = self.online(node_id)?;
+        let record = record
+            .encode()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        let lease = i64::try_from(offer.lease_id).unwrap_or(i64::MAX);
+        let epoch = i64::try_from(offer.lease_epoch).unwrap_or(i64::MAX);
+        let key = (node_id.to_owned(), live.generation(), lease, epoch);
+        let slot = Slot::new();
+        {
+            let mut waiters = lock(&self.0.waiters);
+            if waiters.offers.contains_key(&key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "that seat offer is already in flight",
+                ));
+            }
+            waiters.offers.insert(key.clone(), Arc::clone(&slot));
+        }
+        let queued = live.try_push(Outbound::Offer {
+            frame: ControlFrame::SeatOffer(offer),
+            record,
+        });
+        let result = if queued {
+            slot.wait(timeout)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the node link is backed up",
+            ))
+        };
+        lock(&self.0.waiters).offers.remove(&key);
+        result
+    }
+
+    /// Tell the lease's owner it is gone, if that owner's current session is the one that held it.
+    pub(crate) fn notify_lease_revoked(&self, lease: &Lease, reason: u8) {
+        let Some(live) = self.session(&lease.owner_node) else {
+            return;
+        };
+        if live.generation() == lease.link_epoch {
+            live.try_send(ControlFrame::LeaseRevoked {
+                lease_id: super::convert::uint(lease.lease_id),
+                lease_epoch: super::convert::uint(lease.lease_epoch),
+                reason,
+            });
+        }
+    }
+
+    // ---- maintenance -------------------------------------------------------------------------------------------
+
+    /// One sweep: expire overdue leases and reservations, and tell the owning nodes.
+    pub(crate) fn sweep(&self) -> TxResult<SweepReport> {
+        let (report, ended) = self.0.link.with(|l| l.sweep())?;
+        for lease in &ended {
+            self.notify_lease_revoked(lease, REVOKE_EXPIRED);
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn gc(&self) -> TxResult<()> {
+        self.0.link.with(|l| l.gc()).map(drop)
+    }
+
+    /// The sweeper, collector and certificate syncer; it ends with `stop`.
+    pub(crate) fn spawn_maintenance(&self, stop: StopHandle) -> io::Result<JoinHandle<()>> {
+        let hub = self.clone();
+        thread::Builder::new()
+            .name("link-maintenance".into())
+            .spawn(move || {
+                let mut last = (Instant::now(), Instant::now(), Instant::now());
+                while !stop.is_requested() {
+                    thread::sleep(MAINTENANCE_TICK);
+                    let now = Instant::now();
+                    if now.duration_since(last.0) >= SWEEP_EVERY {
+                        last.0 = now;
+                        report("sweep", hub.sweep().map(drop));
+                    }
+                    if now.duration_since(last.1) >= CERT_SYNC_EVERY {
+                        last.1 = now;
+                        report("certificate sync", hub.reload_certs());
+                    }
+                    if now.duration_since(last.2) >= GC_EVERY {
+                        last.2 = now;
+                        report("collection", hub.gc());
+                    }
+                }
+            })
+    }
+}
+
+fn report(what: &str, result: TxResult<()>) {
+    if let Err(error) = result {
+        eprintln!("link {what} failed: {error}");
+    }
+}
+
+pub(super) fn store_error(error: TxError) -> io::Error {
+    match error {
+        TxError::Store(error) => error,
+        other => io::Error::other(other.to_string()),
+    }
+}

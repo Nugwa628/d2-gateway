@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 pub mod gateway;
+pub(crate) mod link;
 mod store;
 mod wire;
 

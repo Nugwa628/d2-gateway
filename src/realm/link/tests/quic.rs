@@ -1,0 +1,340 @@
+//! The `:6114` endpoint over loopback QUIC with real mutual TLS: admission, the `Hello` deadline, ingest and supersede.
+
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use d2_link::{control::ControlFrame, read_control_frame, write_control_frame};
+use d2_transport::{
+    ServerTrust,
+    quic::{ALPN_PING, ClientEndpointConfig, Identity, QuicConn, QuicEndpoint, QuicStream},
+};
+
+use super::{Node, Rig, WireOutcome, endpoint, group_bytes, open_game, seat, wire_seat};
+use crate::native::link_pg::tx::admin::NodeSpec;
+use crate::{
+    host::StopHandle,
+    realm::link::{Close, HubConfig, endpoint::Endpoint},
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A hub with its `:6114` endpoint bound to loopback and served on a thread.
+struct Net {
+    rig: Rig,
+    addr: SocketAddr,
+    trust: ServerTrust,
+    endpoint: Arc<Endpoint>,
+    stop: StopHandle,
+    server: Option<JoinHandle<()>>,
+}
+
+impl Net {
+    fn new() -> Self {
+        let rig = Rig::with(HubConfig {
+            hello_deadline: Duration::from_millis(600),
+            ..HubConfig::default()
+        });
+        let identity = Identity::generate_self_signed(&["hub.test".to_owned()]).unwrap();
+        let trust = ServerTrust::Pinned {
+            fingerprint: identity.fingerprint(),
+        };
+        let endpoint = Arc::new(
+            Endpoint::bind("127.0.0.1:0".parse().unwrap(), identity, 1, &rig.hub).unwrap(),
+        );
+        let addr = endpoint.local_addr().unwrap();
+        let stop = StopHandle::default();
+        let server = {
+            let (endpoint, stop) = (Arc::clone(&endpoint), stop.clone());
+            thread::spawn(move || endpoint.serve(&stop).unwrap())
+        };
+        Self {
+            rig,
+            addr,
+            trust,
+            endpoint,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    fn client(&self) -> Arc<QuicEndpoint> {
+        QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            connect_timeout: WAIT,
+            ..ClientEndpointConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// Enroll a node under its real certificate fingerprint and let the live allowlist see it.
+    fn enroll(&self, id: &str, gsid: i32, identity: &Identity) {
+        self.rig
+            .link(|l| {
+                l.node_add(&NodeSpec {
+                    node_id: id.to_owned(),
+                    gsid,
+                    tier: 1,
+                    max_seats: 64,
+                    lease_ttl_ms: 30_000,
+                    fingerprint: identity.fingerprint(),
+                })
+            })
+            .unwrap();
+        self.rig.hub.reload_certs().unwrap();
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.stop.request_stop();
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+/// One node process: its certificate, its client endpoint and its connection to the hub.
+struct Peer {
+    identity: Identity,
+    node: Node,
+    quic: Arc<QuicEndpoint>,
+}
+
+impl Peer {
+    fn new(net: &Net, id: &str, boot: u8) -> Self {
+        let identity = Identity::generate_self_signed(&[id.to_owned()]).unwrap();
+        Self {
+            node: Node::new(id, 0, boot),
+            identity,
+            quic: net.client(),
+        }
+    }
+
+    fn dial(&self, net: &Net) -> io::Result<QuicConn> {
+        self.quic.connect_node(net.addr, &net.trust, &self.identity)
+    }
+
+    fn hello(&self, nonce: u8) -> ControlFrame {
+        let ControlFrame::Hello(mut hello) =
+            self.node.hello(self.node.generation, nonce, 1, Vec::new())
+        else {
+            unreachable!()
+        };
+        let mut presented = endpoint(0);
+        presented.node_cert_sha256 = self.identity.fingerprint();
+        hello.endpoint = presented;
+        ControlFrame::Hello(hello)
+    }
+
+    /// Dial, send `Hello` on stream 0 and read the answer.
+    fn greet(&self, net: &Net, nonce: u8) -> (QuicConn, QuicStream, ControlFrame) {
+        let conn = self.dial(net).unwrap();
+        let mut stream = conn.open_bi().unwrap();
+        send(&mut stream, &self.hello(nonce)).unwrap();
+        let answer = next_frame(&mut stream).unwrap();
+        (conn, stream, answer)
+    }
+
+    /// The first answer to a `Hello`, or the error an admission refusal shows as.
+    fn try_greet(&self, net: &Net, nonce: u8) -> io::Result<ControlFrame> {
+        let conn = self.dial(net)?;
+        let mut stream = conn.open_bi()?;
+        send(&mut stream, &self.hello(nonce))?;
+        next_frame(&mut stream)
+    }
+
+    /// Greet, require a `Welcome`, and adopt its generation and incarnation.
+    fn join(&mut self, net: &Net, nonce: u8) -> (QuicConn, QuicStream) {
+        let (conn, stream, answer) = self.greet(net, nonce);
+        let ControlFrame::Welcome(welcome) = answer else {
+            panic!("expected Welcome, got {answer:?}");
+        };
+        self.node.generation = welcome.gen_;
+        self.node.incarnation = welcome.incarnation;
+        (conn, stream)
+    }
+}
+
+fn send(stream: &mut QuicStream, frame: &ControlFrame) -> io::Result<()> {
+    use std::io::Write;
+    write_control_frame(stream, frame).map_err(|error| match error {
+        d2_link::LinkError::Io(error) => error,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    })?;
+    stream.flush()
+}
+
+fn next_frame(stream: &mut QuicStream) -> io::Result<ControlFrame> {
+    stream.set_read_timeout(Some(WAIT))?;
+    read_control_frame(stream).map_err(|error| match error {
+        d2_link::LinkError::Io(error) => error,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    })
+}
+
+/// Frames until the connection or stream ends, or `want` accepts one.
+fn until<T>(stream: &mut QuicStream, mut want: impl FnMut(ControlFrame) -> Option<T>) -> Option<T> {
+    while let Ok(frame) = next_frame(stream) {
+        if let Some(found) = want(frame) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn sends_uni(conn: &QuicConn, bytes: &[u8]) {
+    let mut uni = conn.open_uni(WAIT).unwrap();
+    uni.write_all(bytes).unwrap();
+    uni.finish_and_drain(WAIT).unwrap();
+}
+
+/// Reads until the control stream ends, then waits (bounded) for the hub's application close code.
+fn closed_with(conn: &QuicConn, stream: &mut QuicStream) -> Option<u32> {
+    while next_frame(stream).is_ok() {}
+    let end = std::time::Instant::now() + WAIT;
+    loop {
+        if let Some(code) = conn.close_code() {
+            return Some(code);
+        }
+        if std::time::Instant::now() >= end {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_ping_alpn_is_not_served_on_the_node_port() {
+    let net = Net::new();
+    let probe = net.client();
+    assert!(
+        probe
+            .ping(net.addr, &net.trust, Duration::from_secs(2))
+            .is_err()
+    );
+    // Nothing but the node ALPN is offered, so a ping-ALPN dial cannot even negotiate.
+    let dialed = probe.connect_timeout(net.addr, ALPN_PING, &net.trust, None, WAIT);
+    assert!(dialed.is_err());
+    assert_eq!(net.endpoint.stats().pings, 0);
+}
+
+#[test]
+fn an_unknown_certificate_cannot_complete_a_hello() {
+    let net = Net::new();
+    let stranger = Peer::new(&net, "stranger", 1);
+    // TLS 1.3 may finish the client side first, so what matters is that no Welcome ever arrives.
+    let outcome = stranger.try_greet(&net, 1);
+    assert!(outcome.is_err(), "an unlisted certificate got {outcome:?}");
+}
+
+#[test]
+fn a_revoked_node_loses_its_admission_when_the_allowlist_reloads() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (_conn, _stream) = peer.join(&net, 1);
+    net.rig.link(|l| l.node_revoke("node-a")).unwrap();
+    net.rig.hub.reload_certs().unwrap();
+    let again = Peer::new(&net, "node-a", 2);
+    let outcome = again.try_greet(&net, 2);
+    assert!(outcome.is_err(), "a revoked certificate got {outcome:?}");
+}
+
+#[test]
+fn a_connection_that_never_finishes_its_hello_is_closed_with_lpro_and_never_promoted() {
+    let net = Net::new();
+    let peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let conn = peer.dial(&net).unwrap();
+    let mut stream = conn.open_bi().unwrap();
+    {
+        use std::io::Write;
+        // Two bytes of a header, then silence.
+        stream.write_all(&[0, 0]).unwrap();
+        stream.flush().unwrap();
+    }
+    assert_eq!(closed_with(&conn, &mut stream), Some(Close::Lpro.code()));
+    assert!(net.rig.hub.online_nodes().is_empty());
+    assert_eq!(net.endpoint.stats().unwelcomed, 0);
+}
+
+#[test]
+fn a_mutually_authenticated_hello_is_welcomed_promoted_and_its_save_group_is_receipted() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (conn, mut stream) = peer.join(&net, 1);
+    assert_eq!(net.rig.hub.online_nodes().len(), 1);
+    let game = open_game(&net.rig, &peer.node, 1);
+    let lease = seat(&net.rig, &peer.node, game, "alice", "Iris", 1);
+    let bytes = group_bytes(
+        &net.rig,
+        game,
+        1,
+        [0; 16],
+        0xB0,
+        vec![wire_seat(&net.rig, &lease, 1, 9, false)],
+    );
+    sends_uni(&conn, &bytes);
+    let got = until(&mut stream, |frame| match frame {
+        ControlFrame::SaveReceipt(r) => Some(r),
+        _ => None,
+    })
+    .expect("a SaveReceipt on the control stream");
+    assert_eq!(got.outcome, WireOutcome::Committed);
+    assert_eq!(got.group_id, [0xB0; 16]);
+    assert_eq!(net.endpoint.stats().unwelcomed, 0);
+}
+
+#[test]
+fn a_second_malformed_stream_inside_a_minute_closes_the_connection_with_lpro() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (conn, mut stream) = peer.join(&net, 1);
+    sends_uni(&conn, b"D2SG not a group");
+    assert!(
+        !conn.is_closed(),
+        "one malformed stream is dropped silently"
+    );
+    sends_uni(&conn, b"zzzz not a magic");
+    assert_eq!(closed_with(&conn, &mut stream), Some(Close::Lpro.code()));
+}
+
+#[test]
+fn a_second_connection_of_the_same_certificate_while_unwelcomed_is_refused() {
+    let net = Net::new();
+    let peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    // The first connection is authenticated but sends no Hello yet, so it stays unwelcomed.
+    let first = peer.dial(&net).unwrap();
+    let _first_stream = first.open_bi().unwrap();
+    let second = peer.try_greet(&net, 2);
+    assert!(
+        second.is_err(),
+        "the cap should refuse the second connection, got {second:?}"
+    );
+    let stats = net.endpoint.stats();
+    assert!(stats.unwelcomed_refused >= 1, "{stats:?}");
+}
+
+#[test]
+fn a_newer_connection_of_the_same_node_supersedes_the_older_with_lsup() {
+    let net = Net::new();
+    let mut peer = Peer::new(&net, "node-a", 1);
+    net.enroll("node-a", 3, &peer.identity);
+    let (old_conn, mut old_stream) = peer.join(&net, 1);
+    // R1: the same boot resumes its generation on a new connection.
+    let (new_conn, _new_stream) = peer.join(&net, 2);
+    assert_eq!(
+        closed_with(&old_conn, &mut old_stream),
+        Some(Close::Lsup.code())
+    );
+    assert!(!new_conn.is_closed());
+    assert_eq!(net.rig.hub.online_nodes().len(), 1);
+}

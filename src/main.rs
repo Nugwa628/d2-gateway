@@ -22,7 +22,10 @@ use d2_transport::{
 };
 use host::StopHandle;
 use native::Backend;
-use realm::gateway::{self, Config};
+use realm::{
+    gateway::{self, Config},
+    link::cli::{self, AdminJob, DbArgs, LinkArgs, LinkOptions},
+};
 
 const HELP: &str = "\
 Usage: d2-gateway [serve-gateway] --database PATH [OPTIONS]
@@ -56,10 +59,34 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --quic-identity BASE  Dev and test: load or create a self-signed BASE.crt and BASE.key pair
   --quic-threads N      QUIC worker threads (default 2)
   --quic-cc cubic|bbr   QUIC congestion control (default cubic)
+  --link-bind ADDR:PORT Serve nodes over d2-node/1 (mTLS) on this UDP port (link mode; implies
+                        --require-identity; needs --postgres, --link-journal-dir, a QUIC identity
+                        and a build with the quic feature)
+  --require-identity    Require a Battle.net identity proof at logon
+  --link-journal-dir PATH
+                        Write-ahead authority journal of the link (link mode)
+  --link-journal-mirror PATH
+                        Off-box copy of the journal, on another filesystem (link mode)
+  --restore-recovery    Start after a database restore (needs --restore-generation)
+  --restore-generation N
+                        Restore generation, above every earlier one (with --restore-recovery)
+  --ticket-key-dir PATH Owner-only directory of the ticket signing key files, one per key id
+                        (link mode)
   --exit-after SECONDS  Stop gracefully after a positive number of seconds
   --exit-on-input-end   Stop gracefully when stdin reaches EOF (default off)
   -h, --help            Print help
   --version             Print the version
+
+Admin commands (offline: stop the gateway first; each needs --postgres, the --db-* options
+and --link-journal-dir PATH, optionally --link-journal-mirror PATH):
+  d2-gateway node add --id ID --fp HEX --gsid N [--tier operator|community] [--max-seats N]
+        [--lease-ttl-ms N] [--hub-endpoint HOST:PORT --hub-fp HEX --bundle-out PATH]
+  d2-gateway node rekey --id ID --fp HEX
+  d2-gateway node rekey-finish --id ID
+  d2-gateway node revoke --id ID
+  d2-gateway key stage --key-id N --ticket-key-dir PATH
+  d2-gateway key activate|retire|emergency --key-id N
+  d2-gateway account unbind --account NAME
 
 Use a dedicated store and matching game hosts for each profile.
 Run the loopback store and game hosts on the same trusted machine. Use a private
@@ -70,11 +97,13 @@ verifier require trusted transport and storage.";
 enum Command {
     Help,
     Version,
+    Admin(Box<AdminJob>),
     Serve {
         config: Box<Config>,
         stop: StopHandle,
         backend: Backend,
         exit_on_input_end: bool,
+        link: LinkOptions,
     },
 }
 
@@ -83,23 +112,6 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String>
         return Err(format!("duplicate {flag}"));
     }
     Ok(())
-}
-
-fn valid_host(host: &str) -> bool {
-    if host.parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    let name = host.strip_suffix('.').unwrap_or(host);
-    name.len() <= 253
-        && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }
 
 fn endpoint_ip(value: &str) -> Result<IpAddr, Box<dyn Error>> {
@@ -168,6 +180,9 @@ impl QuicArgs {
 
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>> {
     let mut args = args.peekable();
+    if cli::is_admin(args.peek()) {
+        return Ok(Command::Admin(Box::new(cli::parse_admin(args)?)));
+    }
     args.next_if(|arg| arg == "serve-gateway");
 
     let mut bind: Option<SocketAddr> = None;
@@ -178,12 +193,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     let mut data_dir = None;
     let mut rotw_enabled = true;
     let mut database = None;
-    let mut postgres = false;
-    let mut host = None;
-    let mut port = None;
-    let mut user = None;
-    let mut db_name = None;
-    let mut password_file = None;
+    let mut db = DbArgs::default();
+    let mut link = LinkArgs::default();
     let mut store_bind = None;
     let mut game_port = NonZeroU16::new(4000).unwrap();
     let mut realm = String::from("Local");
@@ -230,35 +241,18 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             "--data-dir" => set_once(&mut data_dir, PathBuf::from(raw_value()?), flag)?,
             "--no-rotw" => rotw_enabled = false,
             "--database" => set_once(&mut database, PathBuf::from(raw_value()?), flag)?,
-            "--postgres" if postgres => return Err("duplicate --postgres".into()),
-            "--postgres" => postgres = true,
-            "--db-host" => {
-                let name = value()?;
-                if !valid_host(&name) {
-                    return Err("--db-host requires a hostname or IP address".into());
-                }
-                set_once(&mut host, name, flag)?;
+            "--postgres" | "--db-host" | "--db-port" | "--db-user" | "--db-name"
+            | "--db-password-file" => {
+                db.flag(flag, &mut raw_value)?;
             }
-            "--db-port" => {
-                let number = value()?
-                    .parse::<NonZeroU16>()
-                    .map_err(|_| "--db-port requires a port from 1 to 65535")?;
-                set_once(&mut port, number.get(), flag)?;
-            }
-            "--db-user" | "--db-name" => {
-                let name = value()?;
-                if name.trim().is_empty() || name.contains(char::is_control) {
-                    return Err(format!("invalid value for {flag}").into());
-                }
-                let slot = if flag == "--db-user" {
-                    &mut user
-                } else {
-                    &mut db_name
-                };
-                set_once(slot, name, flag)?;
-            }
-            "--db-password-file" => {
-                set_once(&mut password_file, PathBuf::from(raw_value()?), flag)?
+            "--link-bind"
+            | "--require-identity"
+            | "--link-journal-dir"
+            | "--link-journal-mirror"
+            | "--restore-recovery"
+            | "--restore-generation"
+            | "--ticket-key-dir" => {
+                link.flag(flag, &mut raw_value)?;
             }
             "--store-bind" => {
                 let address: SocketAddr = value()?.parse()?;
@@ -284,25 +278,15 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             _ => return Err("invalid d2-gateway option (see --help)".into()),
         }
     }
+    let postgres = db.postgres;
     let backend = match (database, postgres) {
         (Some(path), false) => {
-            if host.is_some()
-                || port.is_some()
-                || user.is_some()
-                || db_name.is_some()
-                || password_file.is_some()
-            {
+            if db.has_options() {
                 return Err("--db-* options require --postgres".into());
             }
             Backend::Local(path)
         }
-        (None, true) => Backend::Postgres(native::pg::Config {
-            host: host.ok_or("--postgres requires --db-host")?,
-            port: port.unwrap_or(5432),
-            user: user.ok_or("--postgres requires --db-user")?,
-            database: db_name.ok_or("--postgres requires --db-name")?,
-            password_file,
-        }),
+        (None, true) => Backend::Postgres(db.into_config()?),
         _ => return Err("select exactly one of --database PATH or --postgres".into()),
     };
     let characters = match profile.as_deref().unwrap_or("1.14d") {
@@ -337,6 +321,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     if !quic.only && !(bind.is_ipv4() && mcp_bind.is_ipv4()) {
         return Err("TCP gateway listeners must be IPv4".into());
     }
+    let link = link.finish(postgres, quic.only)?;
+    if link.serve.is_some() && characters.is_none() {
+        return Err("--link-bind requires --profile 3.4".into());
+    }
     let config = Config {
         characters,
         rotw_enabled,
@@ -356,6 +344,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         stop,
         backend,
         exit_on_input_end,
+        link,
     })
 }
 
@@ -370,11 +359,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     match parse_args(env::args_os().skip(1))? {
         Command::Help => println!("{HELP}"),
         Command::Version => println!("d2-gateway {}", env!("CARGO_PKG_VERSION")),
+        Command::Admin(job) => cli::run_admin(*job)?,
         Command::Serve {
             mut config,
             stop,
             backend,
             exit_on_input_end,
+            link,
         } => {
             let interrupted = stop.clone();
             let mut stopping = false;
@@ -385,10 +376,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                 stopping = true;
                 interrupted.request_stop();
             })?;
-            let service = native::start(config.store_addr, backend, config.namespace())?;
+            let service = match (&link.serve, backend) {
+                (Some(link), Backend::Postgres(db)) => {
+                    native::start_link(config.store_addr, db, config.namespace(), link.settings())?
+                }
+                (_, backend) => native::start(config.store_addr, backend, config.namespace())?,
+            };
             config.store_addr = service.address();
             config.claims = service.claims();
             eprintln!("native store listening {}", config.store_addr);
+            #[cfg(feature = "quic")]
+            let link_runtime = match (&link.serve, &config.quic) {
+                (Some(serve), Some(quic)) => Some(cli::LinkRuntime::start(
+                    serve,
+                    service.link(),
+                    quic.identity.clone(),
+                    quic.threads,
+                    &stop,
+                )?),
+                _ => None,
+            };
             if exit_on_input_end {
                 let on_eof = stop.clone();
                 // A signal or deadline must still be able to stop us while stdin is open.
@@ -396,7 +403,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .name("gateway-stdin".into())
                     .spawn(move || stop_on_input_end(io::stdin().lock(), &on_eof))?;
             }
-            gateway::serve(*config, stop)?;
+            let served = gateway::serve(*config, stop);
+            #[cfg(feature = "quic")]
+            if let Some(runtime) = link_runtime {
+                runtime.shutdown();
+            }
+            served?;
         }
     }
     Ok(())
@@ -436,6 +448,7 @@ mod tests {
             stop,
             backend: Backend::Local(path),
             exit_on_input_end,
+            ..
         } = parse(&["--database", "realm data.redb"]).unwrap()
         else {
             panic!("expected gateway configuration");

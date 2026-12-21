@@ -1,0 +1,705 @@
+//! Command line for the link: the `serve-gateway` link flags, the shared database flags and the admin subcommands.
+
+use std::{
+    error::Error,
+    ffi::OsString,
+    fs, io,
+    net::{SocketAddr, ToSocketAddrs},
+    num::{NonZeroU16, NonZeroU32},
+    path::{Path, PathBuf},
+};
+
+use d2_link::LinkBundle;
+use d2_transport::parse_fingerprint_hex;
+
+use super::keys::Keys;
+use crate::native::{
+    self, Namespace,
+    link_pg::{
+        clock::SystemClock,
+        hub::Settings,
+        journal::{FsMirror, Mirror},
+        tx::{Policy, admin::NodeSpec},
+    },
+    pg,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Raw<'a> = &'a mut dyn FnMut() -> std::result::Result<OsString, String>;
+
+/// The journal file the hub keeps inside `--link-journal-dir`.
+const JOURNAL_FILE: &str = "journal.log";
+const DEFAULT_MAX_SEATS: i32 = 64;
+const HEARTBEAT_MS: u32 = d2_link::HEARTBEAT_INTERVAL_MS;
+
+fn text(value: OsString, flag: &str) -> Result<String> {
+    value
+        .into_string()
+        .map_err(|_| format!("expected a UTF-8 value for {flag}").into())
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
+    if slot.replace(value).is_some() {
+        return Err(format!("duplicate {flag}").into());
+    }
+    Ok(())
+}
+
+fn valid_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// The PostgreSQL flags, shared by `serve-gateway` and the admin subcommands.
+#[derive(Default)]
+pub(crate) struct DbArgs {
+    pub postgres: bool,
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    name: Option<String>,
+    password_file: Option<PathBuf>,
+}
+
+impl DbArgs {
+    /// Takes `flag` and its value when it is one of the database flags; `Ok(false)` when it is not.
+    pub(crate) fn flag(&mut self, flag: &str, raw: Raw<'_>) -> Result<bool> {
+        let mut value = || -> Result<String> { text(raw()?, flag) };
+        match flag {
+            "--postgres" if self.postgres => return Err("duplicate --postgres".into()),
+            "--postgres" => self.postgres = true,
+            "--db-host" => {
+                let name = value()?;
+                if !valid_host(&name) {
+                    return Err("--db-host requires a hostname or IP address".into());
+                }
+                set_once(&mut self.host, name, flag)?;
+            }
+            "--db-port" => {
+                let number = value()?
+                    .parse::<NonZeroU16>()
+                    .map_err(|_| "--db-port requires a port from 1 to 65535")?;
+                set_once(&mut self.port, number.get(), flag)?;
+            }
+            "--db-user" | "--db-name" => {
+                let name = value()?;
+                if name.trim().is_empty() || name.contains(char::is_control) {
+                    return Err(format!("invalid value for {flag}").into());
+                }
+                let slot = if flag == "--db-user" {
+                    &mut self.user
+                } else {
+                    &mut self.name
+                };
+                set_once(slot, name, flag)?;
+            }
+            "--db-password-file" => {
+                set_once(&mut self.password_file, PathBuf::from(raw()?), flag)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Whether any `--db-*` option was given (they all need `--postgres`).
+    pub(crate) fn has_options(&self) -> bool {
+        self.host.is_some()
+            || self.port.is_some()
+            || self.user.is_some()
+            || self.name.is_some()
+            || self.password_file.is_some()
+    }
+
+    pub(crate) fn into_config(self) -> Result<pg::Config> {
+        Ok(pg::Config {
+            host: self.host.ok_or("--postgres requires --db-host")?,
+            port: self.port.unwrap_or(5432),
+            user: self.user.ok_or("--postgres requires --db-user")?,
+            database: self.name.ok_or("--postgres requires --db-name")?,
+            password_file: self.password_file,
+        })
+    }
+}
+
+// ---- serve-gateway link flags --------------------------------------------------------------------------------------
+
+/// The link flags as given on the command line.
+#[derive(Default)]
+pub(crate) struct LinkArgs {
+    pub bind: Option<SocketAddr>,
+    pub require_identity: bool,
+    pub journal_dir: Option<PathBuf>,
+    pub journal_mirror: Option<PathBuf>,
+    pub restore_recovery: bool,
+    pub restore_generation: Option<i64>,
+    pub ticket_key_dir: Option<PathBuf>,
+}
+
+impl LinkArgs {
+    /// Takes `flag` when it is a link flag; `Ok(false)` when it is not.
+    pub(crate) fn flag(&mut self, flag: &str, raw: Raw<'_>) -> Result<bool> {
+        match flag {
+            "--link-bind" => {
+                let address: SocketAddr = text(raw()?, flag)?.parse()?;
+                d2_transport::udp::validate_endpoint_ip(address.ip())?;
+                set_once(&mut self.bind, address, flag)?;
+            }
+            "--require-identity" if self.require_identity => {
+                return Err("duplicate --require-identity".into());
+            }
+            "--require-identity" => self.require_identity = true,
+            "--link-journal-dir" => set_once(&mut self.journal_dir, PathBuf::from(raw()?), flag)?,
+            "--link-journal-mirror" => {
+                set_once(&mut self.journal_mirror, PathBuf::from(raw()?), flag)?;
+            }
+            "--restore-recovery" if self.restore_recovery => {
+                return Err("duplicate --restore-recovery".into());
+            }
+            "--restore-recovery" => self.restore_recovery = true,
+            "--restore-generation" => {
+                let generation = text(raw()?, flag)?
+                    .parse::<NonZeroU32>()
+                    .map_err(|_| "--restore-generation requires a positive integer")?;
+                set_once(
+                    &mut self.restore_generation,
+                    i64::from(generation.get()),
+                    flag,
+                )?;
+            }
+            "--ticket-key-dir" => set_once(&mut self.ticket_key_dir, PathBuf::from(raw()?), flag)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Validates the combination. `postgres` and `quic_identity` say what the rest of the command line gave.
+    pub(crate) fn finish(self, postgres: bool, quic_identity: bool) -> Result<LinkOptions> {
+        let require_identity = self.require_identity;
+        let Some(bind) = self.bind else {
+            if self.journal_dir.is_some()
+                || self.journal_mirror.is_some()
+                || self.restore_recovery
+                || self.restore_generation.is_some()
+                || self.ticket_key_dir.is_some()
+            {
+                return Err("the link options require --link-bind".into());
+            }
+            return Ok(LinkOptions {
+                serve: None,
+                require_identity,
+            });
+        };
+        #[cfg(not(feature = "quic"))]
+        {
+            let _ = bind;
+            Err::<(), _>("--link-bind requires a build with the quic feature")?;
+        }
+        if !postgres {
+            return Err("--link-bind requires --postgres".into());
+        }
+        if !quic_identity {
+            return Err(
+                "--link-bind requires a QUIC identity (--quic-only with --quic-cert and --quic-key, or --quic-identity)"
+                    .into(),
+            );
+        }
+        let journal_dir = self
+            .journal_dir
+            .ok_or("--link-bind requires --link-journal-dir")?;
+        let restore_generation = match (self.restore_recovery, self.restore_generation) {
+            (true, Some(generation)) => Some(generation),
+            (false, None) => None,
+            (true, None) => return Err("--restore-recovery requires --restore-generation".into()),
+            (false, Some(_)) => {
+                return Err("--restore-generation requires --restore-recovery".into());
+            }
+        };
+        Ok(LinkOptions {
+            serve: Some(LinkServe {
+                bind,
+                journal_dir,
+                journal_mirror: self.journal_mirror,
+                restore_generation,
+                ticket_key_dir: self.ticket_key_dir,
+                // Link mode makes the realm identity proof mandatory.
+                require_identity: true,
+            }),
+            require_identity: true,
+        })
+    }
+}
+
+/// What the link flags amount to.
+pub(crate) struct LinkOptions {
+    pub serve: Option<LinkServe>,
+    /// `--require-identity`, or implied by link mode: the gateway lobby asks for it at logon.
+    pub require_identity: bool,
+}
+
+/// Link mode: the hub, its `:6114` endpoint and the journal.
+pub(crate) struct LinkServe {
+    pub bind: SocketAddr,
+    pub journal_dir: PathBuf,
+    pub journal_mirror: Option<PathBuf>,
+    pub restore_generation: Option<i64>,
+    pub ticket_key_dir: Option<PathBuf>,
+    pub require_identity: bool,
+}
+
+/// No off-box copy: the mirror is the local journal itself, so it can never be behind.
+struct LocalMirror(PathBuf);
+
+impl Mirror for LocalMirror {
+    fn lines(&mut self) -> io::Result<Vec<String>> {
+        match fs::read_to_string(&self.0) {
+            Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn append(&mut self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn settings(dir: &Path, mirror: Option<&Path>, restore_generation: Option<i64>) -> Settings {
+    let mirror: Box<dyn Mirror> = match mirror {
+        Some(path) => Box::new(FsMirror::new(path)),
+        None => Box::new(LocalMirror(dir.join(JOURNAL_FILE))),
+    };
+    Settings {
+        dir: dir.to_owned(),
+        mirror,
+        clock: Box::new(SystemClock::new()),
+        policy: Policy::REMOTE,
+        restore_generation,
+    }
+}
+
+impl LinkServe {
+    pub(crate) fn settings(&self) -> Settings {
+        settings(
+            &self.journal_dir,
+            self.journal_mirror.as_deref(),
+            self.restore_generation,
+        )
+    }
+}
+
+/// The running hub: its endpoint and maintenance threads end with `shutdown`.
+#[cfg(feature = "quic")]
+pub(crate) struct LinkRuntime {
+    pub hub: super::LinkHub,
+    stop: crate::host::StopHandle,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "quic")]
+impl LinkRuntime {
+    /// Start the hub on `handle` and serve `d2-node/1` on `link.bind` with the gateway's own identity.
+    pub(crate) fn start(
+        link: &LinkServe,
+        handle: native::LinkHandle,
+        identity: d2_transport::quic::Identity,
+        threads: usize,
+        stop: &crate::host::StopHandle,
+    ) -> io::Result<Self> {
+        let hub = super::LinkHub::new(
+            handle,
+            link.ticket_key_dir.clone(),
+            super::HubConfig::default(),
+        )?;
+        if link.journal_mirror.is_none() {
+            eprintln!("link: no --link-journal-mirror, the journal has no off-box copy");
+        }
+        if link.ticket_key_dir.is_none() {
+            eprintln!("link: no --ticket-key-dir, no join tickets can be signed");
+        }
+        let fingerprint = d2_transport::format_fingerprint_hex(&identity.fingerprint());
+        let endpoint = std::sync::Arc::new(super::endpoint::Endpoint::bind(
+            link.bind, identity, threads, &hub,
+        )?);
+        eprintln!(
+            "link endpoint listening {} {fingerprint}",
+            endpoint.local_addr()?
+        );
+        let serving = {
+            let (endpoint, stop) = (std::sync::Arc::clone(&endpoint), stop.clone());
+            std::thread::Builder::new()
+                .name("link-endpoint".into())
+                .spawn(move || {
+                    if let Err(error) = endpoint.serve(&stop) {
+                        eprintln!("link endpoint stopped: {error}");
+                        stop.request_stop();
+                    }
+                })?
+        };
+        let maintenance = hub.spawn_maintenance(stop.clone())?;
+        Ok(Self {
+            hub,
+            stop: stop.clone(),
+            threads: vec![serving, maintenance],
+        })
+    }
+
+    pub(crate) fn shutdown(self) {
+        self.stop.request_stop();
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+// ---- admin subcommands ---------------------------------------------------------------------------------------------
+
+pub(crate) struct AdminJob {
+    pub db: pg::Config,
+    pub journal_dir: PathBuf,
+    pub journal_mirror: Option<PathBuf>,
+    pub cmd: AdminCmd,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NodeAdd {
+    pub id: String,
+    pub fingerprint: [u8; 32],
+    pub gsid: i32,
+    pub tier: i16,
+    pub max_seats: i32,
+    pub lease_ttl_ms: i32,
+    pub hub_endpoint: Option<String>,
+    pub hub_fingerprint: Option<[u8; 32]>,
+    pub bundle_out: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdminCmd {
+    NodeAdd(NodeAdd),
+    NodeRekey { id: String, fingerprint: [u8; 32] },
+    NodeRekeyFinish { id: String },
+    NodeRevoke { id: String },
+    KeyStage { key_id: u8, dir: PathBuf },
+    KeyActivate { key_id: u8 },
+    KeyRetire { key_id: u8 },
+    KeyEmergency { key_id: u8 },
+    AccountUnbind { account: String },
+}
+
+/// Whether `first` starts an admin subcommand rather than a `serve-gateway` option.
+pub(crate) fn is_admin(first: Option<&OsString>) -> bool {
+    first.is_some_and(|arg| arg == "node" || arg == "key" || arg == "account")
+}
+
+/// `--flag value` pairs plus the database flags; a command takes what it knows and the rest is an error.
+struct Opts {
+    db: DbArgs,
+    journal_dir: Option<PathBuf>,
+    journal_mirror: Option<PathBuf>,
+    pairs: Vec<(String, String)>,
+}
+
+impl Opts {
+    fn parse(args: impl Iterator<Item = OsString>) -> Result<Self> {
+        let mut args = args;
+        let mut opts = Self {
+            db: DbArgs::default(),
+            journal_dir: None,
+            journal_mirror: None,
+            pairs: Vec::new(),
+        };
+        while let Some(arg) = args.next() {
+            let flag = arg
+                .to_str()
+                .ok_or("expected a UTF-8 option name")?
+                .to_owned();
+            let mut raw = || {
+                args.next()
+                    .filter(|v| {
+                        !v.is_empty() && v != "-h" && !v.as_encoded_bytes().starts_with(b"--")
+                    })
+                    .ok_or_else(|| format!("missing value for {flag}"))
+            };
+            if opts.db.flag(&flag, &mut raw)? {
+                continue;
+            }
+            match flag.as_str() {
+                "--link-journal-dir" => {
+                    set_once(&mut opts.journal_dir, PathBuf::from(raw()?), &flag)?;
+                }
+                "--link-journal-mirror" => {
+                    set_once(&mut opts.journal_mirror, PathBuf::from(raw()?), &flag)?;
+                }
+                _ if flag.starts_with("--") => {
+                    let value = text(raw()?, &flag)?;
+                    if opts.pairs.iter().any(|(name, _)| *name == flag) {
+                        return Err(format!("duplicate {flag}").into());
+                    }
+                    opts.pairs.push((flag, value));
+                }
+                // An unrecognized argument may contain an inline password.
+                _ => return Err("invalid d2-gateway option (see --help)".into()),
+            }
+        }
+        Ok(opts)
+    }
+
+    fn take(&mut self, flag: &str) -> Option<String> {
+        let at = self.pairs.iter().position(|(name, _)| name == flag)?;
+        Some(self.pairs.remove(at).1)
+    }
+
+    fn required(&mut self, flag: &str) -> Result<String> {
+        self.take(flag)
+            .ok_or_else(|| format!("{flag} is required").into())
+    }
+
+    fn number<T: std::str::FromStr>(&mut self, flag: &str) -> Result<Option<T>> {
+        self.take(flag)
+            .map(|v| {
+                v.parse::<T>()
+                    .map_err(|_| format!("invalid value for {flag}").into())
+            })
+            .transpose()
+    }
+
+    fn fingerprint(&mut self, flag: &str) -> Result<Option<[u8; 32]>> {
+        self.take(flag)
+            .map(|v| {
+                parse_fingerprint_hex(&v)
+                    .ok_or_else(|| format!("{flag} requires 64 hex digits").into())
+            })
+            .transpose()
+    }
+}
+
+fn node_id(opts: &mut Opts) -> Result<String> {
+    opts.required("--id")
+}
+
+fn key_id(opts: &mut Opts) -> Result<u8> {
+    match opts.number::<u8>("--key-id")? {
+        Some(id) if id >= 1 => Ok(id),
+        Some(_) => Err("--key-id must be 1 to 255".into()),
+        None => Err("--key-id is required".into()),
+    }
+}
+
+fn node_add(opts: &mut Opts) -> Result<NodeAdd> {
+    let tier = match opts.take("--tier").as_deref() {
+        None | Some("operator") => 1,
+        Some("community") => 2,
+        Some(_) => return Err("--tier must be operator or community".into()),
+    };
+    let add = NodeAdd {
+        id: node_id(opts)?,
+        fingerprint: opts.fingerprint("--fp")?.ok_or("--fp is required")?,
+        gsid: opts.number("--gsid")?.ok_or("--gsid is required")?,
+        tier,
+        max_seats: opts.number("--max-seats")?.unwrap_or(DEFAULT_MAX_SEATS),
+        lease_ttl_ms: opts
+            .number("--lease-ttl-ms")?
+            .unwrap_or(d2_link::REMOTE_LEASE_TTL_MS as i32),
+        hub_endpoint: opts.take("--hub-endpoint"),
+        hub_fingerprint: opts.fingerprint("--hub-fp")?,
+        bundle_out: opts.take("--bundle-out").map(PathBuf::from),
+    };
+    if add.bundle_out.is_some() && (add.hub_endpoint.is_none() || add.hub_fingerprint.is_none()) {
+        return Err("--bundle-out requires --hub-endpoint and --hub-fp".into());
+    }
+    if add.bundle_out.is_none() && (add.hub_endpoint.is_some() || add.hub_fingerprint.is_some()) {
+        return Err("--hub-endpoint and --hub-fp are for --bundle-out".into());
+    }
+    Ok(add)
+}
+
+/// `node|key|account VERB [OPTIONS]`.
+pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<AdminJob> {
+    let group = args.next().ok_or("missing command")?;
+    let verb = args.next().ok_or("missing subcommand (see --help)")?;
+    let (group, verb) = (
+        group.into_string().map_err(|_| "invalid command")?,
+        verb.into_string().map_err(|_| "invalid subcommand")?,
+    );
+    let mut opts = Opts::parse(args)?;
+    let cmd = match (group.as_str(), verb.as_str()) {
+        ("node", "add") => AdminCmd::NodeAdd(node_add(&mut opts)?),
+        ("node", "rekey") => AdminCmd::NodeRekey {
+            id: node_id(&mut opts)?,
+            fingerprint: opts.fingerprint("--fp")?.ok_or("--fp is required")?,
+        },
+        ("node", "rekey-finish") => AdminCmd::NodeRekeyFinish {
+            id: node_id(&mut opts)?,
+        },
+        ("node", "revoke") => AdminCmd::NodeRevoke {
+            id: node_id(&mut opts)?,
+        },
+        ("key", "stage") => AdminCmd::KeyStage {
+            key_id: key_id(&mut opts)?,
+            dir: PathBuf::from(opts.required("--ticket-key-dir")?),
+        },
+        ("key", "activate") => AdminCmd::KeyActivate {
+            key_id: key_id(&mut opts)?,
+        },
+        ("key", "retire") => AdminCmd::KeyRetire {
+            key_id: key_id(&mut opts)?,
+        },
+        ("key", "emergency") => AdminCmd::KeyEmergency {
+            key_id: key_id(&mut opts)?,
+        },
+        ("account", "unbind") => AdminCmd::AccountUnbind {
+            account: opts.required("--account")?,
+        },
+        _ => return Err("unknown subcommand (see --help)".into()),
+    };
+    let Opts {
+        db,
+        journal_dir,
+        journal_mirror,
+        pairs,
+    } = opts;
+    if let Some((flag, _)) = pairs.first() {
+        return Err(format!("unknown option {flag} for this command").into());
+    }
+    if !db.postgres {
+        return Err("the admin commands require --postgres".into());
+    }
+    Ok(AdminJob {
+        db: db.into_config()?,
+        journal_dir: journal_dir.ok_or("the admin commands require --link-journal-dir")?,
+        journal_mirror,
+        cmd,
+    })
+}
+
+fn bundle_for(add: &NodeAdd) -> Result<Option<(LinkBundle, PathBuf)>> {
+    let (Some(path), Some(endpoint), Some(hub_fp)) =
+        (&add.bundle_out, &add.hub_endpoint, add.hub_fingerprint)
+    else {
+        return Ok(None);
+    };
+    let hub_addrs: Vec<SocketAddr> = endpoint
+        .to_socket_addrs()
+        .map_err(|error| format!("--hub-endpoint {endpoint}: {error}"))?
+        .collect();
+    let ttl = u32::try_from(add.lease_ttl_ms)?;
+    let bundle = LinkBundle {
+        version: d2_link::LINK_PROTOCOL_VERSION,
+        node_id: add.id.clone(),
+        gsid: u32::try_from(add.gsid)?,
+        hub_addrs,
+        hub_cert_sha256: hub_fp,
+        node_cert_sha256: add.fingerprint,
+        lease_ttl_ms: ttl,
+        // A short lease (same-host nodes) gets the short margin.
+        fence_margin_ms: if ttl <= d2_link::LOCAL_LEASE_TTL_MS {
+            d2_link::LOCAL_FENCE_MARGIN_MS
+        } else {
+            d2_link::REMOTE_FENCE_MARGIN_MS
+        },
+        heartbeat_ms: HEARTBEAT_MS,
+    };
+    bundle.validate()?;
+    Ok(Some((bundle, path.clone())))
+}
+
+/// Run one admin command offline: it takes the hub's session lock, so the gateway must be stopped.
+pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
+    // Checked before anything is committed, so a bad bundle never follows a node that was added.
+    let bundle = match &job.cmd {
+        AdminCmd::NodeAdd(add) => bundle_for(add)?,
+        _ => None,
+    };
+    // Generated first: a recorded key without its file would leave a hub that cannot sign.
+    let staged = match &job.cmd {
+        AdminCmd::KeyStage { key_id, dir } => Some(Keys::generate(dir, *key_id)?),
+        _ => None,
+    };
+    let mut store = native::open_link_admin(
+        job.db,
+        Namespace::Native34,
+        settings(&job.journal_dir, job.journal_mirror.as_deref(), None),
+    )?;
+    let result = store.with_link(|link| {
+        Ok(match &job.cmd {
+            AdminCmd::NodeAdd(add) => {
+                link.node_add(&NodeSpec {
+                    node_id: add.id.clone(),
+                    gsid: add.gsid,
+                    tier: add.tier,
+                    max_seats: add.max_seats,
+                    lease_ttl_ms: add.lease_ttl_ms,
+                    fingerprint: add.fingerprint,
+                })?;
+                format!("node {} added", add.id)
+            }
+            AdminCmd::NodeRekey { id, fingerprint } => {
+                link.node_rekey(id, *fingerprint)?;
+                format!("node {id} rekeyed, the old fingerprint stays as previous")
+            }
+            AdminCmd::NodeRekeyFinish { id } => {
+                link.node_rekey_finish(id)?;
+                format!("node {id} rekey finished, the previous fingerprint is gone")
+            }
+            AdminCmd::NodeRevoke { id } => {
+                let leases = link.node_revoke(id)?;
+                format!("node {id} revoked, {} lease(s) ended", leases.len())
+            }
+            AdminCmd::KeyStage { key_id, .. } => {
+                let public = staged.ok_or(crate::native::link_pg::TxError::Invalid(
+                    "no key was generated",
+                ))?;
+                link.key_stage(i16::from(*key_id), &public)?;
+                format!("ticket key {key_id} staged")
+            }
+            AdminCmd::KeyActivate { key_id } => {
+                link.key_activate(i16::from(*key_id))?;
+                format!("ticket key {key_id} activated")
+            }
+            AdminCmd::KeyRetire { key_id } => {
+                link.key_retire(i16::from(*key_id))?;
+                format!("ticket key {key_id} retired")
+            }
+            AdminCmd::KeyEmergency { key_id } => {
+                link.key_emergency(i16::from(*key_id))?;
+                format!("ticket key {key_id} marked compromised, offered seats revoked")
+            }
+            AdminCmd::AccountUnbind { account } => {
+                if link.unbind(account)? {
+                    format!("account {account} unbound from its Battle.net identity")
+                } else {
+                    format!("account {account} had no binding")
+                }
+            }
+        })
+    });
+    match result {
+        Ok(message) => println!("{message}"),
+        Err(error) => {
+            // The recorded key never made it: do not leave an orphan private key behind.
+            if let AdminCmd::KeyStage { key_id, dir } = &job.cmd {
+                let _ = fs::remove_file(super::keys::key_path(dir, *key_id));
+            }
+            return Err(error.into());
+        }
+    }
+    if let Some((bundle, path)) = bundle {
+        bundle.save_file(&path).map_err(|error| {
+            format!("the node was added but the bundle was not written: {error}")
+        })?;
+        println!("bundle written to {}", path.display());
+    }
+    Ok(())
+}
