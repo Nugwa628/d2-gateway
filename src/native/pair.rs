@@ -7,7 +7,9 @@ use d2_save::{
     save_header::checksum,
 };
 
-use super::{Bytes, Db, Namespace, Reply, Result, Value, blob, number, roster, soj};
+use super::{
+    Bytes, Db, Namespace, Reply, Result, Value, blob, number, roster, sha256::sha256, soj,
+};
 
 #[cfg(test)]
 mod store_tests;
@@ -55,25 +57,27 @@ fn mode(image: &[u8], name: &[u8]) -> Result<&'static [u8]> {
         return Err(BAD_IMAGE);
     }
     let status = u16::from(h.status);
-    Ok(match (
-        edition,
-        status & char_flags::HARDCORE != 0,
-        status & char_flags::LADDER != 0,
-    ) {
-        (game_version::CLASSIC, false, false) => b"e1:sc",
-        (game_version::CLASSIC, true, false) => b"e1:hc",
-        (game_version::CLASSIC, false, true) => b"e1:scl",
-        (game_version::CLASSIC, true, true) => b"e1:hcl",
-        (game_version::EXPANSION, false, false) => b"e2:sc",
-        (game_version::EXPANSION, true, false) => b"e2:hc",
-        (game_version::EXPANSION, false, true) => b"e2:scl",
-        (game_version::EXPANSION, true, true) => b"e2:hcl",
-        (game_version::WARLOCK, false, false) => b"sc",
-        (game_version::WARLOCK, true, false) => b"hc",
-        (game_version::WARLOCK, false, true) => b"scl",
-        (game_version::WARLOCK, true, true) => b"hcl",
-        _ => return Err(BAD_IMAGE),
-    })
+    Ok(
+        match (
+            edition,
+            status & char_flags::HARDCORE != 0,
+            status & char_flags::LADDER != 0,
+        ) {
+            (game_version::CLASSIC, false, false) => b"e1:sc",
+            (game_version::CLASSIC, true, false) => b"e1:hc",
+            (game_version::CLASSIC, false, true) => b"e1:scl",
+            (game_version::CLASSIC, true, true) => b"e1:hcl",
+            (game_version::EXPANSION, false, false) => b"e2:sc",
+            (game_version::EXPANSION, true, false) => b"e2:hc",
+            (game_version::EXPANSION, false, true) => b"e2:scl",
+            (game_version::EXPANSION, true, true) => b"e2:hcl",
+            (game_version::WARLOCK, false, false) => b"sc",
+            (game_version::WARLOCK, true, false) => b"hc",
+            (game_version::WARLOCK, false, true) => b"scl",
+            (game_version::WARLOCK, true, true) => b"hcl",
+            _ => return Err(BAD_IMAGE),
+        },
+    )
 }
 
 struct Keys<'a> {
@@ -189,6 +193,12 @@ pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
         [op, ..]
             if (op == b"D2PAIR.SAVE1" && cmd.len() == 15)
                 || (op == b"D2PAIR.SOJ1" && cmd.len() == 19) => {}
+        [op, ..]
+            if (op == b"D2PAIR.SAVE2" && cmd.len() == 15)
+                || (op == b"D2PAIR.SOJ2" && cmd.len() == 19) =>
+        {
+            return apply_v2(db, cmd);
+        }
         _ => return Err("invalid pair command"),
     }
     let owner = keys(&cmd[2], &cmd[1], &cmd[6], &cmd[5])?;
@@ -233,7 +243,16 @@ pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
     let result = if cmd.len() == 19 {
         let scope = cmd[15].strip_prefix(b"realmd:soj:").ok_or(BAD_KEYS)?;
         u32::try_from(number(scope)?).map_err(|_| BAD_KEYS)?;
-        soj::paired_sale(db, cmd, &next_char, retry)?
+        soj::paired_sale(
+            db,
+            cmd,
+            &next_char,
+            soj::Paired {
+                tag: b"D2PAIR.SOJ1",
+                retry,
+                current: None,
+            },
+        )?
     } else if retry {
         Reply::Bulk(next_char.clone())
     } else {
@@ -257,5 +276,101 @@ pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
     Ok(Reply::Array(vec![
         Reply::Bulk(next_char),
         Reply::Bulk(next_stash),
+    ]))
+}
+
+// SAVE2/SOJ2 use the SAVE1 layout with SHA-256 baselines in slots 12 and 14; empty slot 10: character only.
+fn apply_v2(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
+    let owner = keys(&cmd[2], &cmd[1], &cmd[6], &cmd[5])?;
+    if cmd[3] != [b"realmd:chars:".as_slice(), owner.account].concat()
+        || cmd[4] != b"realmd:dirty"
+        || cmd[8] != owner.name
+        || cmd[9] != owner.member
+    {
+        return Err(BAD_KEYS);
+    }
+    let next_char = successor(&cmd[7])?;
+    sized(&cmd[11])?;
+    if mode(&cmd[11], owner.name)? != owner.mode || cmd[12].len() != 32 {
+        return Err(BAD_KEYS);
+    }
+    let has_stash = !cmd[10].is_empty();
+    let next_stash = if has_stash {
+        let next = successor(&cmd[10])?;
+        sized(&cmd[13])?;
+        // A first stash has no prior image to digest.
+        if (cmd[10] == b"0") != cmd[14].is_empty() || !matches!(cmd[14].len(), 0 | 32) {
+            return Err("unexpected original stash");
+        }
+        Some(next)
+    } else if !cmd[13].is_empty() || !cmd[14].is_empty() {
+        return Err("unexpected stash image");
+    } else {
+        None
+    };
+    let cv = blob(db, &cmd[2])?.unwrap_or(b"0");
+    let character = blob(db, &cmd[1])?;
+    let stash = if has_stash {
+        let (sv, stash) = read_stash(db, &cmd[6], &cmd[5])?;
+        Some((sv.unwrap_or(b"0"), stash))
+    } else {
+        None
+    };
+    let retry = cv == next_char
+        && character == Some(cmd[11].as_slice())
+        && stash.is_none_or(|(sv, image)| {
+            Some(sv) == next_stash.as_deref() && image == Some(cmd[13].as_slice())
+        });
+    let baseline = cv == cmd[7]
+        && character.is_some_and(|image| sha256(image).as_slice() == cmd[12])
+        && stash.is_none_or(|(sv, image)| {
+            sv == cmd[10]
+                && match image {
+                    None => cmd[14].is_empty(),
+                    Some(image) => sha256(image).as_slice() == cmd[14],
+                }
+        });
+    if !retry && !baseline {
+        return Ok(Reply::Nil);
+    }
+    // The digest matched, so the stored image is the original the SAVE1 path compares.
+    let current = character.map(<[u8]>::to_vec);
+    let result = if cmd.len() == 19 {
+        let scope = cmd[15].strip_prefix(b"realmd:soj:").ok_or(BAD_KEYS)?;
+        u32::try_from(number(scope)?).map_err(|_| BAD_KEYS)?;
+        soj::paired_sale(
+            db,
+            cmd,
+            &next_char,
+            soj::Paired {
+                tag: b"D2PAIR.SOJ2",
+                retry,
+                current: current.as_deref(),
+            },
+        )?
+    } else if retry {
+        Reply::Bulk(next_char.clone())
+    } else {
+        let args = [
+            cmd[7].clone(),
+            cmd[8].clone(),
+            cmd[9].clone(),
+            cmd[11].clone(),
+            current.unwrap_or_default(),
+        ];
+        roster::save(db, &cmd[1..5], &args)?
+    };
+    if !matches!(result, Reply::Bulk(_)) {
+        return Ok(result);
+    }
+    if let Some(next_stash) = &next_stash
+        && !retry
+    {
+        db.insert(cmd[5].clone(), Value::Blob(cmd[13].clone()));
+        db.insert(cmd[6].clone(), Value::Blob(next_stash.clone()));
+    }
+    Ok(Reply::Array(vec![
+        Reply::Bulk(next_char),
+        next_stash.map_or(Reply::Nil, Reply::Bulk),
     ]))
 }

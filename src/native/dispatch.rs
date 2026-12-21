@@ -3,7 +3,8 @@
 //! The embedded store never runs supplied code.
 
 use super::{
-    Bytes, Db, Expiry, Namespace, Reply, Result, commands, number, pair, roster, soj, stash_key,
+    Bytes, Db, Expiry, Namespace, Reply, Result, commands, fence::Access, number, pair, roster,
+    soj, stash_key,
 };
 use std::{ops::Range, sync::LazyLock};
 
@@ -34,8 +35,8 @@ fn transaction(parts: &[Bytes]) -> Result<(&[Bytes], &[Bytes])> {
 fn pair_arity(op: &[u8]) -> Option<usize> {
     match op {
         b"D2PAIR.LOAD1" => Some(5),
-        b"D2PAIR.SAVE1" => Some(15),
-        b"D2PAIR.SOJ1" => Some(19),
+        b"D2PAIR.SAVE1" | b"D2PAIR.SAVE2" => Some(15),
+        b"D2PAIR.SOJ1" | b"D2PAIR.SOJ2" => Some(19),
         _ => None,
     }
 }
@@ -101,11 +102,55 @@ pub(super) fn save_bounds(
 }
 
 fn image_bounds(prefix: &[Bytes], slot: usize, namespace: Namespace) -> Range<usize> {
+    if matches!(
+        prefix.first().map(Vec::as_slice),
+        Some(b"D2PAIR.SAVE2" | b"D2PAIR.SOJ2")
+    ) {
+        // An empty stash revision means a character-only save.
+        let stashless = prefix[10].is_empty();
+        return match slot {
+            12 => 32..33,
+            13 if stashless => 0..1,
+            14 if stashless || prefix[10] == b"0" => 0..1,
+            14 => 32..33,
+            _ => namespace.save_lengths(),
+        };
+    }
     // Only the fourth pair image can represent an absent prior record.
     if slot == 14 && prefix[10] == b"0" {
         return 0..1;
     }
     namespace.save_lengths()
+}
+
+/// Classify a request for the fencing boundary. Unknown shapes are never reads.
+pub(super) fn access(cmd: &[Bytes]) -> Access {
+    let Some((op, rest)) = cmd.split_first() else {
+        return Access::Unknown;
+    };
+    match op.as_slice() {
+        b"GET" | b"MGET" | b"SISMEMBER" | b"SMEMBERS" | b"HGET" | b"HMGET" | b"D2PAIR.LOAD1" => {
+            Access::Read
+        }
+        b"SET" | b"INCR" | b"SADD" | b"SREM" | b"RPUSH" | b"LPOP" | b"LTRIM" | b"EXPIRE"
+        | b"D2PAIR.SAVE1" | b"D2PAIR.SOJ1" | b"D2PAIR.SAVE2" | b"D2PAIR.SOJ2" => Access::Write,
+        b"EVAL" => match rest.first().map(Vec::as_slice) {
+            Some(s) if s == script!("names") || s == script!("snapshot") => Access::Read,
+            Some(s) if s == script!("register") || s == script!("change") => Access::Gateway,
+            Some(s)
+                if s == script!("save_character")
+                    || s == SAVE_SALE.as_slice()
+                    || s == script!("load_grants")
+                    || s == script!("heartbeat")
+                    || s == script!("enqueue")
+                    || s == script!("endpoint") =>
+            {
+                Access::Write
+            }
+            _ => Access::Unknown,
+        },
+        _ => Access::Unknown,
+    }
 }
 
 /// Declare the complete read/write set before the store starts the transaction.
@@ -311,6 +356,32 @@ mod tests {
             ]);
         }
         cmd
+    }
+
+    #[test]
+    fn v2_pair_frames_use_digest_slots_and_optional_stash_slots() {
+        let native = Namespace::Native34;
+        let mut save = pair_save(false);
+        save[0] = b"D2PAIR.SAVE2".to_vec();
+        assert_eq!(image_bounds(&save, 12, native), 32..33);
+        // A stash revision above zero needs a digest of the stash it replaces.
+        assert_eq!(image_bounds(&save, 14, native), 32..33);
+        assert_eq!(image_bounds(&save, 13, native), native.save_lengths());
+        assert_eq!(image_bounds(&save, 11, native), native.save_lengths());
+        // A first stash and a character-only save have no baseline there.
+        save[10] = b"0".to_vec();
+        assert_eq!(image_bounds(&save, 14, native), 0..1);
+        save[10] = Vec::new();
+        assert_eq!(image_bounds(&save, 13, native), 0..1);
+        assert_eq!(image_bounds(&save, 14, native), 0..1);
+        // SAVE1 keeps the full images.
+        let v1 = pair_save(false);
+        assert_eq!(image_bounds(&v1, 12, native), native.save_lengths());
+        let mut sale = pair_save(true);
+        sale[0] = b"D2PAIR.SOJ2".to_vec();
+        assert_eq!(image_bounds(&sale, 12, native), 32..33);
+        assert_eq!(pair_arity(b"D2PAIR.SAVE2"), Some(15));
+        assert_eq!(pair_arity(b"D2PAIR.SOJ2"), Some(19));
     }
 
     #[test]

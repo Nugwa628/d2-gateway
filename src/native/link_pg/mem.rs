@@ -1,0 +1,671 @@
+//! In-memory `LinkStore` with the real schema's constraints, for the deterministic tests.
+
+use std::collections::BTreeMap;
+
+use super::{model::*, store::*};
+use crate::native::{Db, Expiry, FenceToken, Namespace, Reply, dispatch};
+
+#[derive(Clone)]
+pub(crate) struct MemState {
+    pub namespace: Namespace,
+    pub meta: Meta,
+    pub ceilings: BTreeMap<Seq, i64>,
+    pub last_values: BTreeMap<Seq, i64>,
+    pub nodes: BTreeMap<String, Node>,
+    pub certs: BTreeMap<[u8; 32], Cert>,
+    pub boots: BTreeMap<(String, Bytes), Boot>,
+    pub games: BTreeMap<i64, Game>,
+    pub leases: BTreeMap<i64, Lease>,
+    pub fences: BTreeMap<String, Fence>,
+    pub groups: BTreeMap<Id16, Group>,
+    pub receipts: BTreeMap<(Id16, i64), Receipt>,
+    pub bindings: BTreeMap<String, Binding>,
+    pub keys: BTreeMap<i16, TicketKey>,
+    pub db: Db,
+}
+
+impl MemState {
+    pub(crate) fn new(namespace: Namespace, incarnation: Id16) -> Self {
+        Self {
+            namespace,
+            meta: Meta {
+                version: 1,
+                incarnation,
+                hub_boot_epoch: 0,
+                auth_watermark: Ts::MIN,
+                max_key_id: 0,
+                journal_seq: 0,
+                journal_head: None,
+                restore_generation: 0,
+            },
+            ceilings: Seq::ALL.into_iter().map(|s| (s, CEILING_BLOCK)).collect(),
+            last_values: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            certs: BTreeMap::new(),
+            boots: BTreeMap::new(),
+            games: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            db: Db::new(),
+        }
+    }
+}
+
+/// A transaction over a private copy of the state. Savepoints stack snapshots.
+pub(crate) struct MemStore<'a> {
+    pub state: &'a mut MemState,
+    savepoints: Vec<(String, MemState)>,
+}
+
+impl<'a> MemStore<'a> {
+    pub(crate) fn new(state: &'a mut MemState) -> Self {
+        Self {
+            state,
+            savepoints: Vec::new(),
+        }
+    }
+}
+
+fn check_game(game: &Game) -> TxResult<()> {
+    // The schema CHECKs of §R5.7.
+    let unset = [
+        game.local_id.is_none(),
+        game.opened_boot.is_none(),
+        game.opened_gen.is_none(),
+    ];
+    if unset.iter().any(|&u| u != unset[0]) {
+        return Err(TxError::Invalid(
+            "games check: open fields are all or nothing",
+        ));
+    }
+    if !matches!(game.state, GameState::Reserved | GameState::Aborted) && game.local_id.is_none() {
+        return Err(TxError::Invalid(
+            "games check: local_id required once opened",
+        ));
+    }
+    if game.state == GameState::Reserved && game.reserved_until.is_none() {
+        return Err(TxError::Invalid(
+            "games check: reserved needs reserved_until",
+        ));
+    }
+    if game.local_id.is_some_and(|id| !(1..=65534).contains(&id)) {
+        return Err(TxError::Invalid("games check: local_id range"));
+    }
+    Ok(())
+}
+
+impl LinkStore for MemStore<'_> {
+    fn auth_tick(&mut self, hub_now: Ts) -> TxResult<Ts> {
+        self.state.meta.auth_watermark = self.state.meta.auth_watermark.max(hub_now);
+        Ok(self.state.meta.auth_watermark)
+    }
+
+    fn meta(&mut self) -> TxResult<Meta> {
+        Ok(self.state.meta.clone())
+    }
+
+    fn set_journal(&mut self, seq: i64, head: &[u8]) -> TxResult<()> {
+        self.state.meta.journal_seq = seq;
+        self.state.meta.journal_head = Some(head.to_vec());
+        Ok(())
+    }
+
+    fn set_incarnation(&mut self, incarnation: Id16, restore_generation: i64) -> TxResult<()> {
+        self.state.meta.incarnation = incarnation;
+        self.state.meta.restore_generation = restore_generation;
+        Ok(())
+    }
+
+    fn bump_hub_boot_epoch(&mut self) -> TxResult<i64> {
+        self.state.meta.hub_boot_epoch += 1;
+        Ok(self.state.meta.hub_boot_epoch)
+    }
+
+    fn set_max_key_id(&mut self, key_id: i16) -> TxResult<()> {
+        self.state.meta.max_key_id = key_id;
+        Ok(())
+    }
+
+    fn next_seq(&mut self, seq: Seq) -> TxResult<i64> {
+        let next = self.state.last_values.get(&seq).copied().unwrap_or(0) + 1;
+        if next > self.state.ceilings[&seq] {
+            return Err(TxError::SeqExhausted(seq));
+        }
+        self.state.last_values.insert(seq, next);
+        Ok(next)
+    }
+
+    fn seq_ceiling(&mut self, seq: Seq) -> TxResult<i64> {
+        Ok(self.state.ceilings[&seq])
+    }
+
+    fn alter_ceiling(&mut self, seq: Seq, ceiling: i64) -> TxResult<()> {
+        if ceiling < self.state.last_values.get(&seq).copied().unwrap_or(0) {
+            return Err(TxError::Invalid("MAXVALUE below the sequence's last value"));
+        }
+        self.state.ceilings.insert(seq, ceiling);
+        Ok(())
+    }
+
+    fn floor_seq(&mut self, seq: Seq, floor: i64) -> TxResult<()> {
+        if floor > self.state.ceilings[&seq] {
+            return Err(TxError::Invalid("setval beyond MAXVALUE"));
+        }
+        let last = self.state.last_values.entry(seq).or_insert(0);
+        *last = (*last).max(floor);
+        Ok(())
+    }
+
+    fn node(&mut self, node_id: &str) -> TxResult<Option<Node>> {
+        Ok(self.state.nodes.get(node_id).cloned())
+    }
+
+    fn nodes(&mut self) -> TxResult<Vec<Node>> {
+        Ok(self.state.nodes.values().cloned().collect())
+    }
+
+    fn put_node(&mut self, node: &Node) -> TxResult<()> {
+        if self
+            .state
+            .nodes
+            .values()
+            .any(|n| n.node_id != node.node_id && n.gsid == node.gsid)
+        {
+            return Err(TxError::Invalid("duplicate gsid"));
+        }
+        self.state.nodes.insert(node.node_id.clone(), node.clone());
+        Ok(())
+    }
+
+    fn certs(&mut self, node_id: &str) -> TxResult<Vec<Cert>> {
+        Ok(self
+            .state
+            .certs
+            .values()
+            .filter(|c| c.node_id == node_id)
+            .cloned()
+            .collect())
+    }
+
+    fn cert_by_fp(&mut self, fp: &[u8; 32]) -> TxResult<Option<Cert>> {
+        Ok(self.state.certs.get(fp).cloned())
+    }
+
+    fn put_cert(&mut self, cert: &Cert) -> TxResult<()> {
+        if self
+            .state
+            .certs
+            .values()
+            .any(|c| c.fp != cert.fp && c.node_id == cert.node_id && c.role == cert.role)
+        {
+            return Err(TxError::Invalid("node_certs_role unique violation"));
+        }
+        self.state.certs.insert(cert.fp, cert.clone());
+        Ok(())
+    }
+
+    fn delete_cert(&mut self, fp: &[u8; 32]) -> TxResult<()> {
+        self.state.certs.remove(fp);
+        Ok(())
+    }
+
+    fn boot(&mut self, node_id: &str, boot_id: &[u8]) -> TxResult<Option<Boot>> {
+        Ok(self
+            .state
+            .boots
+            .get(&(node_id.to_owned(), boot_id.to_vec()))
+            .cloned())
+    }
+
+    fn current_boot(&mut self, node_id: &str) -> TxResult<Option<Boot>> {
+        Ok(self
+            .state
+            .boots
+            .values()
+            .find(|b| b.node_id == node_id && b.state == BootState::Current)
+            .cloned())
+    }
+
+    fn put_boot(&mut self, boot: &Boot) -> TxResult<()> {
+        if boot.state == BootState::Current
+            && self.state.boots.values().any(|b| {
+                b.node_id == boot.node_id
+                    && b.state == BootState::Current
+                    && b.boot_id != boot.boot_id
+            })
+        {
+            return Err(TxError::Invalid("node_boots_current unique violation"));
+        }
+        self.state
+            .boots
+            .insert((boot.node_id.clone(), boot.boot_id.clone()), boot.clone());
+        Ok(())
+    }
+
+    fn supersede_all_boots(&mut self, at: Ts) -> TxResult<()> {
+        for boot in self.state.boots.values_mut() {
+            boot.state = BootState::Superseded;
+            boot.changed_at = at;
+        }
+        Ok(())
+    }
+
+    fn game(&mut self, game_uid: i64) -> TxResult<Option<Game>> {
+        Ok(self.state.games.get(&game_uid).cloned())
+    }
+
+    fn put_game(&mut self, game: &Game, insert: bool) -> TxResult<bool> {
+        check_game(game)?;
+        if insert == self.state.games.contains_key(&game.game_uid) {
+            return Ok(false);
+        }
+        if game.state == GameState::Open
+            && self.state.games.values().any(|g| {
+                g.game_uid != game.game_uid
+                    && g.state == GameState::Open
+                    && g.node_id == game.node_id
+                    && g.local_id == game.local_id
+            })
+        {
+            return Ok(false);
+        }
+        self.state.games.insert(game.game_uid, game.clone());
+        Ok(true)
+    }
+
+    fn games_of_node(&mut self, node_id: &str, states: &[GameState]) -> TxResult<Vec<Game>> {
+        Ok(self
+            .state
+            .games
+            .values()
+            .filter(|g| g.node_id == node_id && states.contains(&g.state))
+            .cloned()
+            .collect())
+    }
+
+    fn expired_reservations(&mut self, now: Ts) -> TxResult<Vec<Game>> {
+        Ok(self
+            .state
+            .games
+            .values()
+            .filter(|g| {
+                g.state == GameState::Reserved && g.reserved_until.is_some_and(|u| u <= now)
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn all_games(&mut self, states: &[GameState]) -> TxResult<Vec<Game>> {
+        Ok(self
+            .state
+            .games
+            .values()
+            .filter(|g| states.contains(&g.state))
+            .cloned()
+            .collect())
+    }
+
+    fn lease(&mut self, lease_id: i64) -> TxResult<Option<Lease>> {
+        Ok(self.state.leases.get(&lease_id).cloned())
+    }
+
+    fn leases(&mut self, ids: &[i64]) -> TxResult<Vec<Lease>> {
+        let wanted: std::collections::BTreeSet<_> = ids.iter().collect();
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| wanted.contains(&l.lease_id))
+            .cloned()
+            .collect())
+    }
+
+    fn insert_lease(&mut self, lease: &Lease) -> TxResult<bool> {
+        if self.state.leases.contains_key(&lease.lease_id) {
+            return Ok(false);
+        }
+        if lease.state.live_state()
+            && self.state.leases.values().any(|l| {
+                l.state.live_state()
+                    && (l.account_key == lease.account_key
+                        || l.character_key == lease.character_key)
+            })
+        {
+            return Ok(false);
+        }
+        self.state.leases.insert(lease.lease_id, lease.clone());
+        Ok(true)
+    }
+
+    fn put_lease(&mut self, lease: &Lease) -> TxResult<()> {
+        if lease.state.live_state()
+            && self.state.leases.values().any(|l| {
+                l.lease_id != lease.lease_id
+                    && l.state.live_state()
+                    && (l.account_key == lease.account_key
+                        || l.character_key == lease.character_key)
+            })
+        {
+            return Err(TxError::Invalid("leases_live unique violation"));
+        }
+        self.state.leases.insert(lease.lease_id, lease.clone());
+        Ok(())
+    }
+
+    fn live_leases_of_node(&mut self, node_id: &str) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| l.owner_node == node_id && l.state.live_state())
+            .cloned()
+            .collect())
+    }
+
+    fn live_leases_of_game(&mut self, game_uid: i64) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| l.game_uid == game_uid && l.state.live_state())
+            .cloned()
+            .collect())
+    }
+
+    fn leases_of_game(&mut self, game_uid: i64) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| l.game_uid == game_uid)
+            .cloned()
+            .collect())
+    }
+
+    fn live_leases_for(
+        &mut self,
+        accounts: &[String],
+        characters: &[String],
+    ) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| {
+                l.state.live_state()
+                    && (accounts.contains(&l.account_key) || characters.contains(&l.character_key))
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn live_leases_in_state(&mut self, state: LeaseState) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| l.state == state && state.live_state())
+            .cloned()
+            .collect())
+    }
+
+    fn all_live_leases(&mut self) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| l.state.live_state())
+            .cloned()
+            .collect())
+    }
+
+    fn overdue_leases(&mut self, now: Ts) -> TxResult<Vec<Lease>> {
+        Ok(self
+            .state
+            .leases
+            .values()
+            .filter(|l| l.state.live_state() && l.expires_at <= now)
+            .cloned()
+            .collect())
+    }
+
+    fn fence(&mut self, scope: &str) -> TxResult<Option<Fence>> {
+        Ok(self.state.fences.get(scope).cloned())
+    }
+
+    fn fences(&mut self, scopes: &[String]) -> TxResult<Vec<Fence>> {
+        Ok(scopes
+            .iter()
+            .filter_map(|s| self.state.fences.get(s).cloned())
+            .collect())
+    }
+
+    fn install_fence(&mut self, scope: &str, epoch: i64, holder: i64) -> TxResult<bool> {
+        match self.state.fences.get_mut(scope) {
+            Some(fence) if fence.epoch >= epoch => Ok(false),
+            Some(fence) => {
+                fence.epoch = epoch;
+                fence.holder_lease = Some(holder);
+                Ok(true)
+            }
+            None => {
+                self.state.fences.insert(
+                    scope.to_owned(),
+                    Fence {
+                        scope: scope.to_owned(),
+                        epoch,
+                        holder_lease: Some(holder),
+                        hold_until: Ts::MIN,
+                        last_lease: None,
+                        last_end_state: None,
+                    },
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    fn release_fences(&mut self, lease: i64, state: EndState, hold_until: Ts) -> TxResult<u64> {
+        let held: Vec<String> = self
+            .state
+            .fences
+            .values()
+            .filter(|f| f.holder_lease == Some(lease))
+            .map(|f| f.scope.clone())
+            .collect();
+        for scope in &held {
+            let epoch = self.next_seq(Seq::Epoch)?;
+            let fence = self.state.fences.get_mut(scope).unwrap();
+            fence.epoch = epoch;
+            fence.holder_lease = None;
+            fence.last_lease = Some(lease);
+            fence.last_end_state = Some(state);
+            fence.hold_until = fence.hold_until.max(hold_until);
+        }
+        Ok(held.len() as u64)
+    }
+
+    fn group(&mut self, group_id: &Id16) -> TxResult<Option<Group>> {
+        Ok(self.state.groups.get(group_id).cloned())
+    }
+
+    fn insert_group(&mut self, group: &Group) -> TxResult<()> {
+        if self.state.groups.contains_key(&group.group_id) {
+            return Err(TxError::Invalid("save_groups primary key violation"));
+        }
+        if group.outcome == Outcome::Committed
+            && self.state.groups.values().any(|g| {
+                g.outcome == Outcome::Committed
+                    && g.game_uid == group.game_uid
+                    && g.group_seq == group.group_seq
+            })
+        {
+            return Err(TxError::Invalid(
+                "save_groups_committed_seq unique violation",
+            ));
+        }
+        self.state.groups.insert(group.group_id, group.clone());
+        Ok(())
+    }
+
+    fn insert_receipt(&mut self, receipt: &Receipt) -> TxResult<()> {
+        if self
+            .state
+            .receipts
+            .values()
+            .any(|r| r.lease_id == receipt.lease_id && r.save_seq == receipt.save_seq)
+        {
+            return Err(TxError::Invalid(
+                "save_receipts (lease_id, save_seq) violation",
+            ));
+        }
+        self.state
+            .receipts
+            .insert((receipt.group_id, receipt.lease_id), receipt.clone());
+        Ok(())
+    }
+
+    fn receipts(&mut self, group_id: &Id16) -> TxResult<Vec<Receipt>> {
+        Ok(self
+            .state
+            .receipts
+            .values()
+            .filter(|r| r.group_id == *group_id)
+            .cloned()
+            .collect())
+    }
+
+    fn binding(&mut self, account_key: &str) -> TxResult<Option<Binding>> {
+        Ok(self.state.bindings.get(account_key).cloned())
+    }
+
+    fn put_binding(&mut self, binding: &Binding) -> TxResult<()> {
+        self.state
+            .bindings
+            .insert(binding.account_key.clone(), binding.clone());
+        Ok(())
+    }
+
+    fn delete_binding(&mut self, account_key: &str) -> TxResult<bool> {
+        Ok(self.state.bindings.remove(account_key).is_some())
+    }
+
+    fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>> {
+        Ok(self.state.keys.values().cloned().collect())
+    }
+
+    fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()> {
+        self.state.keys.insert(key.key_id, key.clone());
+        Ok(())
+    }
+
+    fn savepoint(&mut self, name: &str) -> TxResult<()> {
+        self.savepoints.push((name.to_owned(), self.state.clone()));
+        Ok(())
+    }
+
+    fn rollback_to(&mut self, name: &str) -> TxResult<()> {
+        let Some(at) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
+            return Err(TxError::Invalid("no such savepoint"));
+        };
+        // Rolling back destroys the later savepoints and keeps this one.
+        self.savepoints.truncate(at + 1);
+        let last_values = std::mem::take(&mut self.state.last_values);
+        *self.state = self.savepoints[at].1.clone();
+        self.state.last_values = last_values;
+        Ok(())
+    }
+
+    fn release_savepoint(&mut self, name: &str) -> TxResult<()> {
+        let Some(at) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
+            return Err(TxError::Invalid("no such savepoint"));
+        };
+        self.savepoints.truncate(at);
+        Ok(())
+    }
+
+    fn kv(&mut self, _token: &FenceToken, cmd: &[Bytes]) -> TxResult<Result<Reply, &'static str>> {
+        self.run_kv(cmd)
+    }
+
+    fn kv_read(&mut self, cmd: &[Bytes]) -> TxResult<Result<Reply, &'static str>> {
+        self.run_kv(cmd)
+    }
+
+    fn gc(&mut self, before_groups: Ts, before_terminal: Ts) -> TxResult<GcReport> {
+        let mut report = GcReport::default();
+        let old: Vec<Id16> = self
+            .state
+            .groups
+            .values()
+            .filter(|g| g.committed_at < before_groups)
+            .map(|g| g.group_id)
+            .collect();
+        for id in &old {
+            self.state.groups.remove(id);
+            self.state.receipts.retain(|(group, _), _| group != id);
+        }
+        report.groups = old.len() as u64;
+        let leases = self.state.leases.len();
+        self.state.leases.retain(|_, l| {
+            l.state.live_state() || l.ended_at.is_none_or(|at| at >= before_terminal)
+        });
+        report.leases = (leases - self.state.leases.len()) as u64;
+        let referenced: std::collections::BTreeSet<i64> = self
+            .state
+            .leases
+            .values()
+            .map(|l| l.game_uid)
+            .chain(self.state.groups.values().map(|g| g.game_uid))
+            .collect();
+        let games = self.state.games.len();
+        self.state.games.retain(|uid, g| {
+            matches!(g.state, GameState::Open | GameState::Reserved)
+                || referenced.contains(uid)
+                || g.ended_at.is_none_or(|at| at >= before_terminal)
+        });
+        report.games = (games - self.state.games.len()) as u64;
+        Ok(report)
+    }
+
+    fn dump(&mut self) -> TxResult<String> {
+        let st = &*self.state;
+        Ok(format!(
+            "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+            st.games, st.groups, st.receipts, st.fences, st.leases, st.db
+        ))
+    }
+}
+
+impl MemStore<'_> {
+    fn run_kv(&mut self, cmd: &[Bytes]) -> TxResult<Result<Reply, &'static str>> {
+        let namespace = self.state.namespace;
+        let keys = match dispatch::keys(cmd, namespace) {
+            Ok(keys) => keys,
+            Err(error) => return Ok(Err(error)),
+        };
+        let keys: Vec<&Bytes> = keys.collect();
+        let mut staged = Db::new();
+        for key in &keys {
+            if let Some(value) = self.state.db.get(*key) {
+                staged.insert((*key).clone(), value.clone());
+            }
+        }
+        let mut expiry = Expiry::new();
+        let reply = match dispatch::apply(&mut staged, &mut expiry, cmd, namespace) {
+            Ok(reply) => reply,
+            Err(error) => return Ok(Err(error)),
+        };
+        for key in keys {
+            match staged.get(key) {
+                Some(value) => self.state.db.insert(key.clone(), value.clone()),
+                None => self.state.db.remove(key),
+            };
+        }
+        Ok(Ok(reply))
+    }
+}

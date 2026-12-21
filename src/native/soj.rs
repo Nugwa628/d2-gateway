@@ -99,7 +99,19 @@ pub(super) fn sale(db: &mut Db, keys: &[Bytes], args: &[Bytes], with_save: bool)
     sale_inner(db, keys, args, with_save, None)
 }
 
-pub(super) fn paired_sale(db: &mut Db, cmd: &[Bytes], next: &Bytes, retry: bool) -> Result<Reply> {
+pub(super) struct Paired<'a> {
+    pub tag: &'static [u8],
+    pub retry: bool,
+    // Digest-based pairs verify the stored original themselves and pass it on.
+    pub current: Option<&'a [u8]>,
+}
+
+pub(super) fn paired_sale(
+    db: &mut Db,
+    cmd: &[Bytes],
+    next: &Bytes,
+    paired: Paired,
+) -> Result<Reply> {
     let keys = [1usize, 2, 3, 4, 15].map(|i| cmd[i].clone());
     let args = [
         cmd[7].clone(),
@@ -115,13 +127,13 @@ pub(super) fn paired_sale(db: &mut Db, cmd: &[Bytes], next: &Bytes, retry: bool)
     // Domain-separate from legacy save receipts. Length prefixes keep arbitrary
     // binary stash contents unambiguous, including an initially absent stash.
     let mut digest = Sha1::new();
-    digest.update(b"D2PAIR.SOJ1");
+    digest.update(paired.tag);
     for i in [5usize, 10, 14, 13, 15] {
         digest.update((cmd[i].len() as u64).to_le_bytes());
         digest.update(&cmd[i]);
     }
     let binding = format!("pair:{:x}:", digest.finalize());
-    sale_inner(db, &keys, &args, true, Some((binding.as_bytes(), retry)))
+    sale_inner(db, &keys, &args, true, Some((binding.as_bytes(), paired)))
 }
 
 fn sale_inner(
@@ -129,7 +141,7 @@ fn sale_inner(
     keys: &[Bytes],
     args: &[Bytes],
     with_save: bool,
-    paired: Option<(&[u8], bool)>,
+    paired: Option<(&[u8], Paired)>,
 ) -> Result<Reply> {
     let (key, id, weight, threshold) = match (with_save, keys, args) {
         (false, [key], [id, weight, threshold])
@@ -161,14 +173,14 @@ fn sale_inner(
         None => &empty,
     };
     let receipt = ledger.get(id);
-    if let Some((_, retry)) = paired
-        && retry != receipt.is_some()
+    if let Some((_, paired)) = &paired
+        && paired.retry != receipt.is_some()
     {
         return Ok(Reply::Nil);
     }
     let bound = |receipt: &[u8]| {
         let save = fingerprint(args, receipt);
-        match paired {
+        match &paired {
             Some((prefix, _)) => [prefix, save.as_slice()].concat(),
             None => save,
         }
@@ -213,7 +225,18 @@ fn sale_inner(
     let cursor = format!("{}:{}", head.sold, head.epoch).into_bytes();
     let receipt = [terms.as_bytes(), &cursor].concat();
     let result = if with_save {
-        match roster::save(db, &keys[..4], &args[..5])? {
+        let mut save_args = args[..5].to_vec();
+        if let Some((
+            _,
+            Paired {
+                current: Some(image),
+                ..
+            },
+        )) = &paired
+        {
+            save_args[4] = image.to_vec();
+        }
+        match roster::save(db, &keys[..4], &save_args)? {
             saved @ Reply::Bulk(_) => saved,
             other => return Ok(other),
         }

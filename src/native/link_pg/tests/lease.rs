@@ -1,0 +1,572 @@
+//! The seat lifecycle: grant, claim, take, abort, renew and entitlements.
+
+use super::rig::*;
+use crate::native::link_pg::{
+    model::*,
+    tx::{
+        Local,
+        admin::BindOutcome,
+        identity_ref,
+        lease::{
+            AbortOutcome, Busy, ClaimOutcome, EntOutcome, GrantOutcome, HbSeat, HbVerdict,
+            Heartbeat, TakeOutcome, Unavailable,
+        },
+    },
+};
+
+fn beat(seats: Vec<HbSeat>) -> Heartbeat {
+    Heartbeat {
+        games: Vec::new(),
+        seats,
+    }
+}
+
+fn hb(lease: &Lease, local: Local, mgen: i64) -> HbSeat {
+    HbSeat {
+        lease: lease.lease_id,
+        epoch: lease.lease_epoch,
+        local,
+        attached_mgen: mgen,
+        final_group_id: ZERO_ID,
+    }
+}
+
+fn grant_outcome<R: Rig>(
+    rig: &mut R,
+    req: &crate::native::link_pg::tx::lease::GrantReq,
+) -> GrantOutcome {
+    rig.link(|l| l.grant(req)).unwrap()
+}
+
+/// Leave the real-time startup window, in which abnormal ends hold their scopes.
+fn after_startup<R: Rig>(rig: &mut R) {
+    rig.clock().advance(secs(130));
+}
+
+fn grants_are_exclusive_and_the_same_connection_supersedes<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    after_startup(rig);
+    let first = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    assert_eq!(first.state, LeaseState::Offered);
+    // Another connection, the same character, and the same account with another character.
+    assert!(matches!(
+        grant_outcome(rig, &grant_req("a", g, "alice", "Iris", 2)),
+        GrantOutcome::Busy(Busy::CharacterBusy)
+    ));
+    assert!(matches!(
+        grant_outcome(rig, &grant_req("a", g, "alice", "IRIS", 3)),
+        GrantOutcome::Busy(Busy::CharacterBusy)
+    ));
+    // Both of the offer's scopes are held by it.
+    let fence = rig
+        .link(|l| l.read(|s| s.fence(&first.char_scope())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (fence.holder_lease, fence.epoch),
+        (Some(first.lease_id), first.lease_epoch)
+    );
+    // The same connection asking again replaces its unclaimed offer, with a higher epoch.
+    let again = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    assert!(again.lease_epoch > first.lease_epoch && again.lease_id > first.lease_id);
+    assert_eq!(lease(rig, first.lease_id).state, LeaseState::Revoked);
+    let fence = rig
+        .link(|l| l.read(|s| s.fence(&again.char_scope())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fence.holder_lease, Some(again.lease_id));
+    // A claimed offer is no longer an offer: the same connection is refused.
+    let nonce = [1u8; 16];
+    rig.link(|l| l.claim(&s, again.lease_id, again.lease_epoch, &nonce, &ATTEMPT))
+        .unwrap();
+    assert!(matches!(
+        grant_outcome(rig, &grant_req("a", g, "alice", "Iris", 1)),
+        GrantOutcome::Busy(Busy::CharacterBusy)
+    ));
+}
+
+fn grant_validates_its_request_and_the_node<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    let unavailable = |rig: &mut R, req: &crate::native::link_pg::tx::lease::GrantReq, why| {
+        assert!(
+            matches!(grant_outcome(rig, req), GrantOutcome::Unavailable(u) if u == why),
+            "{req:?}"
+        );
+    };
+    let ok = grant_req("a", g, "alice", "Iris", 1);
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            account: "Alice".into(),
+            ..ok.clone()
+        },
+        Unavailable::Request,
+    );
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            character: "bad name".into(),
+            ..ok.clone()
+        },
+        Unavailable::Request,
+    );
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            ticket_nonce_hash: vec![1; 31],
+            ..ok.clone()
+        },
+        Unavailable::Request,
+    );
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            identity_ref: ZERO_ID,
+            ..ok.clone()
+        },
+        Unavailable::Request,
+    );
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            node_id: "zz".into(),
+            ..ok.clone()
+        },
+        Unavailable::Node,
+    );
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            game_uid: g + 1,
+            ..ok.clone()
+        },
+        Unavailable::Game,
+    );
+    // A game of another node is not a game of this one.
+    link_node(rig, "b", 2, 2, 2);
+    let other = reserve(rig, "b", None);
+    unavailable(
+        rig,
+        &crate::native::link_pg::tx::lease::GrantReq {
+            game_uid: other,
+            ..ok.clone()
+        },
+        Unavailable::Game,
+    );
+    // No lease or fence row was created by any refusal.
+    assert!(
+        rig.link(|l| l.read(|s| s.leases_of_game(g)))
+            .unwrap()
+            .is_empty()
+    );
+    // A revoked node cannot take grants.
+    rig.link(|l| l.node_revoke("a")).unwrap();
+    unavailable(rig, &ok, Unavailable::Node);
+}
+
+fn a_hold_blocks_regrants_after_an_abnormal_end_in_the_startup_window<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    // R2(h): the lease expires inside the startup window, so its scopes stay held.
+    rig.clock().advance(secs(31));
+    let blocked = grant_outcome(rig, &grant_req("a", g, "alice", "Iris", 2));
+    assert!(
+        matches!(blocked, GrantOutcome::Busy(Busy::CharacterBusy)),
+        "{blocked:?}"
+    );
+    let ended = lease(rig, seated.lease_id);
+    assert_eq!(
+        (ended.state, ended.end_reason),
+        (LeaseState::Expired, Some(0))
+    );
+    let fence = rig
+        .link(|l| l.read(|s| s.fence(&seated.char_scope())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fence.holder_lease, None);
+    assert_eq!(fence.last_end_state, Some(EndState::Expired));
+    let hold = fence.hold_until;
+    assert!(hold > meta(rig).auth_watermark);
+    // R2(j): the hold is a stored time, so it is over exactly when the clock passes it.
+    rig.clock().advance(secs(130));
+    assert!(meta(rig).auth_watermark > hold);
+    let lease = grant(rig, &grant_req("a", g, "alice", "Iris", 2));
+    assert_eq!(lease.state, LeaseState::Offered);
+}
+
+fn claim_and_take_are_idempotent_and_exact<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    let lease = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    let (id, epoch) = (lease.lease_id, lease.lease_epoch);
+    let nonce = [1u8; 16];
+    // Wrong nonce, stale epoch, unknown id: all lost, nothing changed.
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id, epoch, &[9; 16], &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Lost
+    );
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id, epoch + 1, &nonce, &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Lost
+    );
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id + 99, epoch, &nonce, &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Lost
+    );
+    assert_eq!(super::rig::lease(rig, id).state, LeaseState::Offered);
+    // A node that does not own the lease loses it.
+    let b = link_node(rig, "b", 2, 2, 2);
+    assert_eq!(
+        rig.link(|l| l.claim(&b, id, epoch, &nonce, &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Lost
+    );
+    // R4(c): the claim is idempotent for its attempt, and another attempt loses.
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id, epoch, &nonce, &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Admitting
+    );
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id, epoch, &nonce, &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Admitting
+    );
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id, epoch, &nonce, &[0xB8; 16]))
+            .unwrap(),
+        ClaimOutcome::Lost
+    );
+    assert!(super::rig::lease(rig, id).expires_at <= meta(rig).auth_watermark.plus(secs(20)));
+    // Take: wrong attempt lost; right attempt active; the retry is the same answer.
+    assert_eq!(
+        rig.link(|l| l.take(&s, id, epoch, &[0xB8; 16], &USER, 7))
+            .unwrap(),
+        TakeOutcome::Lost
+    );
+    assert_eq!(
+        rig.link(|l| l.take(&s, id, epoch, &ATTEMPT, &USER, 7))
+            .unwrap(),
+        TakeOutcome::Active
+    );
+    assert_eq!(
+        rig.link(|l| l.take(&s, id, epoch, &ATTEMPT, &USER, 7))
+            .unwrap(),
+        TakeOutcome::Active
+    );
+    // A different identity cannot take over an active seat.
+    assert_eq!(
+        rig.link(|l| l.take(&s, id, epoch, &ATTEMPT, &[0x78; 32], 7))
+            .unwrap(),
+        TakeOutcome::Lost
+    );
+    let active = super::rig::lease(rig, id);
+    assert_eq!(active.state, LeaseState::Active);
+    assert_eq!(active.taken_user_hash, Some(USER.to_vec()));
+    assert_eq!(active.attached_mgen, None);
+    assert_eq!(kv(rig, "realmd:entitlements:alice"), Some(b"7".to_vec()));
+}
+
+fn identity_mismatch_revokes_and_accounts_may_share_an_identity<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    let lease = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    let (id, epoch) = (lease.lease_id, lease.lease_epoch);
+    rig.link(|l| l.claim(&s, id, epoch, &[1; 16], &ATTEMPT))
+        .unwrap();
+    let other = [0x78; 32];
+    assert_eq!(
+        rig.link(|l| l.take(&s, id, epoch, &ATTEMPT, &other, 1))
+            .unwrap(),
+        TakeOutcome::IdentityMismatch
+    );
+    let ended = super::rig::lease(rig, id);
+    assert_eq!(
+        (ended.state, ended.end_reason),
+        (LeaseState::Revoked, Some(1))
+    );
+    assert_eq!(ended.taken_user_hash, None);
+    // The identity written into the offer must match the one that takes it, too.
+    let mut forged = grant_req("a", g, "alice", "Iris", 2);
+    forged.identity_ref = identity_ref(&other);
+    after_startup(rig);
+    let forged_lease = grant(rig, &forged);
+    rig.link(|l| {
+        l.claim(
+            &s,
+            forged_lease.lease_id,
+            forged_lease.lease_epoch,
+            &[2; 16],
+            &ATTEMPT,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        rig.link(|l| l.take(
+            &s,
+            forged_lease.lease_id,
+            forged_lease.lease_epoch,
+            &ATTEMPT,
+            &USER,
+            1
+        ))
+        .unwrap(),
+        TakeOutcome::IdentityMismatch
+    );
+    // D13-A: one identity may bind several accounts, and a bound account is not rebound.
+    assert_eq!(
+        rig.link(|l| l.bind("alice", USER)).unwrap(),
+        BindOutcome::AlreadyBound
+    );
+    assert_eq!(
+        rig.link(|l| l.bind("bob", USER)).unwrap(),
+        BindOutcome::Bound
+    );
+    assert_eq!(
+        rig.link(|l| l.bind("alice", other)).unwrap(),
+        BindOutcome::BoundToAnother
+    );
+    let bindings = rig
+        .link(|l| l.read(|s| Ok((s.binding("alice")?, s.binding("bob")?))))
+        .unwrap();
+    assert_eq!(bindings.0.unwrap().user_hash, USER);
+    assert_eq!(bindings.1.unwrap().user_hash, USER);
+    assert!(rig.link(|l| l.unbind("bob")).unwrap());
+    assert!(!rig.link(|l| l.unbind("bob")).unwrap());
+}
+
+fn abort_ends_only_seats_that_never_attached<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    // An admitting seat ends on its own attempt only.
+    let offer = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    let (id, epoch) = (offer.lease_id, offer.lease_epoch);
+    rig.link(|l| l.claim(&s, id, epoch, &[1; 16], &ATTEMPT))
+        .unwrap();
+    assert_eq!(
+        rig.link(|l| l.abort_seat(&s, id, epoch, &[0xB8; 16]))
+            .unwrap(),
+        AbortOutcome::Rejected
+    );
+    assert_eq!(
+        rig.link(|l| l.abort_seat(&s, id, epoch, &ATTEMPT)).unwrap(),
+        AbortOutcome::Revoked
+    );
+    assert_eq!(
+        rig.link(|l| l.abort_seat(&s, id, epoch, &ATTEMPT)).unwrap(),
+        AbortOutcome::AlreadyEnded
+    );
+    assert_eq!(
+        rig.link(|l| l.abort_seat(&s, id + 99, epoch, &ATTEMPT))
+            .unwrap(),
+        AbortOutcome::AlreadyEnded
+    );
+    // Another node cannot abort it, live or not.
+    let b = link_node(rig, "b", 2, 2, 2);
+    let r = rig.link(|l| l.abort_seat(&b, id, epoch, &ATTEMPT));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    // An active seat that never attached and never saved can leave; an attached one cannot.
+    after_startup(rig);
+    let active = seat(rig, &s, g, "alice", "Iris", 2);
+    assert_eq!(
+        rig.link(|l| l.abort_seat(&s, active.lease_id, active.lease_epoch, &ATTEMPT))
+            .unwrap(),
+        AbortOutcome::Revoked
+    );
+    after_startup(rig);
+    let attached = seat(rig, &s, g, "alice", "Iris", 3);
+    let r = rig
+        .link(|l| l.renew(&s, &beat(vec![hb(&attached, Local::Attached, 1)])))
+        .unwrap();
+    assert_eq!(r.verdicts, vec![(attached.lease_id, HbVerdict::Renewed)]);
+    assert_eq!(
+        rig.link(|l| l.abort_seat(&s, attached.lease_id, attached.lease_epoch, &ATTEMPT))
+            .unwrap(),
+        AbortOutcome::Rejected
+    );
+    assert_eq!(lease(rig, attached.lease_id).state, LeaseState::Active);
+}
+
+fn renew_answers_each_seat_by_the_stored_row<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    rig.clock().advance(secs(10));
+    let now = meta(rig).auth_watermark;
+    // Renewed: the deadline moves a full ttl, and the first reported mgen is stored once.
+    let out = rig
+        .link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 4)])))
+        .unwrap();
+    assert_eq!(out.verdicts, vec![(seated.lease_id, HbVerdict::Renewed)]);
+    assert_eq!(out.granted_ttl_ms, 30_000);
+    let row = lease(rig, seated.lease_id);
+    assert_eq!(row.attached_mgen, Some(4));
+    assert!(row.expires_at > now.plus(secs(29)));
+    // The immutable mgen: a different non-zero value is a protocol violation, and rolls back.
+    let before = dump(rig);
+    let r = rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 5)])));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(dump(rig), before);
+    // V-MGEN-0: zero never overwrites and is never stored, nor is a final reported with zero first.
+    rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 0)])))
+        .unwrap();
+    assert_eq!(lease(rig, seated.lease_id).attached_mgen, Some(4));
+    // Unknown id, wrong epoch.
+    let ghost = HbSeat {
+        lease: seated.lease_id + 99,
+        ..hb(&seated, Local::Attached, 4)
+    };
+    let stale = HbSeat {
+        epoch: seated.lease_epoch + 1,
+        ..hb(&seated, Local::Attached, 4)
+    };
+    let out = rig
+        .link(|l| l.renew(&s, &beat(vec![ghost.clone(), stale.clone()])))
+        .unwrap();
+    assert_eq!(
+        out.verdicts,
+        vec![
+            (ghost.lease, HbVerdict::Unknown),
+            (seated.lease_id, HbVerdict::Revoked)
+        ]
+    );
+    // PendingFinal moves the seat there; Attached afterwards is not renewable.
+    rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::PendingFinal, 4)])))
+        .unwrap();
+    assert_eq!(lease(rig, seated.lease_id).state, LeaseState::PendingFinal);
+    let out = rig
+        .link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 4)])))
+        .unwrap();
+    assert_eq!(out.verdicts, vec![(seated.lease_id, HbVerdict::Revoked)]);
+    // Revoked and expired leases are told so.
+    let h = open_game(rig, &s, 2);
+    after_startup(rig);
+    let second = seat(rig, &s, h, "bob", "Bo", 2);
+    rig.link(|l| l.abort_game(&s, h)).unwrap();
+    let out = rig
+        .link(|l| l.renew(&s, &beat(vec![hb(&second, Local::Attached, 1)])))
+        .unwrap();
+    assert_eq!(out.verdicts, vec![(second.lease_id, HbVerdict::Revoked)]);
+    let k = open_game(rig, &s, 3);
+    let third = seat(rig, &s, k, "cy", "Cyd", 3);
+    rig.clock().advance(secs(31));
+    let out = rig
+        .link(|l| l.renew(&s, &beat(vec![hb(&third, Local::Attached, 1)])))
+        .unwrap();
+    assert_eq!(out.verdicts, vec![(third.lease_id, HbVerdict::Expired)]);
+}
+
+fn a_final_reported_without_an_attach_generation_is_a_violation<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    let r = rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::PendingFinal, 0)])));
+    assert!(matches!(r, Err(TxError::Refuse(Refusal::Lpro))), "{r:?}");
+    assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Active);
+}
+
+fn taking_seats_get_the_hubs_state<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    let offer = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    let taking = |l: &Lease| beat(vec![hb(l, Local::Taking, 0)]);
+    rig.link(|l| l.claim(&s, offer.lease_id, offer.lease_epoch, &[1; 16], &ATTEMPT))
+        .unwrap();
+    let out = rig.link(|l| l.renew(&s, &taking(&offer))).unwrap();
+    assert_eq!(out.verdicts, vec![(offer.lease_id, HbVerdict::Admitting)]);
+    // R2(i): the take committed but its reply was lost: the node learns it from the heartbeat.
+    rig.link(|l| l.take(&s, offer.lease_id, offer.lease_epoch, &ATTEMPT, &USER, 1))
+        .unwrap();
+    let out = rig.link(|l| l.renew(&s, &taking(&offer))).unwrap();
+    assert_eq!(
+        out.verdicts,
+        vec![(offer.lease_id, HbVerdict::TakeCommitted)]
+    );
+    // V-MGEN-0: a taking seat reports mgen 0, and the stored value stays NULL.
+    assert_eq!(lease(rig, offer.lease_id).attached_mgen, None);
+}
+
+fn seats_missing_from_two_heartbeats_are_revoked<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    // Within the unlisted window a fresh take is never counted.
+    let out = rig.link(|l| l.renew(&s, &beat(Vec::new()))).unwrap();
+    assert!(out.unlisted_revoked.is_empty());
+    assert_eq!(lease(rig, seated.lease_id).unlisted_beats, 0);
+    rig.clock().advance(secs(5));
+    let out = rig.link(|l| l.renew(&s, &beat(Vec::new()))).unwrap();
+    assert!(out.unlisted_revoked.is_empty());
+    assert_eq!(lease(rig, seated.lease_id).unlisted_beats, 1);
+    // Listing it again resets the count.
+    rig.link(|l| l.renew(&s, &beat(vec![hb(&seated, Local::Attached, 1)])))
+        .unwrap();
+    assert_eq!(lease(rig, seated.lease_id).unlisted_beats, 0);
+    rig.link(|l| l.renew(&s, &beat(Vec::new()))).unwrap();
+    let out = rig.link(|l| l.renew(&s, &beat(Vec::new()))).unwrap();
+    assert_eq!(out.unlisted_revoked, vec![seated.lease_id]);
+    assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Revoked);
+}
+
+fn entitlements_are_stored_for_live_seats_only<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    let (id, epoch) = (seated.lease_id, seated.lease_epoch);
+    assert_eq!(
+        rig.link(|l| l.entitlements(&s, id, epoch, 9)).unwrap(),
+        EntOutcome::Stored
+    );
+    assert_eq!(kv(rig, "realmd:entitlements:alice"), Some(b"9".to_vec()));
+    assert_eq!(
+        rig.link(|l| l.entitlements(&s, id, epoch + 1, 3)).unwrap(),
+        EntOutcome::Lost
+    );
+    assert_eq!(
+        rig.link(|l| l.entitlements(&s, id + 99, epoch, 3)).unwrap(),
+        EntOutcome::Lost
+    );
+    let b = link_node(rig, "b", 2, 2, 2);
+    assert_eq!(
+        rig.link(|l| l.entitlements(&b, id, epoch, 3)).unwrap(),
+        EntOutcome::Lost
+    );
+    rig.link(|l| l.abort_game(&s, g)).unwrap();
+    assert_eq!(
+        rig.link(|l| l.entitlements(&s, id, epoch, 3)).unwrap(),
+        EntOutcome::Lost
+    );
+    assert_eq!(kv(rig, "realmd:entitlements:alice"), Some(b"9".to_vec()));
+}
+
+scenarios!(
+    grants_are_exclusive_and_the_same_connection_supersedes,
+    grant_validates_its_request_and_the_node,
+    a_hold_blocks_regrants_after_an_abnormal_end_in_the_startup_window,
+    claim_and_take_are_idempotent_and_exact,
+    identity_mismatch_revokes_and_accounts_may_share_an_identity,
+    abort_ends_only_seats_that_never_attached,
+    renew_answers_each_seat_by_the_stored_row,
+    a_final_reported_without_an_attach_generation_is_a_violation,
+    taking_seats_get_the_hubs_state,
+    seats_missing_from_two_heartbeats_are_revoked,
+    entitlements_are_stored_for_live_seats_only,
+);

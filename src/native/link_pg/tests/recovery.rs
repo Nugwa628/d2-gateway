@@ -1,0 +1,293 @@
+//! The write-ahead journal, crash recovery, the mirror, sequence ceilings and restore.
+
+use super::rig::*;
+use crate::native::link_pg::{
+    clock::Clock,
+    hub::Fault,
+    journal::{Kind, Mirror},
+    model::*,
+};
+
+fn entries<R: Rig>(rig: &mut R) -> Vec<(Kind, i64)> {
+    rig.link(|l| {
+        l.hub
+            .journal()
+            .chain()
+            .entries
+            .iter()
+            .map(|e| (e.kind, e.seq))
+            .collect()
+    })
+}
+
+fn node_exists<R: Rig>(rig: &mut R, id: &str) -> bool {
+    rig.link(|l| l.read(|s| s.node(id))).unwrap().is_some()
+}
+
+fn a_crash_after_the_intent_is_aborted_and_leaves_no_gap<R: Rig>(rig: &mut R) {
+    enroll(rig, "a", 1, 1);
+    assert_eq!(entries(rig), vec![(Kind::Intent, 1), (Kind::Commit, 1)]);
+    // R6(g): the process dies with the intent fsynced and the database not yet committed.
+    rig.link(|l| l.hub.fault = Some(Fault::AfterIntent));
+    let r = rig.link(|l| l.node_add(&node_spec("b", 2, 2)));
+    assert!(matches!(r, Err(TxError::Store(_))), "{r:?}");
+    assert_eq!(entries(rig).last(), Some(&(Kind::Intent, 2)));
+    // Nothing may start a second intent while the first is unresolved.
+    rig.link(|l| l.hub.fault = None);
+    assert!(rig.link(|l| l.node_add(&node_spec("c", 3, 3))).is_err());
+    assert_eq!(entries(rig).len(), 3);
+    rig.restart(None).unwrap();
+    // Recovery resolves it from the database: the node never committed, so it is aborted.
+    let after = entries(rig);
+    assert_eq!(
+        &after[..4],
+        &[
+            (Kind::Intent, 1),
+            (Kind::Commit, 1),
+            (Kind::Intent, 2),
+            (Kind::Abort, 2)
+        ]
+    );
+    assert!(!node_exists(rig, "b"));
+    assert!(rig.link(|l| l.hub.alerts.iter().any(|a| a.contains("intent 2 aborted"))));
+    // The next operation follows without a gap, and the database agrees with the journal.
+    enroll(rig, "c", 3, 3);
+    assert!(entries(rig).contains(&(Kind::Intent, 3)));
+    assert_eq!(meta(rig).journal_seq, 3);
+    rig.restart(None).unwrap();
+}
+
+fn a_crash_after_the_commit_gets_its_marker<R: Rig>(rig: &mut R) {
+    enroll(rig, "a", 1, 1);
+    rig.link(|l| l.hub.fault = Some(Fault::AfterCommit));
+    let r = rig.link(|l| l.node_add(&node_spec("b", 2, 2)));
+    assert!(matches!(r, Err(TxError::Store(_))), "{r:?}");
+    // The database holds the node and the journal position, but no marker was written.
+    assert_eq!(entries(rig).last(), Some(&(Kind::Intent, 2)));
+    assert_eq!(meta(rig).journal_seq, 2);
+    rig.link(|l| l.hub.fault = None);
+    rig.restart(None).unwrap();
+    assert_eq!(
+        &entries(rig)[..4],
+        &[
+            (Kind::Intent, 1),
+            (Kind::Commit, 1),
+            (Kind::Intent, 2),
+            (Kind::Commit, 2)
+        ]
+    );
+    assert!(node_exists(rig, "b"));
+    assert!(rig.link(|l| {
+        l.hub
+            .alerts
+            .iter()
+            .any(|a| a.contains("intent 2 committed"))
+    }));
+    // The mirror holds the whole chain, resolved.
+    assert_eq!(rig.mirror().contents().len(), entries(rig).len());
+}
+
+/// Append what a truncated mirror lacks, as the off-box copy would be re-synced by hand.
+fn refill<R: Rig>(rig: &mut R) {
+    let mut mirror = rig.mirror();
+    let text = std::fs::read_to_string(rig.dir().join("journal.log")).unwrap();
+    let local: Vec<&str> = text.lines().collect();
+    let have = mirror.lines().unwrap().len();
+    for line in &local[have..] {
+        mirror.append(line).unwrap();
+    }
+}
+
+fn the_mirror_may_lag_one_operation_but_not_more<R: Rig>(rig: &mut R) {
+    for (n, id) in ["a", "b", "c"].into_iter().enumerate() {
+        enroll(rig, id, n as i32 + 1, n as u8 + 1);
+    }
+    let mirror = rig.mirror();
+    let total = mirror.contents().len();
+    assert_eq!(total, 6);
+    // R6(c): missing the last operation's two entries is caught up at a normal start.
+    mirror.truncate(total - 2);
+    rig.restart(None).unwrap();
+    assert_eq!(mirror.contents().len(), total);
+    // Missing more than that is refused, and the mirror is left as it was.
+    mirror.truncate(total - 3);
+    assert!(rig.restart(None).is_err());
+    assert_eq!(mirror.contents().len(), total - 3);
+    refill(rig);
+    rig.restart(None).unwrap();
+    // A restore needs the exact tail: even one entry missing refuses it.
+    mirror.truncate(total - 1);
+    assert!(rig.restart(Some(1)).is_err());
+    refill(rig);
+    rig.restart(Some(1)).unwrap();
+}
+
+fn a_failing_mirror_withholds_the_acknowledgement<R: Rig>(rig: &mut R) {
+    enroll(rig, "a", 1, 1);
+    let mirror = rig.mirror();
+    mirror.set_fail(true);
+    let r = rig.link(|l| l.node_add(&node_spec("b", 2, 2)));
+    assert!(matches!(r, Err(TxError::Store(_))), "{r:?}");
+    mirror.set_fail(false);
+    // The authority change is in the database and the local journal; the mirror catches up.
+    rig.restart(None).unwrap();
+    assert!(node_exists(rig, "b"));
+    assert_eq!(mirror.contents().len(), entries(rig).len());
+}
+
+fn restore_voids_every_session_and_floors_the_sequences<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    let before = meta(rig);
+    // The generation must be larger than the database's own.
+    assert!(rig.restart(Some(0)).is_err());
+    rig.restart(Some(1)).unwrap();
+    let after = meta(rig);
+    assert_ne!(after.incarnation, before.incarnation);
+    assert_eq!(after.restore_generation, 1);
+    // R6(a): the boot is a tombstone, the lease revoked and the game aborted.
+    assert!(
+        rig.link(|l| l.read(|s| s.current_boot("a")))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        rig.link(|l| l.read(|s| s.boot("a", &[1; 16])))
+            .unwrap()
+            .unwrap()
+            .state,
+        BootState::Superseded
+    );
+    assert_eq!(lease(rig, seated.lease_id).state, LeaseState::Revoked);
+    assert_eq!(game(rig, g).state, GameState::Aborted);
+    // The old session is gone for good: the same boot cannot come back.
+    let stale = hello_req("a", 1, 1, 1, 0, ZERO_ID);
+    assert!(matches!(
+        rig.link(|l| l.hello(&stale)).unwrap(),
+        crate::native::link_pg::tx::hello::HelloOutcome::Refused(Refusal::Lsup)
+    ));
+    // Every sequence continues above everything the old database could have handed out.
+    rig.clock().advance(secs(11));
+    let s = relink(rig, "a", 1, 2);
+    let h = open_game(rig, &s, 1);
+    assert!(h > CEILING_BLOCK, "{h}");
+    let lease = seat(rig, &s, h, "bob", "Bo", 2);
+    assert!(lease.lease_id > CEILING_BLOCK && lease.lease_epoch > CEILING_BLOCK);
+    assert!(s.generation > CEILING_BLOCK);
+}
+
+fn restores_repeat_with_larger_generations_and_a_reversed_wall_clock<R: Rig>(rig: &mut R) {
+    link_node(rig, "a", 1, 1, 1);
+    let clock = rig.clock();
+    for k in 1..=3i64 {
+        // R6(f): the wall clock is an hour behind at every restore; only ceilings and generation order them.
+        clock.advance(secs(20));
+        clock.step_wall(clock.wall().minus(secs(3600)));
+        rig.restart(Some(k)).unwrap();
+        clock.advance(secs(11));
+        let s = relink(rig, "a", 1, 10 + k as u8);
+        let uid = open_game(rig, &s, 1);
+        assert!(uid > k * CEILING_BLOCK, "restore {k}: {uid}");
+        assert_eq!(meta(rig).restore_generation, k);
+        // A generation that is not larger than every journaled one is refused.
+        assert!(rig.restart(Some(k)).is_err(), "restore {k} again");
+        assert!(rig.restart(Some(k - 1)).is_err());
+        rig.restart(None).unwrap();
+    }
+    // The chain proves it: three restores, each with its own ceilings, and nothing in between lost.
+    let max = rig.link(|l| l.hub.journal().chain().max_restore_generation());
+    assert_eq!(max, Some(3));
+    let ceiling = rig.link(|l| l.hub.journal().chain().max_ceiling(Seq::Game));
+    assert_eq!(ceiling, Some(4 * CEILING_BLOCK));
+}
+
+fn the_ceiling_is_extended_when_a_sequence_runs_out<R: Rig>(rig: &mut R) {
+    link_node(rig, "a", 1, 1, 1);
+    let first = reserve(rig, "a", None);
+    assert_eq!(
+        rig.link(|l| l.read(|s| s.seq_ceiling(Seq::Game))).unwrap(),
+        CEILING_BLOCK
+    );
+    // One more id fits under the lowered limit; the next one meets it.
+    rig.link(|l| l.read(|s| s.alter_ceiling(Seq::Game, first + 1)))
+        .unwrap();
+    assert_eq!(reserve(rig, "a", None), first + 1);
+    let after = reserve(rig, "a", None);
+    assert!(after > first + 1);
+    // R5(h): the hub journaled the new ceiling before applying it, so a restore cannot go below.
+    let expected = first + 1 + CEILING_BLOCK;
+    assert_eq!(
+        rig.link(|l| l.read(|s| s.seq_ceiling(Seq::Game))).unwrap(),
+        expected
+    );
+    assert_eq!(
+        rig.link(|l| l.hub.journal().chain().max_ceiling(Seq::Game)),
+        Some(expected)
+    );
+    let resolved = entries(rig);
+    assert!(resolved.windows(2).all(|w| w[0].1 <= w[1].1));
+    assert_eq!(resolved.last().map(|e| e.0), Some(Kind::Commit));
+    rig.restart(None).unwrap();
+}
+
+scenarios!(
+    a_crash_after_the_intent_is_aborted_and_leaves_no_gap,
+    a_crash_after_the_commit_gets_its_marker,
+    the_mirror_may_lag_one_operation_but_not_more,
+    a_failing_mirror_withholds_the_acknowledgement,
+    restore_voids_every_session_and_floors_the_sequences,
+    restores_repeat_with_larger_generations_and_a_reversed_wall_clock,
+    the_ceiling_is_extended_when_a_sequence_runs_out,
+);
+
+/// R6(b): authority changes made after the backup are replayed from the journal.
+#[test]
+fn restore_replays_what_the_backup_missed() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    let backup = rig.backend.state.clone();
+    enroll(&mut rig, "b", 2, 2);
+    bind(&mut rig, "alice");
+    rig.link(|l| l.key_stage(1, &[5; 32])).unwrap();
+    let relinked = relink(&mut rig, "b", 2, 4);
+    rig.backend.state = backup;
+    assert!(!node_exists(&mut rig, "b"));
+    rig.restart(Some(1)).unwrap();
+    assert!(node_exists(&mut rig, "b"));
+    let binding = rig
+        .link(|l| l.read(|s| s.binding("alice")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.user_hash, USER);
+    let keys = rig.link(|l| l.read(|s| s.ticket_keys())).unwrap();
+    assert_eq!(
+        keys.iter().map(|k| (k.key_id, k.state)).collect::<Vec<_>>(),
+        vec![(1, KeyState::Next)]
+    );
+    // The boot the backup never saw is a tombstone too, whatever generation it had.
+    let boot = rig
+        .link(|l| l.read(|s| s.boot("b", &relinked.boot_id)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(boot.state, BootState::Superseded);
+    let stale = hello_req("b", 2, 4, 4, 0, ZERO_ID);
+    assert!(matches!(
+        rig.link(|l| l.hello(&stale)).unwrap(),
+        crate::native::link_pg::tx::hello::HelloOutcome::Refused(Refusal::Lsup)
+    ));
+}
+
+/// A restored database with a journal that is not the one it was made under is refused.
+#[test]
+fn a_database_behind_the_journal_needs_restore_recovery() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    let backup = rig.backend.state.clone();
+    enroll(&mut rig, "b", 2, 2);
+    rig.backend.state = backup;
+    let error = rig.restart(None).unwrap_err();
+    assert!(error.to_string().contains("restore recovery"), "{error}");
+    rig.restart(Some(1)).unwrap();
+    assert!(node_exists(&mut rig, "b"));
+}

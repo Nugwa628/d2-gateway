@@ -4,11 +4,14 @@
 mod commands;
 mod disk;
 mod dispatch;
+mod fence;
+pub(crate) mod link_pg;
 pub(crate) mod listener;
 mod pair;
 pub(crate) mod pg;
 mod resp;
 mod roster;
+mod sha256;
 mod soj;
 
 use std::{
@@ -21,15 +24,16 @@ use std::{
 };
 
 use disk::Disk;
+pub(crate) use fence::{FenceToken, FencingMode, GatewayFence};
 
-type Bytes = Vec<u8>;
-type Db = BTreeMap<Bytes, Value>;
-type Expiry = BTreeMap<Bytes, Instant>;
+pub(crate) type Bytes = Vec<u8>;
+pub(crate) type Db = BTreeMap<Bytes, Value>;
+pub(crate) type Expiry = BTreeMap<Bytes, Instant>;
 type Result<T> = std::result::Result<T, &'static str>;
 
 // The variant order is part of the on-disk format.
 #[derive(Clone, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
-enum Value {
+pub(crate) enum Value {
     Blob(Bytes),
     Set(BTreeSet<Bytes>),
     List(VecDeque<Bytes>),
@@ -37,7 +41,7 @@ enum Value {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Reply {
+pub(crate) enum Reply {
     Ok,
     Int(i64),
     Bulk(Bytes),
@@ -171,6 +175,19 @@ pub(crate) fn start(
     listener::Service::start(address, Engine::open(backend, namespace)?)
 }
 
+/// Start the store in `d2link` mode: hub lock, migration, journal recovery and the RESP fence.
+// The link hub lane starts the store in link mode.
+#[allow(dead_code)]
+pub(crate) fn start_link(
+    address: SocketAddr,
+    config: pg::Config,
+    settings: link_pg::hub::Settings,
+) -> io::Result<listener::Service> {
+    let mut engine = Engine::open(Backend::Postgres(config), Namespace::Native34)?;
+    engine.start_link(settings)?;
+    listener::Service::start(address, engine)
+}
+
 #[cfg(test)]
 pub(crate) fn test_service() -> listener::Service {
     test_service_for(Namespace::Legacy)
@@ -222,6 +239,36 @@ impl Claims {
     }
 }
 
+/// The seam the link hub uses to run `d2link` transactions on the store's PostgreSQL session.
+#[derive(Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct LinkHandle(Option<Weak<Mutex<Engine>>>);
+
+impl LinkHandle {
+    #[allow(dead_code)] // called by the link hub lane
+    pub(crate) fn with<T>(
+        &self,
+        body: impl FnOnce(&mut link_pg::link::Link<'_>) -> link_pg::TxResult<T>,
+    ) -> link_pg::TxResult<T> {
+        use link_pg::TxError;
+        let store = || TxError::Store(io::Error::other(FAILED));
+        let engine = self.0.as_ref().and_then(Weak::upgrade).ok_or_else(store)?;
+        let mut engine = engine.lock().map_err(|_| store())?;
+        if engine.failed {
+            return Err(store());
+        }
+        let Storage::Postgres(pg) = &mut engine.storage else {
+            return Err(store());
+        };
+        let result = pg.with_link(body);
+        // The durable outcome of a failed commit is unknown: stop serving.
+        if matches!(result, Err(TxError::Store(_))) {
+            engine.failed = true;
+        }
+        result
+    }
+}
+
 enum Storage {
     Local {
         disk: Disk,
@@ -235,16 +282,33 @@ enum Storage {
 impl Storage {
     // Both backends give the operation a private snapshot of just its declared
     // persistent keys. Only the single-owner redb backend caches these records.
+    #[cfg(test)]
     fn execute(
         &mut self,
         keys: &BTreeSet<&Bytes>,
+        op: impl FnOnce(&mut Db) -> Result<Reply>,
+    ) -> io::Result<Result<Reply>> {
+        self.execute_guarded(keys, None, op)
+    }
+
+    // A gateway-class write on PostgreSQL checks its lease scopes in the same transaction.
+    fn execute_guarded(
+        &mut self,
+        keys: &BTreeSet<&Bytes>,
+        scopes: Option<&fence::GatewayScopes>,
         op: impl FnOnce(&mut Db) -> Result<Reply>,
     ) -> io::Result<Result<Reply>> {
         if keys.is_empty() {
             return Ok(op(&mut Db::new()));
         }
         let (records, disk) = match self {
-            Self::Postgres(pg) => return pg.execute(keys, op),
+            Self::Postgres(pg) => {
+                return match scopes {
+                    Some(scopes) => pg.execute_gateway(keys, scopes, op),
+                    None => pg.execute(keys, op),
+                };
+            }
+            _ if scopes.is_some() => return Ok(Err("gateway fence needs the PostgreSQL store")),
             Self::Local { disk, records } => (records, Some(disk)),
             #[cfg(test)]
             Self::Memory(records) => (records, None),
@@ -281,6 +345,7 @@ impl Storage {
 
 struct Engine {
     namespace: Namespace,
+    fencing: FencingMode,
     storage: Storage,
     temporary: Db,
     expiry: Expiry,
@@ -311,6 +376,7 @@ impl Engine {
     fn new(storage: Storage, namespace: Namespace) -> Self {
         Self {
             namespace,
+            fencing: FencingMode::Off,
             storage,
             temporary: Db::new(),
             expiry: Expiry::new(),
@@ -331,7 +397,30 @@ impl Engine {
         }
     }
 
+    /// Start `d2link` mode on the PostgreSQL session. Fencing becomes `Required`.
+    fn start_link(&mut self, settings: link_pg::hub::Settings) -> io::Result<()> {
+        let Storage::Postgres(pg) = &mut self.storage else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "link mode requires the PostgreSQL backend",
+            ));
+        };
+        pg.start_link(settings)?;
+        self.fencing = FencingMode::Required;
+        Ok(())
+    }
+
     fn execute(&mut self, cmd: &[Bytes]) -> Result<Reply> {
+        self.run(cmd, None)
+    }
+
+    /// A request from an authorized fencing path carries its token.
+    #[allow(dead_code)] // called by the link hub lane
+    fn execute_fenced(&mut self, cmd: &[Bytes], token: &FenceToken) -> Result<Reply> {
+        self.run(cmd, Some(token))
+    }
+
+    fn run(&mut self, cmd: &[Bytes], token: Option<&FenceToken>) -> Result<Reply> {
         if self.failed {
             return Err(FAILED);
         }
@@ -342,12 +431,17 @@ impl Engine {
         {
             return Err("key outside realm namespace");
         }
+        let admission = fence::admit(self.fencing, token, dispatch::access(cmd), keys.clone())?;
+        let scopes = match &admission {
+            fence::Admission::Gateway(scopes) => Some(scopes),
+            fence::Admission::Open => None,
+        };
         self.expire(Instant::now());
         let (durable, temporary): (BTreeSet<_>, BTreeSet<_>) =
             keys.partition(|key| persistent(key));
         let mut pending = Db::new();
         let mut expiry = Expiry::new();
-        let result = self.storage.execute(&durable, |staged| {
+        let result = self.storage.execute_guarded(&durable, scopes, |staged| {
             for &key in &temporary {
                 if let Some(value) = self.temporary.get(key) {
                     staged.insert(key.clone(), value.clone());

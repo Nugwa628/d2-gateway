@@ -177,16 +177,17 @@ fn rejects_aliases_malformed_images_and_bad_revisions_without_writes() {
         }
     }
     for bad_edition in [0u8, 4] {
-        assert_eq!(
-            mode(&image_for(bad_edition, 0, 1), b"Iris"),
-            Err(BAD_IMAGE)
-        );
+        assert_eq!(mode(&image_for(bad_edition, 0, 1), b"Iris"), Err(BAD_IMAGE));
     }
     let mut bad = cmd.clone();
     bad[11] = image(0, 8);
     assert!(apply(&mut db, &bad).is_err());
     let mut cross_edition = cmd.clone();
-    cross_edition[11] = image_for(game_version::EXPANSION, char_flags::HARDCORE | char_flags::LADDER, 8);
+    cross_edition[11] = image_for(
+        game_version::EXPANSION,
+        char_flags::HARDCORE | char_flags::LADDER,
+        8,
+    );
     assert!(apply(&mut db, &cross_edition).is_err());
     assert_eq!(db, before);
 }
@@ -233,7 +234,11 @@ fn separates_edition_1_2_and_3_stashes_atomically() {
         );
         assert_eq!(db[&stash_key], Value::Blob(payload.to_vec()));
         // Mismatched edition key must be rejected for this character.
-        let wrong_suffix = if edition == game_version::WARLOCK { "e2:sc" } else { "sc" };
+        let wrong_suffix = if edition == game_version::WARLOCK {
+            "e2:sc"
+        } else {
+            "sc"
+        };
         let wrong_load = vec![
             b"D2PAIR.LOAD1".to_vec(),
             b"realmd:charver:Alice/Iris".to_vec(),
@@ -243,9 +248,18 @@ fn separates_edition_1_2_and_3_stashes_atomically() {
         ];
         assert_eq!(apply(&mut db, &wrong_load), Err(BAD_KEYS));
     }
-    assert_eq!(db[b"realmd:stash:alice:e1:sc".as_slice()], Value::Blob(b"classic".to_vec()));
-    assert_eq!(db[b"realmd:stash:alice:e2:sc".as_slice()], Value::Blob(b"expansion".to_vec()));
-    assert_eq!(db[b"realmd:stash:alice:sc".as_slice()], Value::Blob(b"rotw".to_vec()));
+    assert_eq!(
+        db[b"realmd:stash:alice:e1:sc".as_slice()],
+        Value::Blob(b"classic".to_vec())
+    );
+    assert_eq!(
+        db[b"realmd:stash:alice:e2:sc".as_slice()],
+        Value::Blob(b"expansion".to_vec())
+    );
+    assert_eq!(
+        db[b"realmd:stash:alice:sc".as_slice()],
+        Value::Blob(b"rotw".to_vec())
+    );
 }
 
 #[test]
@@ -287,4 +301,143 @@ fn paired_sale_binds_both_images_and_never_partially_commits() {
     let before = db.clone();
     assert_eq!(apply(&mut db, &cmd), Ok(Reply::Nil));
     assert_eq!(db, before);
+}
+
+/// The SAVE1 command's v2 twin: SHA-256 baselines in slots 12 and 14.
+fn v2(cmd: &[Bytes], tag: &[u8]) -> Vec<Bytes> {
+    let mut cmd = cmd.to_vec();
+    cmd[0] = tag.to_vec();
+    cmd[12] = sha256(&cmd[12]).to_vec();
+    cmd[14] = sha256(&cmd[14]).to_vec();
+    cmd
+}
+
+#[test]
+fn save2_has_the_effect_of_save1_with_digest_baselines() {
+    let (db, cmd) = fixture();
+    let (mut one, mut two) = (db.clone(), db);
+    assert_eq!(apply(&mut one, &cmd), saved());
+    let cmd2 = v2(&cmd, b"D2PAIR.SAVE2");
+    assert_eq!(apply(&mut two, &cmd2), saved());
+    assert_eq!(one, two);
+    // A retry of the committed save answers the same and writes nothing.
+    assert_eq!(apply(&mut two, &cmd2), saved());
+    assert_eq!(one, two);
+}
+
+#[test]
+fn save2_is_stale_on_any_baseline_mismatch_and_writes_nothing() {
+    let (db, cmd) = fixture();
+    let cmd2 = v2(&cmd, b"D2PAIR.SAVE2");
+    for slot in [7, 10, 12, 14] {
+        let mut changed = cmd2.clone();
+        changed[slot][0] ^= 1;
+        let mut stale = db.clone();
+        let before = stale.clone();
+        assert_eq!(apply(&mut stale, &changed), Ok(Reply::Nil), "slot {slot}");
+        assert_eq!(stale, before);
+    }
+    // The stored character is not the one the digest was taken of.
+    let mut other = db.clone();
+    other.insert(
+        cmd[1].clone(),
+        Value::Blob(image(char_flags::HARDCORE | char_flags::LADDER, 9)),
+    );
+    let before = other.clone();
+    assert_eq!(apply(&mut other, &cmd2), Ok(Reply::Nil));
+    assert_eq!(other, before);
+}
+
+#[test]
+fn save2_without_a_stash_revision_saves_the_character_alone() {
+    let (mut db, cmd) = fixture();
+    let mut alone = v2(&cmd, b"D2PAIR.SAVE2");
+    alone[10] = Vec::new();
+    alone[13] = Vec::new();
+    alone[14] = Vec::new();
+    let stash = (db[&cmd[5]].clone(), db[&cmd[6]].clone());
+    assert_eq!(
+        apply(&mut db, &alone),
+        Ok(Reply::Array(vec![Reply::Bulk(b"38".to_vec()), Reply::Nil]))
+    );
+    assert_eq!((db[&cmd[5]].clone(), db[&cmd[6]].clone()), stash);
+    assert_eq!(db[&cmd[2]], Value::Blob(b"38".to_vec()));
+    // The stash slots must then all be empty.
+    for slot in [13, 14] {
+        let mut mixed = alone.clone();
+        mixed[slot] = vec![1; 32];
+        assert!(apply(&mut db, &mixed).is_err(), "slot {slot}");
+    }
+}
+
+#[test]
+fn save2_first_stash_has_no_baseline_digest() {
+    let (mut db, cmd) = fixture();
+    for i in [5, 6] {
+        db.remove(&cmd[i]);
+    }
+    let mut first = v2(&cmd, b"D2PAIR.SAVE2");
+    first[10] = b"0".to_vec();
+    first[14] = Vec::new();
+    let mut with_digest = first.clone();
+    with_digest[14] = vec![7; 32];
+    assert!(apply(&mut db.clone(), &with_digest).is_err());
+    assert_eq!(
+        apply(&mut db, &first),
+        Ok(Reply::Array(vec![
+            Reply::Bulk(b"38".to_vec()),
+            Reply::Bulk(b"1".to_vec())
+        ]))
+    );
+    assert_eq!(db[&cmd[5]], Value::Blob(cmd[13].clone()));
+    // A stash revision above zero needs its digest.
+    let (mut db, cmd) = fixture();
+    let mut missing = v2(&cmd, b"D2PAIR.SAVE2");
+    missing[14] = Vec::new();
+    assert!(apply(&mut db, &missing).is_err());
+}
+
+#[test]
+fn save2_checks_arity_and_digest_lengths() {
+    let (mut db, cmd) = fixture();
+    let cmd2 = v2(&cmd, b"D2PAIR.SAVE2");
+    let before = db.clone();
+    assert!(apply(&mut db, &cmd2[..14]).is_err());
+    for slot in [12, 14] {
+        let mut short = cmd2.clone();
+        short[slot].pop();
+        assert!(apply(&mut db, &short).is_err(), "slot {slot}");
+    }
+    let mut full_image = cmd2.clone();
+    full_image[12] = cmd[12].clone();
+    assert!(apply(&mut db, &full_image).is_err());
+    assert_eq!(db, before);
+}
+
+#[test]
+fn soj2_binds_the_sale_to_the_digest_checked_character() {
+    let (mut db, mut cmd) = fixture();
+    cmd.extend(["realmd:soj:4", "id:one", "2", "3"].map(|s| s.as_bytes().to_vec()));
+    let cmd2 = v2(&cmd, b"D2PAIR.SOJ2");
+    for slot in [7, 10, 12, 14] {
+        let mut changed = cmd2.clone();
+        changed[slot][0] ^= 1;
+        let mut stale = db.clone();
+        let before = stale.clone();
+        assert_eq!(apply(&mut stale, &changed), Ok(Reply::Nil), "slot {slot}");
+        assert_eq!(stale, before);
+    }
+    assert_eq!(apply(&mut db, &cmd2), saved());
+    let after = db.clone();
+    assert_eq!(apply(&mut db, &cmd2), saved());
+    assert_eq!(db, after);
+    let Value::Hash(ledger) = &db[&cmd2[15]] else {
+        panic!()
+    };
+    assert_eq!(ledger[b"head".as_slice()], b"1:0");
+    // A SOJ1 receipt cannot be replayed as a SOJ2 one for another sale.
+    let mut other = cmd2.clone();
+    other[16] = b"id:two".to_vec();
+    assert_eq!(apply(&mut db, &other), Ok(Reply::Nil));
+    assert_eq!(db, after);
 }

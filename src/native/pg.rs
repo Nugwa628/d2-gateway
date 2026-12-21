@@ -13,6 +13,13 @@ use sha1::{Digest, Sha1};
 use super::{
     Bytes, Db, Namespace, Reply,
     disk::{decode, encode},
+    fence::GatewayScopes,
+    link_pg::{
+        self, TxError, TxResult,
+        hub::{Backend, Hub, Settings},
+        sql::PgStore,
+        store::LinkStore,
+    },
 };
 
 pub(crate) struct Config {
@@ -25,10 +32,16 @@ pub(crate) struct Config {
 
 pub(super) struct Pg {
     client: Client,
+    namespace: Namespace,
     // PostgreSQL permits the same session to take a lock repeatedly. Track
     // the actual lock ID as well as its owner so even a collision fails closed.
     claims: BTreeMap<i64, String>,
+    // Present once `d2link` mode is running on this same session.
+    hub: Option<Box<Hub>>,
 }
+
+// The hub session lock lives in the same two-int space as the transaction lock.
+const HUB_LOCK: (i32, i32) = (i32::from_be_bytes(*b"D2GW"), 2);
 
 // Server error details can contain a failing row, including a login verifier.
 fn storage_error(error: postgres::Error) -> io::Error {
@@ -103,6 +116,8 @@ fn bind_profile(tx: &mut Transaction<'_>, namespace: Namespace) -> io::Result<()
         return Ok(());
     }
 
+    // A `d2link` schema without a profile marker means the marker was lost.
+    link_pg::schema::refuse_orphan_schema(tx)?;
     tx.batch_execute(CREATE_VALUES).map_err(storage_error)?;
     let nonempty: bool = tx
         .query_one(
@@ -177,7 +192,9 @@ impl Pg {
         tx.commit().map_err(storage_error)?;
         Ok(Self {
             client,
+            namespace,
             claims: BTreeMap::new(),
+            hub: None,
         })
     }
 
@@ -187,61 +204,105 @@ impl Pg {
         op: impl FnOnce(&mut Db) -> super::Result<Reply>,
     ) -> io::Result<super::Result<Reply>> {
         let mut tx = transaction(&mut self.client)?;
-        let requested: Vec<_> = keys.iter().map(|key| key.as_slice()).collect();
-        let mut original = Db::new();
-        for row in tx
-            .query(
-                "SELECT k, v FROM public.d2_gateway_values_v1 WHERE k = ANY($1::bytea[])",
-                &[&requested],
+        let outcome = run_keys(&mut tx, keys, op);
+        finish(tx, outcome)
+    }
+
+    /// A gateway-class write: the `GatewayFence` lease check and the write share one transaction.
+    pub(super) fn execute_gateway(
+        &mut self,
+        keys: &BTreeSet<&Bytes>,
+        scopes: &GatewayScopes,
+        op: impl FnOnce(&mut Db) -> super::Result<Reply>,
+    ) -> io::Result<super::Result<Reply>> {
+        let Some(hub) = self.hub.as_mut() else {
+            return Ok(Err("gateway fence needs the link hub"));
+        };
+        let hub_now = hub.auth_now()?;
+        let mut tx = transaction(&mut self.client)?;
+        let verdict = {
+            let mut store = PgStore {
+                tx: &mut tx,
+                namespace: self.namespace,
+            };
+            store
+                .auth_tick(hub_now)
+                .and_then(|now| link_pg::link::gateway_fence(&mut store, now, scopes))
+        };
+        match verdict {
+            Ok(Ok(_token)) => {
+                let outcome = run_keys(&mut tx, keys, op);
+                finish(tx, outcome)
+            }
+            Ok(Err(reason)) => {
+                tx.rollback().map_err(storage_error)?;
+                Ok(Err(reason))
+            }
+            Err(error) => Err(link_error(error)),
+        }
+    }
+
+    /// Take the single-hub session lock, migrate `d2link` and start the hub.
+    pub(super) fn start_link(&mut self, settings: Settings) -> io::Result<()> {
+        if self.namespace != Namespace::Native34 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "link mode requires the Native34 profile",
+            ));
+        }
+        if self.hub.is_some() {
+            return Err(io::Error::other("link mode is already running"));
+        }
+        let acquired: bool = self
+            .client
+            .query_one(
+                "SELECT pg_catalog.pg_try_advisory_lock($1, $2)",
+                &[&HUB_LOCK.0, &HUB_LOCK.1],
             )
             .map_err(storage_error)?
-        {
-            let key: Bytes = row.try_get(0).map_err(storage_error)?;
-            let bytes: &[u8] = row.try_get(1).map_err(storage_error)?;
-            let value = decode(bytes)?;
-            if encode(&value)? != bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "noncanonical native store value",
-                ));
-            }
-            original.insert(key, value);
+            .try_get(0)
+            .map_err(storage_error)?;
+        if !acquired {
+            return Err(io::Error::other(
+                "another hub instance holds the session lock",
+            ));
         }
-
-        let mut staged = original.clone();
-        let reply = match op(&mut staged) {
-            Ok(reply) => reply,
-            Err(error) => {
-                tx.rollback().map_err(storage_error)?;
-                return Ok(Err(error));
-            }
-        };
-        // Only declared durable keys may cross the storage boundary.
-        for &key in keys {
-            let value = staged.get(key);
-            if value == original.get(key) {
-                continue;
-            }
-            if let Some(value) = value {
-                let bytes = encode(value)?;
-                // Match redb's allocation budget on the read path.
-                decode(&bytes)?;
-                tx.execute(
-                    "INSERT INTO public.d2_gateway_values_v1 (k, v) VALUES ($1, $2)
-                     ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
-                    &[key, &bytes],
-                )
-                .map_err(storage_error)?;
-            } else {
-                tx.execute(
-                    "DELETE FROM public.d2_gateway_values_v1 WHERE k = $1",
-                    &[key],
-                )
-                .map_err(storage_error)?;
-            }
-        }
+        let mut incarnation = [0; 16];
+        getrandom::fill(&mut incarnation).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut tx = transaction(&mut self.client)?;
+        link_pg::schema::migrate(&mut tx, incarnation)?;
         tx.commit().map_err(storage_error)?;
-        Ok(Ok(reply))
+        let mut backend = PgBackend {
+            client: &mut self.client,
+            namespace: self.namespace,
+        };
+        self.hub = Some(Box::new(Hub::start(&mut backend, settings)?));
+        Ok(())
+    }
+
+    /// Stop the hub and start it again on the same session, as a process restart would.
+    #[cfg(test)]
+    pub(super) fn restart_link(&mut self, settings: Settings) -> io::Result<()> {
+        self.hub = None;
+        self.start_link(settings)
+    }
+
+    /// Run link transactions on this session. A store failure poisons the caller.
+    pub(super) fn with_link<T>(
+        &mut self,
+        body: impl FnOnce(&mut link_pg::link::Link<'_>) -> TxResult<T>,
+    ) -> TxResult<T> {
+        let Some(hub) = self.hub.as_mut() else {
+            return Err(TxError::Invalid("link mode is not running"));
+        };
+        let mut backend = PgBackend {
+            client: &mut self.client,
+            namespace: self.namespace,
+        };
+        body(&mut link_pg::link::Link {
+            hub,
+            backend: &mut backend,
+        })
     }
 
     pub(super) fn try_claim(&mut self, account: &str) -> io::Result<bool> {
@@ -279,6 +340,116 @@ impl Pg {
         }
         self.claims.remove(&id);
         Ok(())
+    }
+}
+
+fn link_error(error: TxError) -> io::Error {
+    match error {
+        TxError::Store(error) => error,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// Load the declared keys, run `op` on a private copy and write back what changed.
+pub(super) fn run_keys(
+    tx: &mut Transaction<'_>,
+    keys: &BTreeSet<&Bytes>,
+    op: impl FnOnce(&mut Db) -> super::Result<Reply>,
+) -> io::Result<super::Result<Reply>> {
+    let requested: Vec<_> = keys.iter().map(|key| key.as_slice()).collect();
+    let mut original = Db::new();
+    for row in tx
+        .query(
+            "SELECT k, v FROM public.d2_gateway_values_v1 WHERE k = ANY($1::bytea[])",
+            &[&requested],
+        )
+        .map_err(storage_error)?
+    {
+        let key: Bytes = row.try_get(0).map_err(storage_error)?;
+        let bytes: &[u8] = row.try_get(1).map_err(storage_error)?;
+        let value = decode(bytes)?;
+        if encode(&value)? != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "noncanonical native store value",
+            ));
+        }
+        original.insert(key, value);
+    }
+
+    let mut staged = original.clone();
+    let reply = match op(&mut staged) {
+        Ok(reply) => reply,
+        Err(error) => return Ok(Err(error)),
+    };
+    // Only declared durable keys may cross the storage boundary.
+    for &key in keys {
+        let value = staged.get(key);
+        if value == original.get(key) {
+            continue;
+        }
+        if let Some(value) = value {
+            let bytes = encode(value)?;
+            // Match redb's allocation budget on the read path.
+            decode(&bytes)?;
+            tx.execute(
+                "INSERT INTO public.d2_gateway_values_v1 (k, v) VALUES ($1, $2)
+                 ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+                &[key, &bytes],
+            )
+            .map_err(storage_error)?;
+        } else {
+            tx.execute(
+                "DELETE FROM public.d2_gateway_values_v1 WHERE k = $1",
+                &[key],
+            )
+            .map_err(storage_error)?;
+        }
+    }
+    Ok(Ok(reply))
+}
+
+/// Commit after a successful run, roll back after a rejected one.
+fn finish(
+    tx: Transaction<'_>,
+    outcome: io::Result<super::Result<Reply>>,
+) -> io::Result<super::Result<Reply>> {
+    let outcome = outcome?;
+    if outcome.is_ok() {
+        tx.commit().map_err(storage_error)?;
+    } else {
+        tx.rollback().map_err(storage_error)?;
+    }
+    Ok(outcome)
+}
+
+/// One link transaction on the engine's session, under the global transaction lock.
+pub(super) struct PgBackend<'a> {
+    pub client: &'a mut Client,
+    pub namespace: Namespace,
+}
+
+impl Backend for PgBackend<'_> {
+    fn transact(
+        &mut self,
+        body: &mut dyn FnMut(&mut dyn LinkStore) -> TxResult<()>,
+    ) -> TxResult<()> {
+        let mut tx = transaction(self.client).map_err(TxError::Store)?;
+        let result = {
+            let mut store = PgStore {
+                tx: &mut tx,
+                namespace: self.namespace,
+            };
+            body(&mut store)
+        };
+        match result {
+            Ok(()) => tx.commit().map_err(|e| TxError::Store(storage_error(e))),
+            Err(error) => {
+                tx.rollback()
+                    .map_err(|e| TxError::Store(storage_error(e)))?;
+                Err(error)
+            }
+        }
     }
 }
 

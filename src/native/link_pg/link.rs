@@ -1,0 +1,244 @@
+//! The surface the link hub and the games layer call.
+
+use super::{
+    hub::{Backend, Hub},
+    model::*,
+    tx::{
+        Ctx, Session,
+        admin::{self, BindOutcome, NodeSpec},
+        games::{
+            self, CloseOutcome, OpenOutcome, ReserveOutcome, ReserveReq, SnapshotEntry,
+            SnapshotOutcome,
+        },
+        hello::{self, HelloOutcome, HelloReq, SweepReport},
+        lease::{
+            self, AbortOutcome, ClaimOutcome, EntOutcome, GrantOutcome, GrantReq, Heartbeat,
+            RenewOutcome, TakeOutcome,
+        },
+        save::{self, RejectReason, SaveGroup, SaveOutcome},
+    },
+};
+use crate::native::{FenceToken, GatewayFence, fence::GatewayScopes};
+
+pub(crate) struct Link<'a> {
+    pub hub: &'a mut Hub,
+    pub backend: &'a mut dyn Backend,
+}
+
+/// `GatewayFence`: no live lease covers the scopes of a gateway-side write, checked in its transaction.
+pub(crate) fn gateway_fence(
+    s: &mut dyn super::store::LinkStore,
+    now: Ts,
+    scopes: &GatewayScopes,
+) -> TxResult<Result<FenceToken, &'static str>> {
+    let accounts: Vec<String> = scopes.accounts.iter().cloned().collect();
+    let characters: Vec<String> = scopes.characters.iter().cloned().collect();
+    let busy = s
+        .live_leases_for(&accounts, &characters)?
+        .iter()
+        .any(|lease| lease.live(now));
+    Ok(GatewayFence::admit(busy))
+}
+
+impl Link<'_> {
+    fn run<T>(
+        &mut self,
+        body: impl FnMut(&mut dyn super::store::LinkStore, &mut Ctx<'_>) -> TxResult<T>,
+    ) -> TxResult<T> {
+        self.hub.run(self.backend, body)
+    }
+
+    /// Read through the store under the full protocol (authorization tick included).
+    pub(crate) fn read<T>(
+        &mut self,
+        mut body: impl FnMut(&mut dyn super::store::LinkStore) -> TxResult<T>,
+    ) -> TxResult<T> {
+        self.run(|s, _| body(s))
+    }
+
+    /// A refusal that ends the Hello without effect is an outcome, not a failure.
+    pub(crate) fn hello(&mut self, req: &HelloReq) -> TxResult<HelloOutcome> {
+        match self.run(|s, c| hello::t_hello(s, c, req)) {
+            Err(TxError::Refuse(refusal)) => Ok(HelloOutcome::Refused(refusal)),
+            other => other,
+        }
+    }
+
+    pub(crate) fn sweep(&mut self) -> TxResult<(SweepReport, Vec<Lease>)> {
+        self.run(hello::t_sweep)
+    }
+
+    pub(crate) fn gc(&mut self) -> TxResult<super::store::GcReport> {
+        self.run(hello::t_gc)
+    }
+
+    pub(crate) fn reserve_game(&mut self, req: &ReserveReq) -> TxResult<ReserveOutcome> {
+        self.run(|s, c| games::t_game_reserve(s, c, req))
+    }
+
+    pub(crate) fn open_game(
+        &mut self,
+        session: &Session,
+        game_uid: i64,
+        local_id: i32,
+    ) -> TxResult<OpenOutcome> {
+        self.run(|s, c| games::t_game_open(s, c, session, game_uid, local_id))
+    }
+
+    pub(crate) fn close_game(
+        &mut self,
+        session: &Session,
+        game_uid: i64,
+    ) -> TxResult<CloseOutcome> {
+        self.run(|s, c| games::t_game_close(s, c, session, game_uid))
+    }
+
+    pub(crate) fn abort_game(&mut self, session: &Session, game_uid: i64) -> TxResult<Vec<i64>> {
+        self.run(|s, c| games::t_game_abort(s, c, session, game_uid))
+    }
+
+    pub(crate) fn games_snapshot(
+        &mut self,
+        session: &Session,
+        entries: &[SnapshotEntry],
+    ) -> TxResult<SnapshotOutcome> {
+        self.run(|s, c| games::t_games_snapshot(s, c, session, entries))
+    }
+
+    pub(crate) fn grant(&mut self, req: &GrantReq) -> TxResult<GrantOutcome> {
+        self.run(|s, c| lease::t_grant(s, c, req))
+    }
+
+    pub(crate) fn claim(
+        &mut self,
+        session: &Session,
+        lease_id: i64,
+        epoch: i64,
+        nonce: &[u8; 16],
+        attempt_id: &[u8; 16],
+    ) -> TxResult<ClaimOutcome> {
+        self.run(|s, c| lease::t_claim(s, c, session, lease_id, epoch, nonce, attempt_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn take(
+        &mut self,
+        session: &Session,
+        lease_id: i64,
+        epoch: i64,
+        attempt_id: &[u8; 16],
+        user_hash: &[u8; 32],
+        entitlements: u32,
+    ) -> TxResult<TakeOutcome> {
+        self.run(|s, c| {
+            lease::t_take(
+                s,
+                c,
+                session,
+                lease_id,
+                epoch,
+                attempt_id,
+                user_hash,
+                entitlements,
+            )
+        })
+    }
+
+    pub(crate) fn abort_seat(
+        &mut self,
+        session: &Session,
+        lease_id: i64,
+        epoch: i64,
+        attempt_id: &[u8; 16],
+    ) -> TxResult<AbortOutcome> {
+        self.run(|s, c| lease::t_abort(s, c, session, lease_id, epoch, attempt_id))
+    }
+
+    pub(crate) fn renew(&mut self, session: &Session, beat: &Heartbeat) -> TxResult<RenewOutcome> {
+        self.run(|s, c| lease::t_renew(s, c, session, beat))
+    }
+
+    pub(crate) fn entitlements(
+        &mut self,
+        session: &Session,
+        lease_id: i64,
+        epoch: i64,
+        bits: u32,
+    ) -> TxResult<EntOutcome> {
+        self.run(|s, c| lease::t_ent(s, c, session, lease_id, epoch, bits))
+    }
+
+    pub(crate) fn save(&mut self, session: &Session, group: &SaveGroup) -> TxResult<SaveOutcome> {
+        self.run(|s, c| save::t_save(s, c, session, group))
+    }
+
+    pub(crate) fn reject(
+        &mut self,
+        session: &Session,
+        game_uid: i64,
+        group_id: Id16,
+        payload: [u8; 32],
+        reason: RejectReason,
+    ) -> TxResult<SaveOutcome> {
+        self.run(|s, c| save::t_reject(s, c, session, game_uid, group_id, payload, reason))
+    }
+
+    pub(crate) fn bind(&mut self, account_key: &str, user_hash: [u8; 32]) -> TxResult<BindOutcome> {
+        self.run(|s, c| admin::t_bind(s, c, account_key, user_hash))
+    }
+
+    pub(crate) fn unbind(&mut self, account_key: &str) -> TxResult<bool> {
+        self.run(|s, c| admin::t_unbind(s, c, account_key))
+    }
+
+    pub(crate) fn node_add(&mut self, spec: &NodeSpec) -> TxResult<()> {
+        self.run(|s, c| admin::t_node_add(s, c, spec))
+    }
+
+    pub(crate) fn node_rekey(&mut self, node_id: &str, fingerprint: [u8; 32]) -> TxResult<()> {
+        self.run(|s, c| admin::t_node_rekey(s, c, node_id, fingerprint))
+    }
+
+    pub(crate) fn node_rekey_finish(&mut self, node_id: &str) -> TxResult<()> {
+        self.run(|s, c| admin::t_node_rekey_finish(s, c, node_id))
+    }
+
+    pub(crate) fn node_revoke(&mut self, node_id: &str) -> TxResult<Vec<i64>> {
+        self.run(|s, c| admin::t_node_revoke(s, c, node_id))
+    }
+
+    pub(crate) fn key_stage(&mut self, key_id: i16, public_key: &[u8]) -> TxResult<()> {
+        self.run(|s, c| admin::t_key_stage(s, c, key_id, public_key.to_vec()))
+    }
+
+    pub(crate) fn key_activate(&mut self, key_id: i16) -> TxResult<()> {
+        self.run(|s, c| admin::t_key_activate(s, c, key_id))
+    }
+
+    pub(crate) fn key_retire(&mut self, key_id: i16) -> TxResult<()> {
+        self.run(|s, c| admin::t_key_retire(s, c, key_id))
+    }
+
+    pub(crate) fn key_emergency(&mut self, key_id: i16) -> TxResult<()> {
+        self.run(|s, c| admin::t_key_emergency(s, c, key_id))
+    }
+
+    /// Read-only snapshots for the node certificate verifier and the lobby rebuild.
+    pub(crate) fn certs(&mut self) -> TxResult<Vec<Cert>> {
+        let mut certs = Vec::new();
+        self.run(|s, _| {
+            certs.clear();
+            for node in s.nodes()? {
+                if node.revoked_at.is_none() {
+                    certs.extend(s.certs(&node.node_id)?);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(certs)
+    }
+
+    pub(crate) fn open_games(&mut self) -> TxResult<Vec<Game>> {
+        self.run(|s, _| s.all_games(&[GameState::Open]))
+    }
+}

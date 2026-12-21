@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Claims, Engine, Namespace, Storage, resp};
+use super::{Claims, Engine, LinkHandle, Namespace, Storage, resp};
 
 // Leave space for the game hosts and registry alongside 256 lobby sessions.
 const MAX_CONNECTIONS: usize = 288;
@@ -23,6 +23,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) struct Service {
     address: SocketAddr,
     claims: Claims,
+    #[allow(dead_code)] // handed out by `link()` to the link hub lane
+    link: LinkHandle,
     stop: Arc<AtomicBool>,
     worker: JoinHandle<()>,
 }
@@ -42,6 +44,7 @@ impl Service {
         let namespace = engine.namespace;
         let engine = Arc::new(Mutex::new(engine));
         let claims = Claims(postgres.then(|| Arc::downgrade(&engine)));
+        let link = LinkHandle(postgres.then(|| Arc::downgrade(&engine)));
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
@@ -50,6 +53,7 @@ impl Service {
         Ok(Self {
             address,
             claims,
+            link,
             stop,
             worker,
         })
@@ -61,6 +65,11 @@ impl Service {
 
     pub(crate) fn claims(&self) -> Claims {
         self.claims.clone()
+    }
+
+    #[allow(dead_code)] // called by the link hub lane
+    pub(crate) fn link(&self) -> LinkHandle {
+        self.link.clone()
     }
 }
 
