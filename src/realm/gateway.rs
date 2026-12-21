@@ -4,6 +4,8 @@
 mod bncs;
 pub(crate) mod characters;
 mod games;
+#[cfg(test)]
+mod identity_tests;
 mod limits;
 mod mcp;
 #[cfg(feature = "quic")]
@@ -22,9 +24,13 @@ use std::{
 };
 
 use super::store::Store;
-use crate::{host::StopHandle, native::Namespace};
+use crate::{
+    host::StopHandle,
+    native::{LinkHandle, Namespace},
+};
 use d2_bnet::{
     bncs_client::BncsClient,
+    bncs_server::BncsServer,
     frame::{PROTOCOL_BNCS, bncs_frame, mcp_frame, split_bncs, split_mcp},
     mcp_client::McpClient,
     wire::WireError,
@@ -150,7 +156,37 @@ struct Gateway {
     games: Mutex<games::Games>,
     #[cfg_attr(not(feature = "quic"), allow(dead_code))]
     limits: Arc<limits::Limits>,
+    // Some under a required Battle.net identity: every logon then proves it on its own connection.
+    identity: Option<Arc<bncs::IdentityVerifier>>,
+    // The `d2link` store that holds the account bindings.
+    link: LinkHandle,
     stop: StopHandle,
+}
+
+/// How a gateway verifies and binds Battle.net identities; the default asks for none.
+#[derive(Default)]
+pub(crate) struct IdentityPolicy {
+    verifier: Option<Arc<bncs::IdentityVerifier>>,
+    link: LinkHandle,
+}
+
+impl IdentityPolicy {
+    /// Every logon must prove a Battle.net identity with the bundled `bnet-crypt-vm`, and the proof binds in `link`.
+    #[allow(dead_code)] // the gateway configuration lane wires this
+    pub(crate) fn required(link: LinkHandle) -> io::Result<Self> {
+        Ok(Self {
+            verifier: Some(Arc::new(bncs::IdentityVerifier::embedded()?)),
+            link,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_verifier(verifier: bncs::IdentityVerifier, link: LinkHandle) -> Self {
+        Self {
+            verifier: Some(Arc::new(verifier)),
+            link,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +197,14 @@ enum Protocol {
 
 fn malformed(error: WireError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn write_bncs(stream: &mut PeerStream, replies: Vec<BncsServer>) -> io::Result<()> {
+    for reply in replies {
+        let body = reply.encode_body().map_err(malformed)?;
+        stream.write_all(&bncs_frame(reply.id(), &body).map_err(malformed)?)?;
+    }
+    Ok(())
 }
 
 fn lock_games(games: &Mutex<games::Games>) -> io::Result<MutexGuard<'_, games::Games>> {
@@ -198,6 +242,13 @@ impl Gateway {
             Some(origin) => bncs::Session::quic(origin.clone()),
             None => bncs::Session::new(),
         };
+        if let Some(verifier) = self.identity.as_deref() {
+            bncs = bncs.requiring_identity(bncs::IdentityGate {
+                exporter: stream.channel_binding(),
+                verifier,
+                link: &self.link,
+            });
+        }
         let (inspect, starter);
         let profile = if let Some(provider) = self.characters.as_deref() {
             inspect = move |bytes: &[u8]| provider.inspect(bytes);
@@ -226,6 +277,13 @@ impl Gateway {
                     io::ErrorKind::TimedOut,
                     "incomplete lobby frame",
                 ));
+            }
+            // An idle connection that skipped its identity proof ends at the deadline.
+            if matches!(protocol, Protocol::Bncs)
+                && let Some(step) = bncs.expire()
+            {
+                write_bncs(stream, step.replies)?;
+                return Ok(());
             }
             let size = match stream.read(&mut block) {
                 Ok(0) => break,
@@ -264,16 +322,17 @@ impl Gateway {
                     Protocol::Bncs => {
                         let request =
                             BncsClient::decode(frame.id, frame.body).map_err(malformed)?;
-                        for reply in bncs.handle(
+                        let step = bncs.handle(
                             request,
                             &mut store,
                             &self.tickets,
                             &self.games,
                             &self.realm,
                             self.mcp,
-                        )? {
-                            let body = reply.encode_body().map_err(malformed)?;
-                            stream.write_all(&bncs_frame(reply.id(), &body).map_err(malformed)?)?;
+                        )?;
+                        write_bncs(stream, step.replies)?;
+                        if step.close {
+                            return Ok(());
                         }
                     }
                     Protocol::Mcp => {
@@ -361,6 +420,14 @@ pub(crate) struct Serving {
 
 impl Serving {
     pub(crate) fn bind(config: Config, stop: StopHandle) -> io::Result<Self> {
+        Self::bind_with(config, stop, IdentityPolicy::default())
+    }
+
+    pub(crate) fn bind_with(
+        config: Config,
+        stop: StopHandle,
+        identity: IdentityPolicy,
+    ) -> io::Result<Self> {
         config.validate()?;
         let tcp = if config.policy.allows_tcp() {
             let (bind, mcp) = config.tcp_binds()?;
@@ -403,9 +470,12 @@ impl Serving {
             store_addr: config.store_addr,
             realm: config.realm,
             mcp: address,
-            tickets: bncs::Tickets::new(config.claims),
+            tickets: bncs::Tickets::new(config.claims)
+                .requiring_identity(identity.verifier.is_some()),
             games: Mutex::new(games),
             limits: Arc::default(),
+            identity: identity.verifier,
+            link: identity.link,
             stop,
         });
         Ok(Self { shared, tcp, quic })

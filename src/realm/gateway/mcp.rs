@@ -31,6 +31,8 @@ pub(super) struct Session<'a> {
 
 struct Lobby {
     account: Arc<str>,
+    // Set when the startup ticket was issued to a verified Battle.net identity.
+    identity: Option<bncs::VerifiedIdentity>,
     // Set on a QUIC stream: game joins carry their 0xE4 endpoint and requests are rate limited.
     quic: Option<Arc<Limits>>,
     listed: bool,
@@ -189,6 +191,12 @@ impl<'a> Session<'a> {
             .is_none_or(|mask| mask & ROTW_DLC_ENTITLEMENT != 0))
     }
 
+    /// The verified Battle.net identity of the open lobby, if any.
+    #[cfg(test)]
+    pub(super) fn identity(&self) -> Option<bncs::VerifiedIdentity> {
+        self.lobby.as_ref()?.identity()
+    }
+
     pub(super) fn handle(
         &mut self,
         message: Client,
@@ -201,10 +209,11 @@ impl<'a> Session<'a> {
             // or leave a previous selection usable after a failed handoff.
             let conn = self.origin.as_ref().map(|origin| origin.conn);
             let result = if self.lobby.take().is_none()
-                && let Some(account) = tickets.consume(&request, conn)
+                && let Some(ticket) = tickets.consume(&request, conn)
             {
                 self.lobby = Some(Lobby {
-                    account,
+                    account: ticket.account,
+                    identity: ticket.identity,
                     quic: self.origin.as_ref().map(|origin| origin.limits.clone()),
                     listed: false,
                     terror: TerrorState::default(),
@@ -351,6 +360,12 @@ impl<'a> Session<'a> {
 }
 
 impl Lobby {
+    /// The Battle.net identity verified on this lobby's connection; the game-join ticket binds to it.
+    #[allow(dead_code)] // read when game-join tickets are minted
+    fn identity(&self) -> Option<bncs::VerifiedIdentity> {
+        self.identity
+    }
+
     fn terror_request(
         &mut self,
         request: mc::TerrorZones,
@@ -590,6 +605,7 @@ mod tests {
         fn signed_in(&mut self, account: &str) {
             self.session.lobby = Some(Lobby {
                 account: account.into(),
+                identity: None,
                 quic: None,
                 listed: false,
                 terror: TerrorState::default(),

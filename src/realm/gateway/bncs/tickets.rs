@@ -13,7 +13,7 @@ use d2_bnet::{
 };
 use d2_transport::ConnId;
 
-use super::random_word;
+use super::{VerifiedIdentity, random_word};
 use crate::{native::Claims, realm::gateway::games::Games};
 
 const LIFETIME: Duration = Duration::from_secs(60);
@@ -25,6 +25,14 @@ struct Pending {
     expires: Instant,
     // A QUIC ticket redeems only on the connection whose BNCS session issued it.
     conn: Option<ConnId>,
+    identity: Option<VerifiedIdentity>,
+}
+
+/// The lobby a startup ticket opens: its account and the identity that was verified when the ticket was issued.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::realm::gateway) struct McpTicket {
+    pub account: Arc<str>,
+    pub identity: Option<VerifiedIdentity>,
 }
 
 type TicketKey = ([u32; 2], [u32; 12]);
@@ -70,6 +78,7 @@ impl ClaimBackend for Claims {
 pub(in crate::realm::gateway) struct Tickets<C = Claims> {
     state: Mutex<State>,
     claims: C,
+    require_identity: bool,
 }
 
 impl Default for Tickets {
@@ -83,13 +92,25 @@ impl<C: ClaimBackend> Tickets<C> {
         Self {
             state: Mutex::default(),
             claims,
+            require_identity: false,
         }
+    }
+
+    /// Under a required identity no ticket is issued or redeemed without a verified one.
+    pub(in crate::realm::gateway) fn requiring_identity(mut self, required: bool) -> Self {
+        self.require_identity = required;
+        self
     }
 
     fn lock(&self) -> io::Result<MutexGuard<'_, State>> {
         self.state
             .lock()
             .map_err(|_| io::Error::other("ticket store unavailable"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_len(&self) -> usize {
+        self.lock().map_or(0, |state| state.pending.len())
     }
 
     /// Only called with the canonical account returned by a successful proof.
@@ -161,6 +182,7 @@ impl<C: ClaimBackend> Tickets<C> {
         cookie: u32,
         mcp: SocketAddrV4,
         conn: Option<ConnId>,
+        identity: Option<VerifiedIdentity>,
     ) -> io::Result<LogonRealmEx> {
         // The cookie comes from the client. Use the opaque words echoed by MCP
         // for the secret and match both chunks, including the reserved zeros.
@@ -177,7 +199,11 @@ impl<C: ClaimBackend> Tickets<C> {
         let owns_session = state.accounts.get(name).is_some_and(|owner| {
             owner.bncs.ptr_eq(&Arc::downgrade(account)) && !owner.mcp_active()
         });
-        if !owns_session || state.pending.len() >= MAX_PENDING || state.pending.contains_key(&key) {
+        if !owns_session
+            || (self.require_identity && identity.is_none())
+            || state.pending.len() >= MAX_PENDING
+            || state.pending.contains_key(&key)
+        {
             return Ok(LogonRealmEx {
                 mcp_cookie: cookie,
                 mcp_status: bs::realm_logon::UNAVAILABLE,
@@ -194,6 +220,7 @@ impl<C: ClaimBackend> Tickets<C> {
                 account: name.into(),
                 expires: now + LIFETIME,
                 conn,
+                identity,
             },
         );
         Ok(LogonRealmEx {
@@ -216,7 +243,7 @@ impl<C: ClaimBackend> Tickets<C> {
         &self,
         startup: &Startup,
         conn: Option<ConnId>,
-    ) -> Option<Arc<str>> {
+    ) -> Option<McpTicket> {
         let mut state = self.lock().ok()?;
         let key = (startup.chunk1, startup.chunk2);
         let entry = state.pending.get(&key)?;
@@ -225,6 +252,7 @@ impl<C: ClaimBackend> Tickets<C> {
             return None;
         }
         if entry.conn != conn
+            || (self.require_identity && entry.identity.is_none())
             || startup.mcp_status != 0
             || startup.mcp_cookie != entry.cookie
             || startup
@@ -234,14 +262,19 @@ impl<C: ClaimBackend> Tickets<C> {
         {
             return None;
         }
-        let account = state.pending.remove(&key)?.account;
+        let Pending {
+            account, identity, ..
+        } = state.pending.remove(&key)?;
         let owner = state.accounts.get_mut(&account)?;
         if owner.releasing || owner.mcp_active() {
             return None;
         }
         let lease = Arc::<str>::from(account.as_str());
         owner.mcp = Some(Arc::downgrade(&lease));
-        Some(lease)
+        Some(McpTicket {
+            account: lease,
+            identity,
+        })
     }
 }
 
@@ -284,7 +317,7 @@ mod tests {
         first.reconcile(games.lock().unwrap())?;
         assert!(peer.reserve("local".into())?.is_none());
         let stale = first
-            .issue(&owner, 12, address, None)?
+            .issue(&owner, 12, address, None, None)?
             .startup(true)
             .unwrap();
         drop(owner);
@@ -293,7 +326,7 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         assert!(first.consume(&stale, None).is_none());
         let startup = first
-            .issue(&owner, 13, address, None)?
+            .issue(&owner, 13, address, None, None)?
             .startup(false)
             .unwrap();
         drop(owner);
@@ -324,7 +357,7 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = first
-            .issue(&owner, 12, address, None)?
+            .issue(&owner, 12, address, None, None)?
             .startup(true)
             .unwrap();
         drop(owner);
@@ -353,7 +386,7 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = first
-            .issue(&owner, 12, address, None)?
+            .issue(&owner, 12, address, None, None)?
             .startup(true)
             .unwrap();
         let lobby = first.consume(&startup, None).unwrap();
@@ -388,7 +421,7 @@ mod tests {
         let tickets = Tickets::default();
         let address = "127.0.0.1:6100".parse().unwrap();
         let account = tickets.reserve("local".into()).unwrap().unwrap();
-        let reply = tickets.issue(&account, 12, address, None).unwrap();
+        let reply = tickets.issue(&account, 12, address, None, None).unwrap();
         let startup = reply.startup(true).unwrap();
         let mut wrong = startup.clone();
         wrong.unique_name = Some("other".into());
@@ -405,11 +438,17 @@ mod tests {
         let mut wrong = startup.clone();
         wrong.mcp_status = 1;
         assert_eq!(tickets.consume(&wrong, None), None);
-        assert_eq!(tickets.consume(&startup, None).as_deref(), Some("local"));
+        assert_eq!(
+            tickets
+                .consume(&startup, None)
+                .map(|t| t.account)
+                .as_deref(),
+            Some("local")
+        );
         assert_eq!(tickets.consume(&startup, None), None);
 
         let expired = tickets
-            .issue(&account, 12, address, None)
+            .issue(&account, 12, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -425,12 +464,47 @@ mod tests {
     }
 
     #[test]
+    fn a_required_identity_gates_issue_and_redemption() {
+        let address = "127.0.0.1:6100".parse().unwrap();
+        let identity = VerifiedIdentity {
+            user_hash: [0x5C; 32],
+            entitlements: 4,
+        };
+        let tickets = Tickets::default().requiring_identity(true);
+        let account = tickets.reserve("local".into()).unwrap().unwrap();
+        let refused = tickets.issue(&account, 12, address, None, None).unwrap();
+        assert_eq!(refused.mcp_status, bs::realm_logon::UNAVAILABLE);
+        assert!(refused.ticket.is_none() && tickets.lock().unwrap().pending.is_empty());
+
+        let startup = tickets
+            .issue(&account, 13, address, None, Some(identity))
+            .unwrap()
+            .startup(false)
+            .unwrap();
+        let redeemed = tickets.consume(&startup, None).unwrap();
+        assert_eq!(redeemed.identity, Some(identity));
+        let text = format!("{redeemed:?}");
+        assert!(text.contains("[redacted]") && !text.contains("92"));
+
+        // A ticket that carries no identity cannot be redeemed once one is required.
+        let mut open = Tickets::default();
+        let account = open.reserve("local".into()).unwrap().unwrap();
+        let startup = open
+            .issue(&account, 14, address, None, None)
+            .unwrap()
+            .startup(false)
+            .unwrap();
+        open.require_identity = true;
+        assert!(open.consume(&startup, None).is_none());
+    }
+
+    #[test]
     fn reissue_and_relogin_invalidate_unredeemed_tickets() {
         let tickets = Tickets::default();
         let address = "127.0.0.1:6100".parse().unwrap();
         let issue = |owner: &Arc<str>| {
             tickets
-                .issue(owner, 12, address, None)
+                .issue(owner, 12, address, None, None)
                 .unwrap()
                 .startup(false)
                 .unwrap()
@@ -443,7 +517,10 @@ mod tests {
         let next = tickets.reserve("local".into()).unwrap().unwrap();
         assert!(tickets.consume(&current, None).is_none());
         let fresh = issue(&next);
-        assert_eq!(tickets.consume(&fresh, None).as_deref(), Some("local"));
+        assert_eq!(
+            tickets.consume(&fresh, None).map(|t| t.account).as_deref(),
+            Some("local")
+        );
         assert!(tickets.consume(&old, None).is_none());
         assert!(tickets.consume(&current, None).is_none());
     }
@@ -454,7 +531,7 @@ mod tests {
         let address = "127.0.0.1:6100".parse().unwrap();
         let owner = tickets.reserve("local".into()).unwrap().unwrap();
         let startup = tickets
-            .issue(&owner, 12, address, None)
+            .issue(&owner, 12, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -482,7 +559,7 @@ mod tests {
         let account = tickets.reserve("local".into()).unwrap().unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = tickets
-            .issue(&account, 12, address, None)
+            .issue(&account, 12, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -494,7 +571,7 @@ mod tests {
                 .flatten()
                 .collect();
             assert_eq!(accepted.len(), 1);
-            assert_eq!(&*accepted[0], "local");
+            assert_eq!(&*accepted[0].account, "local");
         });
     }
 }

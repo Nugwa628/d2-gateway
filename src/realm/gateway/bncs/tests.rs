@@ -2,12 +2,14 @@ use std::net::SocketAddr;
 
 use super::*;
 
+mod identity;
+
 const REALM: &str = "Local D2";
 const CLIENT: u32 = 0x1234_5678;
 const VERIFIER: [u8; 20] = [0x5a; 20];
 
 struct Peer {
-    session: Session,
+    session: Session<'static>,
     store: Store,
     tickets: Arc<Tickets>,
     games: Arc<Mutex<games::Games>>,
@@ -24,6 +26,13 @@ impl Peer {
     }
 
     fn send(&mut self, message: impl Into<Client>) -> io::Result<Vec<Server>> {
+        self.step(message).map(|step| {
+            assert!(!step.close);
+            step.replies
+        })
+    }
+
+    fn step(&mut self, message: impl Into<Client>) -> io::Result<Step> {
         self.session.handle(
             message.into(),
             &mut self.store,
@@ -184,7 +193,7 @@ fn concurrent_proofs_share_one_account_until_both_sockets_leave() {
     let startup = owner.realm(server, REALM).startup(true).unwrap();
     drop(owner);
     let lobby = other.tickets.consume(&startup, None).unwrap();
-    assert_eq!(&*lobby, "local");
+    assert_eq!(&*lobby.account, "local");
     assert_eq!(other.logon("Local", retry, &VERIFIER), bs::logon::CLOSED);
     drop(lobby);
     assert_eq!(other.logon("Local", retry, &VERIFIER), bs::logon::OK);
@@ -289,6 +298,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         },
         account: peer.tickets.reserve("local".into()).unwrap().unwrap(),
         chat: None,
+        identity: None,
     };
     let Server::NewsInfo(news) = peer.one(bc::NewsInfo::default()) else {
         panic!()
@@ -313,7 +323,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         assert_eq!(ticket.port.0, 6100);
         let startup = reply.startup(include_name).unwrap();
         let lobby = peer.tickets.consume(&startup, None).unwrap();
-        assert_eq!(&*lobby, "local");
+        assert_eq!(&*lobby.account, "local");
         assert_eq!(peer.tickets.consume(&startup, None), None);
         assert_eq!(
             peer.realm(server, REALM).mcp_status,
@@ -364,7 +374,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
     let address = "127.0.0.1:6100".parse().unwrap();
     let startup = peer
         .tickets
-        .issue(&account, CLIENT, address, None)?
+        .issue(&account, CLIENT, address, None, None)?
         .startup(true)
         .unwrap();
     let lobby = peer.tickets.consume(&startup, None).unwrap();
@@ -375,6 +385,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         },
         account,
         chat: None,
+        identity: None,
     };
     let host = GsRecord {
         ip: [127, 0, 0, 1],
@@ -448,7 +459,10 @@ fn check_registration_is_canonical_persistent_and_cannot_claim_an_existing_roste
     );
     let startup = next.realm(server, REALM).startup(true).unwrap();
     assert_eq!(
-        next.tickets.consume(&startup, None).as_deref(),
+        next.tickets
+            .consume(&startup, None)
+            .map(|t| t.account)
+            .as_deref(),
         Some(canonical.as_str())
     );
 }
@@ -578,6 +592,7 @@ mod quic {
             },
             account: peer.tickets.reserve("talker".into()).unwrap().unwrap(),
             chat: None,
+            identity: None,
         };
         let line = || bc::ChatCommand {
             text: "hello".into(),
@@ -599,6 +614,7 @@ mod quic {
             },
             account: other.tickets.reserve("Talker".into()).unwrap().unwrap(),
             chat: None,
+            identity: None,
         };
         assert_eq!(other.send(line()).unwrap().len(), 1);
     }
@@ -616,6 +632,6 @@ mod quic {
         assert_eq!(peer.tickets.consume(&startup, None), None);
         assert_eq!(peer.tickets.consume(&startup, Some(ConnId::next())), None);
         let lobby = peer.tickets.consume(&startup, Some(conn)).unwrap();
-        assert_eq!(&*lobby, "local");
+        assert_eq!(&*lobby.account, "local");
     }
 }

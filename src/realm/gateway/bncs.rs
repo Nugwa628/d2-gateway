@@ -2,26 +2,35 @@
 //! access to the realm, and MCP obtains its identity from a separate handoff.
 
 use std::{
-    io,
+    io, mem,
     net::SocketAddrV4,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use d2_bnet::{
     bncs_client::{self as bc, BncsClient as Client},
-    bncs_server::{self as bs, BncsServer as Server},
+    bncs_server::{self as bs, BncsServer as Server, RealmIdentityResult},
     hash,
     wire::{CBytes, text_bytes},
 };
 
 use super::{games, limits::Origin, lock_games};
-use crate::realm::{store::Store, wire::valid_identity};
+use crate::{
+    native::link_pg::tx::admin::BindOutcome,
+    realm::{store::Store, wire::valid_identity},
+};
 
 mod accounts;
+mod identity;
 #[cfg(test)]
 mod tests;
 mod tickets;
 
+#[cfg(test)]
+pub(super) use identity::fake;
+use identity::{IDENTITY_TIMEOUT, PendingIdentity};
+pub(super) use identity::{IdentityGate, IdentityVerifier, VerifiedIdentity};
 pub(super) use tickets::Tickets;
 
 const CHANNEL: &str = "Diablo II USA-1";
@@ -37,18 +46,50 @@ struct Tokens {
     client: u32,
 }
 
-enum Phase {
+enum Phase<'a> {
     Connected,
     Challenge {
         server: u32,
         expected: Option<bc::AuthCheck>,
     },
     Checked(Tokens),
+    /// Password accepted; only the connection-bound 0xE6 proof may follow.
+    AwaitingIdentity {
+        tokens: Tokens,
+        account: Arc<str>,
+        pending: PendingIdentity<'a>,
+        deadline: Instant,
+    },
     SignedIn {
         tokens: Tokens,
         account: Arc<str>,
         chat: Option<bs::EnterChat>,
+        identity: Option<VerifiedIdentity>,
     },
+    /// The connection is closing; nothing more is accepted.
+    Closed,
+}
+
+/// The replies to one request, and whether the connection ends once they are written.
+pub(super) struct Step {
+    pub replies: Vec<Server>,
+    pub close: bool,
+}
+
+impl Step {
+    fn replies(replies: Vec<Server>) -> Self {
+        Self {
+            replies,
+            close: false,
+        }
+    }
+
+    fn refusal(code: RealmIdentityResult) -> Self {
+        Self {
+            replies: vec![bs::RealmIdentityProof::Result { code }.into()],
+            close: true,
+        }
+    }
 }
 
 /// The one-time address verdicts of a connection; a refusal stays for the connection's life.
@@ -58,18 +99,28 @@ struct AddrVerdicts {
     register: Option<bool>,
 }
 
-pub(super) struct Session {
-    phase: Phase,
+pub(super) struct Session<'a> {
+    phase: Phase<'a>,
     origin: Option<Origin>,
     verdicts: AddrVerdicts,
+    // Set when the realm requires a verified Battle.net identity after the password.
+    identity: Option<IdentityGate<'a>>,
 }
 
-impl Session {
+impl<'a> Session<'a> {
     pub(super) fn new() -> Self {
         Self {
             phase: Phase::Connected,
             origin: None,
             verdicts: AddrVerdicts::default(),
+            identity: None,
+        }
+    }
+
+    pub(super) fn requiring_identity(self, gate: IdentityGate<'a>) -> Self {
+        Self {
+            identity: Some(gate),
+            ..self
         }
     }
 
@@ -140,6 +191,119 @@ impl Session {
         games: &Mutex<games::Games>,
         realm: &str,
         mcp: SocketAddrV4,
+    ) -> io::Result<Step> {
+        match (&self.phase, &message) {
+            (Phase::Closed, _) => Err(invalid_request()),
+            (Phase::AwaitingIdentity { .. }, _) => self.answer_identity(message),
+            (Phase::SignedIn { .. }, Client::RealmIdentityProof(_)) => {
+                // A connection that had to prove its identity may not do so twice.
+                if self.identity.is_some() {
+                    return Err(invalid_request());
+                }
+                Ok(Step::replies(vec![
+                    bs::RealmIdentityProof::Result {
+                        code: RealmIdentityResult::NotRequired,
+                    }
+                    .into(),
+                ]))
+            }
+            _ => self
+                .dispatch(message, store, tickets, games, realm, mcp)
+                .map(Step::replies),
+        }
+    }
+
+    /// A password-accepted connection that has not proven its identity within the time allowed.
+    pub(super) fn expire(&mut self) -> Option<Step> {
+        let Phase::AwaitingIdentity { deadline, .. } = &self.phase else {
+            return None;
+        };
+        (Instant::now() >= *deadline).then(|| self.refuse_identity(RealmIdentityResult::Expired))
+    }
+
+    fn refuse_identity(&mut self, code: RealmIdentityResult) -> Step {
+        self.phase = Phase::Closed;
+        Step::refusal(code)
+    }
+
+    /// Admits a password logon: straight to the realm, or to the 0xE6 challenge when an identity is required.
+    fn sign_in(&mut self, tokens: Tokens, account: Arc<str>) -> io::Result<Vec<Server>> {
+        let Some(gate) = &self.identity else {
+            self.phase = Phase::SignedIn {
+                tokens,
+                account,
+                chat: None,
+                identity: None,
+            };
+            return Ok(Vec::new());
+        };
+        let exporter = gate.exporter.ok_or_else(invalid_request)?;
+        let pending = gate.verifier.challenge(exporter)?;
+        let challenge = bs::RealmIdentityProof::Challenge {
+            challenge: pending.nonce().to_vec(),
+        };
+        self.phase = Phase::AwaitingIdentity {
+            tokens,
+            account,
+            pending,
+            deadline: Instant::now() + IDENTITY_TIMEOUT,
+        };
+        Ok(vec![challenge.into()])
+    }
+
+    /// Only the proof is allowed here. Anything else, even a pipelined request, ends the connection unanswered.
+    fn answer_identity(&mut self, message: Client) -> io::Result<Step> {
+        let Client::RealmIdentityProof(presented) = message else {
+            self.phase = Phase::Closed;
+            return Err(invalid_request());
+        };
+        if let Some(step) = self.expire() {
+            return Ok(step);
+        }
+        let Phase::AwaitingIdentity {
+            tokens,
+            account,
+            pending,
+            ..
+        } = mem::replace(&mut self.phase, Phase::Closed)
+        else {
+            return Err(invalid_request());
+        };
+        let gate = self.identity.as_ref().ok_or_else(invalid_request)?;
+        let verified = match pending.verify(&presented)? {
+            Ok(verified) => verified,
+            Err(code) => return Ok(Step::refusal(code)),
+        };
+        // The proof is spent: a binding failure closes the connection without a verdict.
+        let bound = gate
+            .link
+            .with(|link| link.bind(&account, verified.user_hash))
+            .map_err(|_| io::Error::other("identity binding unavailable"))?;
+        if bound == BindOutcome::BoundToAnother {
+            return Ok(Step::refusal(RealmIdentityResult::BoundToAnotherIdentity));
+        }
+        self.phase = Phase::SignedIn {
+            tokens,
+            account,
+            chat: None,
+            identity: Some(verified),
+        };
+        Ok(Step::replies(vec![
+            bs::RealmIdentityProof::Result {
+                code: RealmIdentityResult::Ok,
+            }
+            .into(),
+        ]))
+    }
+
+    fn dispatch(
+        &mut self,
+        message: Client,
+        store: &mut Store,
+        tickets: &Tickets,
+        games: &Mutex<games::Games>,
+        realm: &str,
+        mcp: SocketAddrV4,
     ) -> io::Result<Vec<Server>> {
         use Phase::*;
         let reply: Server = match (&mut self.phase, message) {
@@ -198,14 +362,25 @@ impl Session {
                         .into(),
                     ]);
                 }
+                // A proof needs a TLS exporter, so refuse before the password is even checked.
+                if self
+                    .identity
+                    .as_ref()
+                    .is_some_and(|gate| gate.exporter.is_none())
+                {
+                    return Ok(vec![
+                        bs::LogonResponse2 {
+                            status: bs::logon::CLOSED,
+                            info: Some("This realm requires a QUIC connection.".into()),
+                        }
+                        .into(),
+                    ]);
+                }
+                let mut followup = Vec::new();
                 let (status, info) = match accounts::logon(store, tokens, request)? {
                     Ok(account) => match admit(tickets, games, account) {
                         Ok(Some(account)) => {
-                            self.phase = SignedIn {
-                                tokens,
-                                account,
-                                chat: None,
-                            };
+                            followup = self.sign_in(tokens, account)?;
                             (bs::logon::OK, None)
                         }
                         Ok(None) => (bs::logon::CLOSED, Some("Account already in use.".into())),
@@ -216,7 +391,9 @@ impl Session {
                     },
                     Err(status) => (status, None),
                 };
-                bs::LogonResponse2 { status, info }.into()
+                let mut replies = vec![bs::LogonResponse2 { status, info }.into()];
+                replies.append(&mut followup);
+                return Ok(replies);
             }
             (SignedIn { .. }, Client::NewsInfo(_)) => bs::NewsInfo {
                 entries: vec![bs::NewsEntry {
@@ -237,7 +414,10 @@ impl Session {
             .into(),
             (
                 SignedIn {
-                    tokens, account, ..
+                    tokens,
+                    account,
+                    identity,
+                    ..
                 },
                 Client::LogonRealmEx(request),
             ) if request.client_token == tokens.client
@@ -255,7 +435,9 @@ impl Session {
                         refused(request.client_token, bs::realm_logon::UNAVAILABLE)
                     } else {
                         let conn = self.origin.as_ref().map(|origin| origin.conn);
-                        tickets.issue(account, tokens.client, mcp, conn)?.into()
+                        tickets
+                            .issue(account, tokens.client, mcp, conn, *identity)?
+                            .into()
                     }
                 }
             }
