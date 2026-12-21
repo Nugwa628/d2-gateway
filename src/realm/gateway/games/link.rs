@@ -8,7 +8,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Mutex,
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use d2_bnet::{
@@ -17,7 +17,7 @@ use d2_bnet::{
     wire::Ipv4,
 };
 use d2_link::{
-    SeatRecord,
+    OFFER_TTL_MS, SeatRecord,
     control::{CreateGameRequest, LinkEvent, SeatOffer},
 };
 use d2_realm::control::{GsControl, GsEndpoint};
@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     native::{
-        Reply,
+        Namespace, Reply,
         link_pg::{
             model::{self, GameState, Lease},
             tx::{
@@ -46,7 +46,7 @@ use crate::{
         sha256::sha256,
     },
     realm::{
-        RealmIdentity, VOUCH_LIFETIME,
+        RealmIdentity,
         gateway::{bncs::VerifiedIdentity, lock_games},
         link::{LinkHub, LobbyEvent, OnlineNode},
     },
@@ -59,6 +59,8 @@ const EDITION_SHIFT: u32 = 16;
 const GAME_FLAG_TERROR: u32 = 1 << 24;
 const MAX_ENDPOINT_CANDIDATES: usize = 4;
 const MAX_HANDLE: u16 = u16::MAX - 1;
+/// A reserved seat lives exactly as long as the offer it was granted with.
+pub(super) const RESERVATION_TTL: Duration = Duration::from_millis(OFFER_TTL_MS as u64);
 
 pub(super) fn pack_flags(character_flags: u16, edition: u8, terror: bool) -> u32 {
     u32::from(character_flags & FLAG_MASK)
@@ -112,9 +114,34 @@ pub(super) struct LinkGame {
     pub(super) node_id: String,
     pub(super) local_id: u16,
     digest: Option<[u8; 32]>,
+    attempts: Vec<Attempt>,
+}
+
+/// A join in flight toward this game: its own slot, apart from the seat reservation an earlier ticket holds.
+struct Attempt {
+    reservation_id: u64,
+    owner: RealmIdentity,
 }
 
 impl LinkGame {
+    pub(super) fn attempt_owners(&self) -> impl Iterator<Item = &RealmIdentity> {
+        self.attempts.iter().map(|attempt| &attempt.owner)
+    }
+
+    /// Joiners with an offer in flight and no reservation yet: each takes one seat, however many connections retry.
+    pub(super) fn unreserved_attempts(
+        &self,
+        pending: &[(RealmIdentity, Option<Instant>)],
+    ) -> usize {
+        let mut owners: Vec<&RealmIdentity> = Vec::new();
+        for owner in self.attempt_owners() {
+            if !owners.contains(&owner) && !pending.iter().any(|(who, _)| who == owner) {
+                owners.push(owner);
+            }
+        }
+        owners.len()
+    }
+
     pub(super) fn passworded(&self) -> bool {
         self.digest.is_some()
     }
@@ -141,6 +168,7 @@ pub(super) struct LinkState {
     hub: LinkHub,
     loaded: bool,
     next_request: u16,
+    next_reservation: u64,
     creating: Vec<Creating>,
 }
 
@@ -150,8 +178,14 @@ impl LinkState {
             hub,
             loaded: false,
             next_request: 0,
+            next_reservation: 0,
             creating: Vec::new(),
         }
+    }
+
+    fn reservation_id(&mut self) -> u64 {
+        self.next_reservation += 1;
+        self.next_reservation
     }
 
     fn request_id(&mut self) -> u16 {
@@ -240,6 +274,7 @@ impl Meta {
                 node_id: self.node_id,
                 local_id: self.local_id,
                 digest: self.digest,
+                attempts: Vec::new(),
             }),
         })
     }
@@ -339,6 +374,9 @@ impl Games {
                         game.members = kept.members;
                         game.pending = kept.pending;
                         game.last_event = kept.last_event;
+                        if let (Some(link), Some(kept)) = (game.link.as_mut(), kept.link) {
+                            link.attempts = kept.attempts;
+                        }
                         self.games.insert(handle, game);
                     }
                 }
@@ -497,8 +535,7 @@ impl Games {
         let mut load: BTreeMap<&str, usize> = BTreeMap::new();
         for game in self.games.values() {
             if let Some(link) = &game.link {
-                *load.entry(&link.node_id).or_default() +=
-                    usize::from(game.players) + game.pending.len();
+                *load.entry(&link.node_id).or_default() += game.held_seats();
             }
         }
         let mut nodes: Vec<(usize, OnlineNode)> = hub
@@ -605,14 +642,14 @@ impl Games {
             {
                 return Err(result::LOGON_FAILED);
             }
-            for (who, _) in &game.pending {
-                if conflicts(who, owner) {
-                    // Only the exact owner may renew its own unanswered offer to the same game.
-                    if other != id || who != owner {
-                        return Err(result::LOGON_FAILED);
-                    }
-                    refresh = true;
+            let reserved = game.pending.iter().map(|(who, _)| who);
+            let offering = game.link.iter().flat_map(LinkGame::attempt_owners);
+            for who in reserved.chain(offering).filter(|who| conflicts(who, owner)) {
+                // Only the exact owner may renew its own unanswered offer to the same game.
+                if other != id || who != owner {
+                    return Err(result::LOGON_FAILED);
                 }
+                refresh = true;
             }
         }
         if self.link_creating().any(|who| conflicts(who, owner)) {
@@ -654,42 +691,71 @@ impl Games {
             return Err(DOWN);
         }
         let candidates = usable_candidates(&node.endpoint, &self.advertised).ok_or(DOWN)?;
+        let game_uid = link.game_uid;
+        let local_id = link.local_id;
+        let (edition, character_flags) = (game.edition, game.flags);
+        let state = self.link.as_mut().ok_or(DOWN)?;
+        let reservation_id = state.reservation_id();
         let plan = JoinPlan {
             hub,
             request_id: request.request_id,
             handle,
             owner: owner.clone(),
-            game_uid: link.game_uid,
-            local_id: link.local_id,
-            edition: game.edition,
-            character_flags: game.flags,
+            game_uid,
+            reservation_id,
+            local_id,
+            edition,
+            character_flags,
+            requires_stash: matches!(self.namespace, Namespace::Native34),
             key_id,
             node,
             candidates,
             identity,
         };
-        // The seat counts against the game while the offer is in flight.
+        // The seat counts against the game while the offer is in flight, beside any reservation an earlier ticket holds.
         self.games
             .get_mut(&handle)
+            .and_then(|game| game.link.as_mut())
             .ok_or(result::JOIN_NO_SUCH_GAME)?
-            .reserve(owner, Some(Instant::now() + VOUCH_LIFETIME));
+            .attempts
+            .push(Attempt {
+                reservation_id,
+                owner,
+            });
         Ok(plan)
     }
 
-    fn join_commit(&mut self, plan: &JoinPlan, ticket: Decision<Vec<u8>>) -> Decision<Joined> {
-        let outcome = ticket.and_then(|ticket| {
-            self.tick().map_err(|_| DOWN)?;
-            self.games
-                .contains_key(&plan.handle)
-                .then_some(ticket)
-                .ok_or(result::JOIN_NO_SUCH_GAME)
-        });
-        if outcome.is_err()
-            && let Some(game) = self.games.get_mut(&plan.handle)
-        {
-            game.pending.retain(|(who, _)| *who != plan.owner);
+    /// Settle the attempt: the seat is reserved for the offer's lifetime, replacing the joiner's older reservation, only
+    /// while the very game that was offered still holds this attempt. Attempts live on their game, so a closed game, or
+    /// another one that took over its handle, never has it and the join is refused.
+    fn join_commit(&mut self, plan: &JoinPlan, minted: &Decision<Offered>) -> Decision<Joined> {
+        let ticket = match minted {
+            Ok(offered) => self.tick().map_err(|_| DOWN).map(|()| offered),
+            Err(code) => Err(*code),
+        };
+        let settled = self
+            .games
+            .get_mut(&plan.handle)
+            .and_then(|game| game.link.as_mut())
+            .is_some_and(|link| {
+                let before = link.attempts.len();
+                link.attempts
+                    .retain(|attempt| attempt.reservation_id != plan.reservation_id);
+                link.attempts.len() != before
+            });
+        let offered = ticket?;
+        if !settled {
+            return Err(result::JOIN_NO_SUCH_GAME);
         }
-        outcome.map(|ticket| plan.answer(ticket))
+        let game = self
+            .games
+            .get_mut(&plan.handle)
+            .ok_or(result::JOIN_NO_SUCH_GAME)?;
+        game.reserve(
+            plan.owner.clone(),
+            Some(offered.granted_at + RESERVATION_TTL),
+        );
+        Ok(plan.answer(offered.ticket.clone()))
     }
 }
 
@@ -798,18 +864,32 @@ struct JoinPlan {
     handle: u16,
     owner: RealmIdentity,
     game_uid: i64,
+    /// This attempt's slot on the game, unique across the lobby's life.
+    reservation_id: u64,
     local_id: u16,
     edition: u8,
     character_flags: u16,
+    /// A Native34 seat carries the account stash with its character; a legacy one is character-only.
+    requires_stash: bool,
     key_id: u8,
     node: OnlineNode,
     candidates: Vec<SocketAddr>,
     identity: VerifiedIdentity,
 }
 
+/// A seat the node acknowledged and the ticket signed for it.
+struct Offered {
+    ticket: Vec<u8>,
+    lease_id: u64,
+    lease_epoch: u64,
+    /// When the grant committed: the offer cannot outlive this by more than its TTL.
+    granted_at: Instant,
+}
+
 impl JoinPlan {
     /// `T-GRANT`, the `SeatOffer` with its `D2SR`, then the signed ticket; no lock is held.
-    fn mint(&self, hero: &Selected, request_id: u16, conn: Option<u64>) -> Decision<Vec<u8>> {
+    /// Any failure after the grant cancels that exact offer, so a fresh connection need not wait out its expiry.
+    fn mint(&self, hero: &Selected, conn: Option<u64>) -> Decision<Offered> {
         let hub = &self.hub;
         // The generation and the acknowledged key are re-read: the link may have turned over since the plan.
         let node = hub.online_node(&self.node.node_id).ok_or(DOWN)?;
@@ -827,7 +907,7 @@ impl JoinPlan {
             account: hero.account.clone(),
             character: hero.name.clone(),
             stash_mode: stash_mode(self.edition, self.character_flags),
-            requires_stash: true,
+            requires_stash: self.requires_stash,
             game_uid: self.game_uid,
             offer_conn: conn.and_then(|conn| i64::try_from(conn).ok()),
             ticket_nonce_hash: nonce_hash(&nonce).to_vec(),
@@ -844,16 +924,38 @@ impl JoinPlan {
             }
             Ok(GrantOutcome::Unavailable(_)) | Err(_) => return Err(DOWN),
         };
-        let record = seat_record(&lease, &load).ok_or(result::CHAR_NOT_FOUND)?;
+        let granted_at = Instant::now();
         let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
-        let mode_flags = u8::from(self.character_flags & flags::HARDCORE != 0) * FLAG_HARDCORE
-            | u8::from(self.character_flags & flags::LADDER != 0) * FLAG_LADDER;
+        self.offer_and_sign(hero, &node, &lease, &load, nonce, identity_ref)
+            .map(|ticket| Offered {
+                ticket,
+                lease_id,
+                lease_epoch,
+                granted_at,
+            })
+            .inspect_err(|_| self.cancel(lease_id, lease_epoch))
+    }
+
+    fn offer_and_sign(
+        &self,
+        hero: &Selected,
+        node: &OnlineNode,
+        lease: &Lease,
+        load: &Reply,
+        nonce: [u8; 16],
+        identity_ref: [u8; 16],
+    ) -> Decision<Vec<u8>> {
+        let hub = &self.hub;
+        let record = seat_record(lease, load).ok_or(result::CHAR_NOT_FOUND)?;
+        let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
+        let mode_flags = (u8::from(self.character_flags & flags::HARDCORE != 0) * FLAG_HARDCORE)
+            | (u8::from(self.character_flags & flags::LADDER != 0) * FLAG_LADDER);
         let account_ref = account_ref_from_key(&hero.account);
         let offer = SeatOffer {
             lease_id,
             lease_epoch,
             game_uid: uid(self.game_uid),
-            request_id,
+            request_id: self.request_id,
             offer_expires_hub_ms: u64::try_from(lease.expires_at.0 / 1000).unwrap_or_default(),
             account_ref,
             identity_ref,
@@ -861,7 +963,7 @@ impl JoinPlan {
             character: hero.name.clone(),
             edition: self.edition,
             mode_flags,
-            requires_stash: true,
+            requires_stash: self.requires_stash,
             ticket_nonce_hash: nonce_hash(&nonce),
         };
         if !matches!(
@@ -883,7 +985,7 @@ impl JoinPlan {
             node_cert_sha256: node.cert_sha256,
             gsid: u32::try_from(node.gsid).map_err(|_| DOWN)?,
             game_uid: uid(self.game_uid),
-            request_id,
+            request_id: self.request_id,
             account_ref,
             character: encode_character_name(&hero.name).map_err(|_| DOWN)?,
             mod_manifest_sha256: hub.manifest_digest(),
@@ -893,6 +995,19 @@ impl JoinPlan {
         hub.sign_ticket(self.key_id, &body)
             .map(|ticket| ticket.to_vec())
             .map_err(|_| DOWN)
+    }
+
+    /// Release an offer whose ticket will never be handed out; a node that claimed it meanwhile keeps it (`false`).
+    fn cancel(&self, lease_id: u64, lease_epoch: u64) {
+        let (Ok(lease_id), Ok(lease_epoch)) = (i64::try_from(lease_id), i64::try_from(lease_epoch))
+        else {
+            return;
+        };
+        // A cancel that cannot run leaves the offer to expire at its own deadline.
+        let _ = self
+            .hub
+            .link()
+            .with(|l| l.cancel_offer(lease_id, lease_epoch));
     }
 
     /// The join answer, with the node's endpoint and the ticket that precede it on the lobby stream.
@@ -924,12 +1039,10 @@ impl JoinPlan {
     }
 }
 
-/// `D2SR` from the grant's `D2PAIR.LOAD1` reply: `[character revision, image, stash revision, stash image]`.
+/// `D2SR` from the grant's load reply: a Native34 seat `[character revision, image, stash revision, stash image]`,
+/// a legacy seat `[character revision, image]` with no stash block.
 fn seat_record(lease: &Lease, load: &Reply) -> Option<SeatRecord> {
     let Reply::Array(items) = load else {
-        return None;
-    };
-    let [version, image, stamp, data] = items.as_slice() else {
         return None;
     };
     let revision = |reply: &Reply| match reply {
@@ -937,13 +1050,22 @@ fn seat_record(lease: &Lease, load: &Reply) -> Option<SeatRecord> {
         Reply::Nil => Some(0),
         _ => None,
     };
+    let (version, image, stash) = match (lease.requires_stash, items.as_slice()) {
+        (true, [version, image, stamp, data]) => {
+            // An account without a stash yet starts one from revision zero.
+            let stash = match (stamp, data) {
+                (Reply::Bulk(_), Reply::Bulk(data)) => {
+                    (revision(stamp)?, sha256(data), data.clone())
+                }
+                _ => (0, [0; 32], Vec::new()),
+            };
+            (version, image, Some(stash))
+        }
+        (false, [version, image]) => (version, image, None),
+        _ => return None,
+    };
     let Reply::Bulk(image) = image else {
         return None;
-    };
-    // An account without a stash yet starts one from revision zero.
-    let stash = match (stamp, data) {
-        (Reply::Bulk(_), Reply::Bulk(data)) => (revision(stamp)?, sha256(data), data.clone()),
-        _ => (0, [0; 32], Vec::new()),
     };
     Some(SeatRecord {
         lease_id: uid(lease.lease_id),
@@ -952,7 +1074,7 @@ fn seat_record(lease: &Lease, load: &Reply) -> Option<SeatRecord> {
         char_rev: revision(version)?,
         char_sha256: sha256(image),
         char_image: image.clone(),
-        stash: Some(stash),
+        stash,
     })
 }
 
@@ -1048,8 +1170,12 @@ impl Access<'_> {
             Ok(plan) => plan,
             Err(code) => return Ok(refused(code)),
         };
-        let minted = plan.mint(hero, plan.request_id, seat.conn);
-        let committed = lock_games(games)?.join_commit(&plan, minted);
+        let minted = plan.mint(hero, seat.conn);
+        let committed = lock_games(games)?.join_commit(&plan, &minted);
+        // A ticket the lobby refuses is never handed out: its offer ends now, not at its expiry.
+        if let (Err(_), Ok(offered)) = (&committed, &minted) {
+            plan.cancel(offered.lease_id, offered.lease_epoch);
+        }
         Ok(committed.unwrap_or_else(refused))
     }
 }

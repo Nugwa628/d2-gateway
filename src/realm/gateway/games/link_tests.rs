@@ -6,24 +6,31 @@ use std::{
     time::Duration,
 };
 
-use d2_link::control::{self as ctl, ControlFrame, LinkEvent};
+use d2_link::{
+    OFFER_TTL_MS,
+    control::{self as ctl, ControlFrame, LinkEvent, SeatOffer},
+};
 use d2_tickets::{VerifyContext, verify_ticket};
 
 use super::{
-    link::{pack_flags, unpack_flags},
+    link::{RESERVATION_TTL, pack_flags, unpack_flags},
     *,
 };
 use crate::{
     native::link_pg::{
-        model::{GameState, LeaseState},
+        model::{GameState, Lease, LeaseState},
         tx::{
             games::{OpenOutcome, ReserveOutcome, ReserveReq},
             identity_ref,
         },
     },
     realm::{
+        VOUCH_LIFETIME,
         gateway::bncs::VerifiedIdentity,
-        link::testkit::{Conn, Node, Rig, Sim, USER, image, lock, seed_character, stash_image, up},
+        link::{
+            Outbound,
+            testkit::{Conn, Node, Rig, Sim, USER, image, lock, seed_character, stash_image, up},
+        },
         wire::{self, Membership},
     },
 };
@@ -80,7 +87,11 @@ fn seat(conn: u64) -> Seat {
 }
 
 fn linked_games(rig: &Rig) -> Games {
-    let mut games = Games::for_namespace("127.0.0.1:1".parse().unwrap(), 4000, Namespace::Native34);
+    linked_games_in(rig, Namespace::Native34)
+}
+
+fn linked_games_in(rig: &Rig, namespace: Namespace) -> Games {
+    let mut games = Games::for_namespace("127.0.0.1:1".parse().unwrap(), 4000, namespace);
     games.set_policy(TransportPolicy::QuicOnly);
     games.allow_advertised(ADVERTISED.parse().unwrap());
     games.attach_link(rig.hub.clone()).unwrap();
@@ -96,14 +107,24 @@ struct World {
 }
 
 /// One node up with its key acknowledged, one bound account with a seeded character, and a lobby following the hub.
-fn world() -> World {
+fn lobby(namespace: Namespace) -> (Rig, Node, Conn, Arc<Mutex<Games>>, u8) {
     let rig = Rig::new();
+    // The link store speaks the namespace of the realm it fronts.
+    rig.hub
+        .link()
+        .with_mem(|_, backend| backend.state.namespace = namespace)
+        .unwrap();
     let (node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
     let key = rig.rotate_key();
     conn.send(ControlFrame::KeysAck { active_key_id: key });
     seed_character(&rig, "alice", "Iris");
     rig.link(|l| l.bind("alice", USER)).unwrap();
-    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    let games = Arc::new(Mutex::new(linked_games_in(&rig, namespace)));
+    (rig, node, conn, games, key)
+}
+
+fn world() -> World {
+    let (rig, node, conn, games, key) = lobby(Namespace::Native34);
     World {
         rig,
         node,
@@ -118,6 +139,22 @@ impl World {
         Access::Shared(&self.games)
             .create(&hero(), &create_req(name, password), None, true, true)
             .unwrap()
+    }
+
+    fn create_sized(&self, name: &str, max_players: u8) -> ms::CreateGame {
+        let request = mc::CreateGame {
+            max_players,
+            ..create_req(name, "")
+        };
+        Access::Shared(&self.games)
+            .create(&hero(), &request, None, true, true)
+            .unwrap()
+    }
+
+    /// The cancelled or live state of the lease the node was offered `index`-th.
+    fn offered_lease(&self, index: usize) -> Lease {
+        let id = lock(&self.sim.seen).offers[index].0.lease_id;
+        self.rig.lease(i64::try_from(id).unwrap())
     }
 
     fn join(&self, name: &str, password: &str, seat: &Seat) -> Joined {
@@ -594,17 +631,20 @@ fn a_seat_offer_in_flight_never_holds_the_lobby_lock_and_the_seat_counts_meanwhi
             .try_lock()
             .expect("the lobby lock is free while the offer is out");
         assert!(guard.tick().is_ok());
-        // The seat is reserved for the joiner while the node has not answered.
+        // The seat is held for the joiner while the node has not answered, as an attempt of its own.
         assert!(guard.account_busy("alice").unwrap());
         let handle = guard.find("arena").unwrap();
-        assert_eq!(guard.games[&handle].pending.len(), 1);
+        let game = &guard.games[&handle];
+        assert_eq!((game.pending.len(), game.held_seats()), (0, 1));
     }
     release.send(()).unwrap();
     assert_eq!(joining.join().unwrap().reply.result, result::OK);
-    // The ticket's seat stays reserved until the vouch lifetime ends.
+    // The ticket's seat stays reserved until the offer's own deadline.
     let guard = lock(&w.games);
     let handle = guard.find("arena").unwrap();
-    assert_eq!(guard.games[&handle].pending.len(), 1);
+    let game = &guard.games[&handle];
+    assert_eq!((game.pending.len(), game.held_seats()), (1, 1));
+    assert_eq!(game.link.as_ref().unwrap().attempt_owners().count(), 0);
 }
 
 // ---- tickets --------------------------------------------------------------------------------------------------------
@@ -733,20 +773,297 @@ fn a_retry_on_the_same_connection_replaces_its_unclaimed_offer() {
     assert_eq!(w.create("Arena", "").result, result::OK);
     // Past the startup window, where a revoked offer would hold its scopes (R5.2).
     w.rig.secs(130);
+    assert_eq!(w.join("Arena", "", &seat(7)).reply.result, result::OK);
+    let first = w.offered_lease(0);
+    assert_eq!(first.state, LeaseState::Offered);
+    let joined = w.join("Arena", "", &seat(7));
+    assert_eq!(joined.reply.result, result::OK);
+    assert_eq!(w.offered_lease(0).state, LeaseState::Revoked);
+    assert_eq!(w.offered_lease(1).state, LeaseState::Offered);
+    // One seat, held by the newest ticket.
+    let guard = lock(&w.games);
+    let handle = guard.find("arena").unwrap();
+    assert_eq!(guard.games[&handle].pending.len(), 1);
+    assert_eq!(guard.games[&handle].held_seats(), 1);
+}
+
+// ---- failed offers, reservations and recycled handles ----------------------------------------------------------------
+
+#[test]
+fn an_offer_the_node_refuses_is_cancelled_so_a_fresh_join_needs_no_wait() {
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
     lock(&w.sim.script).ack = false;
     let refused = w.join("Arena", "", &seat(7));
     assert_eq!(refused.reply.result, DOWN);
     assert!(refused.endpoint.is_none());
-    // The seat reservation is rolled back; the unacknowledged lease stays only until a retry or its expiry.
+    // The exact offered lease ended at once, still inside the startup window, and nothing holds the character.
+    assert_eq!(w.offered_lease(0).state, LeaseState::Released);
+    assert_eq!(w.leases(), 0);
     assert!(!lock(&w.games).account_busy("alice").unwrap());
-    let first = lock(&w.sim.seen).offers[0].0.lease_id;
     lock(&w.sim.script).ack = true;
-    let joined = w.join("Arena", "", &seat(7));
+    let joined = w.join("Arena", "", &seat(8));
     assert_eq!(joined.reply.result, result::OK);
-    assert_eq!(
-        w.rig.lease(i64::try_from(first).unwrap()).state,
-        LeaseState::Revoked
+    assert_eq!(w.offered_lease(1).state, LeaseState::Offered);
+}
+
+#[test]
+fn a_seat_whose_character_cannot_be_loaded_cancels_its_grant_before_any_offer() {
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    w.rig
+        .hub
+        .link()
+        .with_mem(|_, backend| {
+            backend
+                .state
+                .db
+                .remove(b"realmd:char:alice:Iris".as_slice())
+        })
+        .unwrap();
+    let refused = w.join("Arena", "", &seat(7));
+    assert_eq!(refused.reply.result, result::CHAR_NOT_FOUND);
+    assert!(refused.endpoint.is_none());
+    assert!(lock(&w.sim.seen).offers.is_empty());
+    assert_eq!(w.leases(), 0);
+    assert!(!lock(&w.games).account_busy("alice").unwrap());
+    seed_character(&w.rig, "alice", "Iris");
+    assert_eq!(w.join("Arena", "", &seat(8)).reply.result, result::OK);
+}
+
+#[test]
+fn a_ticket_that_cannot_be_signed_cancels_the_offer_the_node_acknowledged() {
+    let w = world();
+    assert_eq!(w.create("Arena", "").result, result::OK);
+    let (arrived_tx, arrived) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    {
+        let mut script = lock(&w.sim.script);
+        script.arrived = Some(arrived_tx);
+        script.gate = Some(gate);
+    }
+    let games = w.games.clone();
+    let joining = thread::spawn(move || {
+        Access::Shared(&games)
+            .join(&hero(), &join_req("Arena", ""), true, true, &seat(7))
+            .unwrap()
+    });
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(10)), Ok("offer"));
+    // A new active key means the one the plan chose can no longer sign.
+    assert_ne!(w.rig.rotate_key(), w.key);
+    release.send(()).unwrap();
+    let refused = joining.join().unwrap();
+    assert_eq!(refused.reply.result, DOWN);
+    assert!(refused.endpoint.is_none());
+    assert_eq!(w.offered_lease(0).state, LeaseState::Released);
+    assert_eq!(w.leases(), 0);
+    assert!(!lock(&w.games).account_busy("alice").unwrap());
+}
+
+/// The node's `SeatOffer`, as it arrives on the test's own connection.
+fn next_offer(conn: &mut Conn) -> SeatOffer {
+    loop {
+        match conn.inbox.recv(Duration::from_secs(10)) {
+            Ok(Outbound::Offer {
+                frame: ControlFrame::SeatOffer(offer),
+                ..
+            }) => return offer,
+            Ok(_) => {}
+            Err(_) => panic!("the node was never offered a seat"),
+        }
+    }
+}
+
+fn open_for_hero(
+    rig: &Rig,
+    conn: &mut Conn,
+    node: &str,
+    name: &str,
+    local_id: u16,
+    max: i16,
+) -> i64 {
+    let hero = hero();
+    let spec = Spec {
+        name: name.into(),
+        password: None,
+        difficulty: 0,
+        flags: pack_flags(hero.flags, hero.edition, false),
+        level: 5,
+        level_difference: 5,
+        max_players: max,
+    };
+    let uid = reserve_for(rig, node, &spec);
+    conn.send(open_frame(&spec, uid, local_id));
+    uid
+}
+
+#[test]
+fn a_join_cannot_commit_to_a_game_that_took_over_its_handle() {
+    let (rig, _node, mut conn, games, _key) = lobby(Namespace::Native34);
+    let (_other, mut other_conn) = up(&rig, "node-b", 4, 0x12, 1);
+    let uid_a = open_for_hero(&rig, &mut conn, "node-a", "Arena", 1, 8);
+    lock(&games).tick().unwrap();
+    let handle = lock(&games).handle_of(uid_a).unwrap();
+    let joining = {
+        let games = games.clone();
+        thread::spawn(move || {
+            Access::Shared(&games)
+                .join(&hero(), &join_req("Arena", ""), true, true, &seat(7))
+                .unwrap()
+        })
+    };
+    let offer = next_offer(&mut conn);
+    // The node's population stream ends game A while its offer is out, and game B takes the freed handle.
+    let closed = wire::encode_close_game(1, 1);
+    conn.send(ControlFrame::Events {
+        events: vec![LinkEvent {
+            kind: 3,
+            payload: closed,
+        }],
+    });
+    let uid_b = open_for_hero(&rig, &mut other_conn, "node-b", "Other", 1, 8);
+    {
+        let mut guard = lock(&games);
+        guard.tick().unwrap();
+        assert_eq!(guard.handle_of(uid_b), Some(handle));
+        assert!(guard.handle_of(uid_a).is_none());
+    }
+    conn.send(ControlFrame::SeatOfferAck {
+        lease_id: offer.lease_id,
+        lease_epoch: offer.lease_epoch,
+        ok: true,
+    });
+    let refused = joining.join().unwrap();
+    assert_eq!(refused.reply.result, result::JOIN_NO_SUCH_GAME);
+    assert!(
+        refused.endpoint.is_none(),
+        "no ticket for a game that is gone"
     );
+    // Game B is untouched, and the orphaned offer is released.
+    let guard = lock(&games);
+    let game_b = &guard.games[&handle];
+    assert_eq!(game_b.link.as_ref().unwrap().local_id, 1);
+    assert_eq!(game_b.settings.game_name, "Other");
+    assert_eq!((game_b.pending.len(), game_b.held_seats()), (0, 0));
+    assert_eq!(game_b.link.as_ref().unwrap().attempt_owners().count(), 0);
+    assert!(!guard.owners().any(|who| who.account == "alice"));
+    drop(guard);
+    let lease = rig.lease(i64::try_from(offer.lease_id).unwrap());
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(
+        rig.link(|l| l.read(|s| s.live_leases_for(&["alice".to_owned()], &["iris".to_owned()])))
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn a_failed_retry_leaves_the_seat_an_earlier_ticket_holds() {
+    let w = world();
+    assert_eq!(w.create_sized("Solo", 1).result, result::OK);
+    assert_eq!(w.join("Solo", "", &seat(7)).reply.result, result::OK);
+    let first = w.offered_lease(0);
+    // A retry from another connection is refused by the grant, before it replaces anything.
+    assert_eq!(
+        w.join("Solo", "", &seat(8)).reply.result,
+        result::LOGON_FAILED
+    );
+    {
+        let guard = lock(&w.games);
+        let handle = guard.find("solo").unwrap();
+        let game = &guard.games[&handle];
+        assert_eq!((game.pending.len(), game.held_seats()), (1, 1));
+        assert_eq!(game.link.as_ref().unwrap().attempt_owners().count(), 0);
+        assert!(game.pending[0].0 == hero().identity());
+    }
+    assert_eq!(w.offered_lease(0).state, LeaseState::Offered);
+    assert_eq!(first.lease_id, w.offered_lease(0).lease_id);
+    // The slot is still the first ticket's: nobody else can take it.
+    let mut rival = hero();
+    rival.account = "bob".into();
+    rival.name = "Rival".into();
+    let full = Access::Shared(&w.games)
+        .join(&rival, &join_req("Solo", ""), true, true, &seat(9))
+        .unwrap();
+    assert_eq!(full.reply.result, result::JOIN_GAME_FULL);
+}
+
+#[test]
+fn a_reserved_seat_lasts_as_long_as_the_offer_it_was_granted_with() {
+    assert_eq!(RESERVATION_TTL, Duration::from_millis(OFFER_TTL_MS.into()));
+    assert!(RESERVATION_TTL < VOUCH_LIFETIME);
+    let w = world();
+    assert_eq!(w.create_sized("Solo", 1).result, result::OK);
+    let before = Instant::now();
+    assert_eq!(w.join("Solo", "", &seat(7)).reply.result, result::OK);
+    let after = Instant::now();
+    let handle = lock(&w.games).find("solo").unwrap();
+    let expires = lock(&w.games).games[&handle].pending[0].1.unwrap();
+    // The deadline is the grant's, never the vouch lifetime's.
+    assert!(expires > before + RESERVATION_TTL);
+    assert!(expires <= after + RESERVATION_TTL);
+    assert!(lock(&w.games).account_busy("alice").unwrap());
+    // When it lapses, the game's only seat and the account are both free again.
+    lock(&w.games)
+        .games
+        .get_mut(&handle)
+        .unwrap()
+        .pending
+        .iter_mut()
+        .for_each(|(_, expires)| *expires = Some(before));
+    let mut guard = lock(&w.games);
+    assert!(!guard.account_busy("alice").unwrap());
+    assert!(!guard.name_busy("Iris").unwrap());
+    assert!(!guard.games[&handle].full());
+}
+
+#[test]
+fn a_legacy_realm_joins_a_character_only_seat_with_a_signed_ticket() {
+    let (rig, node, conn, games, key) = lobby(Namespace::Legacy);
+    let sim = Sim::start(conn);
+    let mut legacy_hero = hero();
+    legacy_hero.edition = game_version::EXPANSION;
+    let created = Access::Shared(&games)
+        .create(&legacy_hero, &create_req("Arena", ""), None, true, true)
+        .unwrap();
+    assert_eq!(created.result, result::OK);
+    let joined = Access::Shared(&games)
+        .join(&legacy_hero, &join_req("Arena", ""), true, true, &seat(7))
+        .unwrap();
+    assert_eq!(joined.reply.result, result::OK);
+    let endpoint = joined.endpoint.expect("the 0xE4 precedes the answer");
+    assert_eq!(endpoint.ticket.len(), 280);
+    let context = VerifyContext::new(
+        d2_tickets::encode_node_id("node-a").unwrap(),
+        [0x11; 32],
+        3,
+        rig.incarnation(),
+        rig.hub.hub_unix_ms(),
+    );
+    let ticket = verify_ticket(&endpoint.ticket, &rig.verifier(), &context).unwrap();
+    assert_eq!(ticket.key_id(), key);
+    let body = ticket.body();
+    assert_eq!(body.edition, game_version::EXPANSION);
+    let lease = rig.lease(i64::try_from(body.lease_id).unwrap());
+    assert_eq!(lease.state, LeaseState::Offered);
+    assert!(!lease.requires_stash);
+    // The node is offered the character and revision the legacy realm keys hold, and no stash block.
+    let seen = lock(&sim.seen);
+    let [(offer, record)] = &seen.offers[..] else {
+        panic!("one seat offer")
+    };
+    assert!(!offer.requires_stash);
+    assert_eq!(offer.lease_id, body.lease_id);
+    assert_eq!(record.char_rev, 37);
+    assert_eq!(record.char_image, image(b"Iris", 5));
+    assert_eq!(
+        record.char_sha256,
+        crate::native::sha256::sha256(&record.char_image)
+    );
+    assert!(record.stash.is_none());
+    drop(seen);
+    let _ = node;
 }
 
 #[test]

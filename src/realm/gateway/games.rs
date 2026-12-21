@@ -199,8 +199,17 @@ impl Game {
         Ok(())
     }
 
+    /// Seats in play, reserved by a ticket, or still being offered to a joiner without a reservation yet.
+    fn held_seats(&self) -> usize {
+        let offering = self
+            .link
+            .as_ref()
+            .map_or(0, |link| link.unreserved_attempts(&self.pending));
+        usize::from(self.players) + self.pending.len() + offering
+    }
+
     fn full(&self) -> bool {
-        usize::from(self.players) + self.pending.len() >= usize::from(self.settings.max_players)
+        self.held_seats() >= usize::from(self.settings.max_players)
     }
 
     fn visible(&self, selected: &Selected) -> bool {
@@ -528,6 +537,7 @@ impl Games {
                     .iter()
                     .map(|member| &member.owner)
                     .chain(game.pending.iter().map(|(owner, _)| owner))
+                    .chain(game.link.iter().flat_map(LinkGame::attempt_owners))
             }))
             .chain(self.link_creating())
     }

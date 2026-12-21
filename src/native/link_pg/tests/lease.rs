@@ -8,8 +8,8 @@ use crate::native::link_pg::{
         admin::BindOutcome,
         identity_ref,
         lease::{
-            AbortOutcome, Busy, ClaimOutcome, EntOutcome, GrantOutcome, HbSeat, HbVerdict,
-            Heartbeat, KeyAckOutcome, TakeOutcome, Unavailable,
+            AbortOutcome, Busy, ClaimOutcome, EntOutcome, GrantOutcome, GrantReq, HbSeat,
+            HbVerdict, Heartbeat, KeyAckOutcome, TakeOutcome, Unavailable,
         },
     },
 };
@@ -748,6 +748,109 @@ fn entitlements_are_stored_for_live_seats_only<R: Rig>(rig: &mut R) {
     assert_eq!(kv(rig, "realmd:entitlements:alice"), Some(b"9".to_vec()));
 }
 
+fn cancel<R: Rig>(rig: &mut R, lease: &Lease) -> bool {
+    rig.link(|l| l.cancel_offer(lease.lease_id, lease.lease_epoch))
+        .unwrap()
+}
+
+fn cancel_offer_ends_only_the_exact_unclaimed_offer<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    // Inside the startup window: a cancelled offer was never claimed, so it leaves no hold behind.
+    let first = grant(rig, &grant_req("a", g, "alice", "Iris", 1));
+    let (id, epoch) = (first.lease_id, first.lease_epoch);
+    assert!(!rig.link(|l| l.cancel_offer(id, epoch + 1)).unwrap());
+    assert!(!rig.link(|l| l.cancel_offer(id + 99, epoch)).unwrap());
+    assert_eq!(lease(rig, id).state, LeaseState::Offered);
+    assert!(cancel(rig, &first));
+    let ended = lease(rig, id);
+    assert_eq!(
+        (ended.state, ended.end_reason),
+        (LeaseState::Released, Some(2))
+    );
+    for scope in [first.char_scope(), first.stash_scope_key()] {
+        let fence = rig.link(|l| l.read(|s| s.fence(&scope))).unwrap().unwrap();
+        assert_eq!(fence.holder_lease, None);
+        assert_eq!(fence.last_end_state, Some(EndState::Released));
+        assert!(fence.hold_until <= meta(rig).auth_watermark);
+    }
+    assert!(!cancel(rig, &first), "a second cancel changes nothing");
+    // The node can no longer claim what was cancelled.
+    assert_eq!(
+        rig.link(|l| l.claim(&s, id, epoch, &[1; 16], &ATTEMPT))
+            .unwrap(),
+        ClaimOutcome::Lost
+    );
+    // The scopes were free at once: a new offer needs no wait inside the startup window.
+    let second = grant(rig, &grant_req("a", g, "alice", "Iris", 2));
+    assert_eq!(second.state, LeaseState::Offered);
+    assert!(cancel(rig, &second));
+    // A superseded offer is another lease's business: its cancel is a no-op, and so is the successor's.
+    after_startup(rig);
+    let superseded = grant(rig, &grant_req("a", g, "alice", "Iris", 2));
+    let third = grant(rig, &grant_req("a", g, "alice", "Iris", 2));
+    assert_eq!(lease(rig, superseded.lease_id).state, LeaseState::Revoked);
+    assert!(!cancel(rig, &superseded));
+    assert_eq!(lease(rig, superseded.lease_id).state, LeaseState::Revoked);
+    assert!(
+        !rig.link(|l| l.cancel_offer(superseded.lease_id, third.lease_epoch))
+            .unwrap()
+    );
+    assert_eq!(lease(rig, third.lease_id).state, LeaseState::Offered);
+    // A claimed offer is the node's: cancelling it changes nothing, whether admitting or active.
+    let nonce = [2u8; 16];
+    rig.link(|l| l.claim(&s, third.lease_id, third.lease_epoch, &nonce, &ATTEMPT))
+        .unwrap();
+    assert!(!cancel(rig, &third));
+    assert_eq!(lease(rig, third.lease_id).state, LeaseState::Admitting);
+    rig.link(|l| l.take(&s, third.lease_id, third.lease_epoch, &ATTEMPT, &USER, 1))
+        .unwrap();
+    assert!(!cancel(rig, &third));
+    assert_eq!(lease(rig, third.lease_id).state, LeaseState::Active);
+    // An offer that already ran out is expired by its own path, not released.
+    let s = link_node(rig, "b", 2, 2, 2);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "bob", "Rex", 37, 2);
+    bind(rig, "bob");
+    let late = grant(rig, &grant_req("b", g, "bob", "Rex", 3));
+    rig.clock().advance(secs(31));
+    assert!(!cancel(rig, &late));
+    assert_eq!(lease(rig, late.lease_id).state, LeaseState::Offered);
+}
+
+fn a_character_only_grant_loads_the_character_without_the_stash<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    seed_character(rig, "alice", "Iris", 37, 2);
+    bind(rig, "alice");
+    let req = ready(
+        rig,
+        &GrantReq {
+            requires_stash: false,
+            ..grant_req("a", g, "alice", "Iris", 1)
+        },
+    );
+    let GrantOutcome::Granted { lease, load } = rig.link(|l| l.grant(&req)).unwrap() else {
+        panic!("grant refused")
+    };
+    assert!(!lease.requires_stash);
+    assert_eq!(
+        load,
+        crate::native::Reply::Array(vec![
+            crate::native::Reply::Bulk(b"37".to_vec()),
+            crate::native::Reply::Bulk(image(b"Iris", 5)),
+        ])
+    );
+    // The stash scope is still fenced: the character is the only thing the seat loads, not the only thing it guards.
+    let fence = rig
+        .link(|l| l.read(|s| s.fence(&lease.stash_scope_key())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fence.holder_lease, Some(lease.lease_id));
+}
+
 scenarios!(
     grants_are_exclusive_and_the_same_connection_supersedes,
     grant_validates_its_request_and_the_node,
@@ -764,4 +867,6 @@ scenarios!(
     taking_seats_get_the_hubs_state,
     seats_missing_from_two_heartbeats_are_revoked,
     entitlements_are_stored_for_live_seats_only,
+    cancel_offer_ends_only_the_exact_unclaimed_offer,
+    a_character_only_grant_loads_the_character_without_the_stash,
 );

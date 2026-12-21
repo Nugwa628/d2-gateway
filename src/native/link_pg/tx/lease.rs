@@ -1,4 +1,4 @@
-//! Seat lifecycle: T-GRANT, T-CLAIM, T-TAKE, T-ABORT, T-RENEW and T-ENT.
+//! Seat lifecycle: T-GRANT, T-CANCEL-OFFER, T-CLAIM, T-TAKE, T-ABORT, T-RENEW and T-ENT.
 
 use super::{
     Ctx, Local, Session, all_distinct, attached_after, attachment_ok, end_lease,
@@ -10,10 +10,18 @@ use crate::native::{
     sha256::sha256,
 };
 
-fn realm_keys(account: &str, character: &str, mode: &str) -> [Bytes; 4] {
-    [
-        format!("realmd:charver:{account}/{character}").into_bytes(),
-        format!("realmd:char:{account}:{character}").into_bytes(),
+/// The seat's load command: the character and stash pair, or the character alone when the lease has no stash.
+fn load_command(req: &GrantReq) -> Vec<Bytes> {
+    let (account, character, mode) = (&req.account, &req.character, &req.stash_mode);
+    let revision = format!("realmd:charver:{account}/{character}").into_bytes();
+    let image = format!("realmd:char:{account}:{character}").into_bytes();
+    if !req.requires_stash {
+        return vec![b"MGET".to_vec(), revision, image];
+    }
+    vec![
+        b"D2PAIR.LOAD1".to_vec(),
+        revision,
+        image,
         format!("realmd:stashver:{account}:{mode}").into_bytes(),
         format!("realmd:stash:{account}:{mode}").into_bytes(),
     ]
@@ -32,6 +40,7 @@ pub(crate) struct GrantReq {
     pub character: String,
     /// Stash mode suffix (`sc`, `hcl`, `e2:sc`, ...): fixes the stash scope for the lease.
     pub stash_mode: String,
+    /// A Native34 seat loads and saves the character with its stash; a legacy seat is character-only.
     pub requires_stash: bool,
     pub game_uid: i64,
     pub offer_conn: Option<i64>,
@@ -195,11 +204,29 @@ pub(crate) fn t_grant(
             return Err(TxError::Invalid("fence installation lost to a newer epoch"));
         }
     }
-    let [cv, character, sv, stash] = realm_keys(&req.account, &req.character, &req.stash_mode);
-    let load = s
-        .kv_read(&[b"D2PAIR.LOAD1".to_vec(), cv, character, sv, stash])?
-        .map_err(TxError::Invalid)?;
+    let load = s.kv_read(&load_command(req))?.map_err(TxError::Invalid)?;
     Ok(GrantOutcome::Granted { lease, load })
+}
+
+/// T-CANCEL-OFFER: the gateway gives up an offer the node never claimed. Only the exact live `offered`
+/// lease of that epoch ends, as released: it was never claimed, so no seat or save can exist and nothing is held back.
+pub(crate) fn t_cancel_offer(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    lease_id: i64,
+    lease_epoch: i64,
+) -> TxResult<bool> {
+    let Some(mut lease) = s.lease(lease_id)? else {
+        return Ok(false);
+    };
+    if lease.state != LeaseState::Offered
+        || lease.lease_epoch != lease_epoch
+        || !lease.live(ctx.now)
+    {
+        return Ok(false);
+    }
+    end_lease(s, ctx, &mut lease, EndState::Released)?;
+    Ok(true)
 }
 
 fn stash_scope_name(scope: &str) -> String {

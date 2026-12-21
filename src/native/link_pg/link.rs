@@ -119,6 +119,11 @@ impl Link<'_> {
         self.run(|s, c| lease::t_grant(s, c, req))
     }
 
+    /// Give up the exact `offered` lease of `lease_epoch`; `false` when it was claimed, superseded or already over.
+    pub(crate) fn cancel_offer(&mut self, lease_id: i64, lease_epoch: i64) -> TxResult<bool> {
+        self.run(|s, c| lease::t_cancel_offer(s, c, lease_id, lease_epoch))
+    }
+
     /// `KeysAck`: record that the session's node holds `key_id`, which T-GRANT then accepts.
     pub(crate) fn ack_key(&mut self, session: &Session, key_id: i16) -> TxResult<KeyAckOutcome> {
         self.run(|s, c| lease::t_ack_key(s, c, session, key_id))

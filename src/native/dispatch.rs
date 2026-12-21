@@ -42,21 +42,32 @@ fn pair_arity(op: &[u8]) -> Option<usize> {
     }
 }
 
-fn pair_request(op: &[u8], count: usize, namespace: Namespace) -> Result<bool> {
-    match pair_arity(op) {
-        None => Ok(false),
-        Some(n) if n == count && namespace == Namespace::Native34 => Ok(true),
-        Some(_) => Err("invalid pair command or namespace"),
+fn pair_request(prefix: &[Bytes], count: usize, namespace: Namespace) -> Result<bool> {
+    let Some(op) = prefix.first().map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    let Some(arity) = pair_arity(op) else {
+        return Ok(false);
+    };
+    if arity != count {
+        return Err("invalid pair command or namespace");
     }
+    if namespace == Namespace::Native34 {
+        return Ok(true);
+    }
+    if matches!(op, b"D2PAIR.SAVE2" | b"D2PAIR.SOJ2")
+        && prefix.get(10).is_none_or(|rev| rev.is_empty())
+    {
+        return Ok(true);
+    }
+    Err("invalid pair command or namespace")
 }
 
 // Zero-based positions in the full RESP array. All identifying fields precede
 // the images, so framing and direct engine calls can share the same check.
 // The combined sale puts its fifth key before the two save arguments.
 fn save_slots(prefix: &[Bytes], count: usize, namespace: Namespace) -> Result<Range<usize>> {
-    if let Some(op) = prefix.first()
-        && pair_request(op, count, namespace)?
-    {
+    if pair_request(prefix, count, namespace)? {
         if count == 5 || prefix.len() < 7 {
             return Ok(0..0);
         }
@@ -171,8 +182,15 @@ pub(super) fn keys(
     let [op, args @ ..] = cmd else {
         return Err("missing operation");
     };
-    if pair_request(op, cmd.len(), namespace)? {
-        let end = if op == b"D2PAIR.LOAD1" { 5 } else { 7 };
+    if pair_request(cmd, cmd.len(), namespace)? {
+        let end = if op == b"D2PAIR.LOAD1"
+            || (namespace == Namespace::Legacy
+                && matches!(op.as_slice(), b"D2PAIR.SAVE2" | b"D2PAIR.SOJ2"))
+        {
+            5
+        } else {
+            7
+        };
         return Ok(cmd[1..end].iter().chain(cmd.get(15)));
     }
     let declared = match op.as_slice() {
@@ -210,8 +228,8 @@ pub(super) fn apply(
     let [op, script, parts @ ..] = cmd else {
         return Err("missing key");
     };
-    if pair_request(op, cmd.len(), namespace)? {
-        return pair::apply(db, cmd);
+    if pair_request(cmd, cmd.len(), namespace)? {
+        return pair::apply_in(db, cmd, namespace);
     }
     if op != b"EVAL" {
         return commands::command(db, expiry, cmd, namespace);
@@ -392,6 +410,57 @@ mod tests {
         assert_eq!(image_bounds(&sale, 12, native), 32..33);
         assert_eq!(pair_arity(b"D2PAIR.SAVE2"), Some(15));
         assert_eq!(pair_arity(b"D2PAIR.SOJ2"), Some(19));
+    }
+
+    #[test]
+    fn legacy_stashless_v2_save_commits_without_touching_stash_keys() {
+        let legacy = Namespace::Legacy;
+        let orig = vec![0xaa; 64];
+        let next = vec![0xbb; 80];
+        let mut db = Db::new();
+        db.insert(
+            b"realmd:char:alice:Hero".to_vec(),
+            super::super::Value::Blob(orig.clone()),
+        );
+        db.insert(
+            b"realmd:charver:alice/Hero".to_vec(),
+            super::super::Value::Blob(b"1".to_vec()),
+        );
+        let digest = super::super::sha256::sha256(&orig).to_vec();
+        let cmd = vec![
+            b"D2PAIR.SAVE2".to_vec(),
+            b"realmd:char:alice:Hero".to_vec(),
+            b"realmd:charver:alice/Hero".to_vec(),
+            b"realmd:chars:alice".to_vec(),
+            b"realmd:dirty".to_vec(),
+            b"realmd:stash:alice:sc".to_vec(),
+            b"realmd:stashver:alice:sc".to_vec(),
+            b"1".to_vec(),
+            b"Hero".to_vec(),
+            b"alice/Hero".to_vec(),
+            Vec::new(),
+            next.clone(),
+            digest,
+            Vec::new(),
+            Vec::new(),
+        ];
+        // Keys omit stash slots on Legacy, while stashful SAVE2 is still refused.
+        assert!(keys(&cmd, legacy).unwrap().eq(&cmd[1..5]));
+        let reply = apply(&mut db, &mut Expiry::new(), &cmd, legacy).unwrap();
+        assert_eq!(
+            reply,
+            Reply::Array(vec![Reply::Bulk(b"2".to_vec()), Reply::Nil])
+        );
+        assert_eq!(
+            db.get(b"realmd:char:alice:Hero".as_slice()),
+            Some(&super::super::Value::Blob(next))
+        );
+        assert!(!db.contains_key(b"realmd:stash:alice:sc".as_slice()));
+        let mut with_stash = cmd;
+        with_stash[10] = b"0".to_vec();
+        with_stash[13] = vec![0xcc; 64];
+        assert!(keys(&with_stash, legacy).is_err());
+        assert!(apply(&mut db, &mut Expiry::new(), &with_stash, legacy).is_err());
     }
 
     #[test]

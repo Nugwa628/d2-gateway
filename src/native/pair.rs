@@ -187,7 +187,12 @@ fn load(db: &Db, cv: &[u8], character: &[u8], sv: &[u8], stash: &[u8]) -> Result
     ))
 }
 
+#[cfg(test)]
 pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
+    apply_in(db, cmd, Namespace::Native34)
+}
+
+pub(super) fn apply_in(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Result<Reply> {
     match cmd {
         [op, cv, character, sv, stash] if op == b"D2PAIR.LOAD1" => {
             return load(db, cv, character, sv, stash);
@@ -199,7 +204,7 @@ pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
             if (op == b"D2PAIR.SAVE2" && cmd.len() == 15)
                 || (op == b"D2PAIR.SOJ2" && cmd.len() == 19) =>
         {
-            return apply_v2(db, cmd);
+            return apply_v2(db, cmd, namespace);
         }
         _ => return Err("invalid pair command"),
     }
@@ -282,7 +287,7 @@ pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
 }
 
 // SAVE2/SOJ2 use the SAVE1 layout with SHA-256 baselines in slots 12 and 14; empty slot 10: character only.
-fn apply_v2(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
+fn apply_v2(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Result<Reply> {
     let owner = keys(&cmd[2], &cmd[1], &cmd[6], &cmd[5])?;
     if cmd[3] != [b"realmd:chars:".as_slice(), owner.account].concat()
         || cmd[4] != b"realmd:dirty"
@@ -292,11 +297,18 @@ fn apply_v2(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
         return Err(BAD_KEYS);
     }
     let next_char = successor(&cmd[7])?;
-    sized(&cmd[11])?;
-    if mode(&cmd[11], owner.name)? != owner.mode || cmd[12].len() != 32 {
+    if !namespace.save_lengths().contains(&cmd[11].len()) {
+        return Err("invalid pair image length");
+    }
+    if cmd[12].len() != 32
+        || (namespace == Namespace::Native34 && mode(&cmd[11], owner.name)? != owner.mode)
+    {
         return Err(BAD_KEYS);
     }
     let has_stash = !cmd[10].is_empty();
+    if has_stash && namespace != Namespace::Native34 {
+        return Err("invalid pair command or namespace");
+    }
     let next_stash = if has_stash {
         let next = successor(&cmd[10])?;
         sized(&cmd[13])?;
