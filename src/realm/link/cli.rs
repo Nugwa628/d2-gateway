@@ -99,33 +99,29 @@ fn edition_mask(value: &str) -> Result<u16> {
     }
 }
 
-/// `path` as an absolute, normalized path whose existing part has its symlinks resolved.
+/// `path` as an absolute path whose existing prefixes are canonicalized before any `..` traversal,
+/// matching POSIX lookup when a symlink points deeper in the tree (e.g. `/tmp/alias/..` where
+/// `/tmp/alias -> /data/journal/sub` resolves to `/data/journal`).
 fn resolved(path: &Path) -> io::Result<PathBuf> {
-    let mut normal = PathBuf::new();
+    let mut cur = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                normal.pop();
+                if let Ok(real) = fs::canonicalize(&cur) {
+                    cur = real;
+                }
+                cur.pop();
             }
-            other => normal.push(other),
+            other => {
+                cur.push(other);
+                if let Ok(real) = fs::canonicalize(&cur) {
+                    cur = real;
+                }
+            }
         }
     }
-    let mut missing = Vec::new();
-    let mut base = normal.as_path();
-    loop {
-        match fs::canonicalize(base) {
-            Ok(real) => return Ok(missing.iter().rev().fold(real, |dir, part| dir.join(part))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let (Some(name), Some(parent)) = (base.file_name(), base.parent()) else {
-                    return Err(error);
-                };
-                missing.push(name);
-                base = parent;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    Ok(cur)
 }
 
 /// The mirror is an independent copy: it never shares a directory with the journal it guards.
@@ -393,9 +389,16 @@ pub(super) fn settings(
     restore_generation: Option<i64>,
 ) -> Result<Settings> {
     check_independent(dir, mirror)?;
+    fs::create_dir_all(dir)?;
+    let opened_mirror = DirMirror::open(mirror)?;
+    if fs::canonicalize(dir)? == fs::canonicalize(mirror)? {
+        return Err(
+            "--link-journal-mirror must be a different directory from --link-journal-dir".into(),
+        );
+    }
     Ok(Settings {
         dir: dir.to_owned(),
-        mirror: Box::new(DirMirror::open(mirror)?),
+        mirror: Box::new(opened_mirror),
         clock: Box::new(SystemClock::new()),
         policy: Policy::REMOTE,
         restore_generation,

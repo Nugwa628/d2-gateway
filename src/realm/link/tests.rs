@@ -2317,6 +2317,117 @@ fn a_key_file_is_removed_only_when_its_record_is_certainly_absent() {
 }
 
 #[test]
+fn obsolete_generation_cannot_register_even_after_replacement_disconnects() {
+    let rig = Rig::new();
+    rig.enroll("fi-1", 3, 0x11);
+    let node = Node::new("fi-1", 0x11, 1);
+    // G commits T-HELLO and pauses before registration.
+    let mut slow = node.open(&rig);
+    let slow_hello = hello_of(&node, |_| ());
+    let Ok(admitted) = slow.handler.admit_hello(&slow_hello) else {
+        panic!("the hello is admitted")
+    };
+    let g = admitted.generation();
+    // G+1 commits, registers, and then disconnects before G resumes.
+    rig.secs(11);
+    let mut newer = Node::new("fi-1", 0x11, 2);
+    let (fast, w) = newer.connect(&rig);
+    assert_eq!(i64::try_from(w.gen_).unwrap(), g + 1);
+    drop(fast);
+    assert!(rig.hub.online_nodes().is_empty());
+    // Even with an empty live map, G is below the hub's generation high-water mark and must be refused.
+    assert_eq!(
+        slow.handler.activate(&slow_hello, admitted),
+        Flow::Close(Close::Lsup)
+    );
+    let out = slow.inbox.drain();
+    assert_eq!(refused(&frames(out.clone())).code, code(Close::Lsup));
+    assert!(!out.contains(&Outbound::Promote));
+    assert!(
+        frames(out)
+            .iter()
+            .all(|f| !matches!(f, ControlFrame::Welcome(_)))
+    );
+    assert!(slow.handler.live().is_none());
+    assert!(rig.hub.online_nodes().is_empty());
+}
+
+#[test]
+fn save_paused_awaiting_store_lock_cannot_commit_after_terminal_close() {
+    let rig = Rig::new();
+    let (node, conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let game = open_game(&rig, &node, 1);
+    let lease = seat(&rig, &node, game, "alice", "Iris", 1);
+    let bytes = group_bytes(
+        &rig,
+        game,
+        1,
+        [0; 16],
+        0xB1,
+        vec![wire_seat(&rig, &lease, 1, 9, false)],
+    );
+    let before = rig.dump();
+    let live = conn.live();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let link = rig.hub.link().clone();
+    // Hold the store lock so `on_save_group` enters, passes its initial `ended()` check, and blocks on the store lock.
+    let holder = std::thread::spawn(move || {
+        link.with_mem(|_, _| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+        .unwrap();
+    });
+    entered_rx.recv().unwrap();
+    let live_bg = Arc::clone(&live);
+    let bytes_bg = bytes.clone();
+    let saver = std::thread::spawn(move || live_bg.on_save_group(&bytes_bg));
+    // Give `saver` a moment to enter `on_save_group` and park on the store mutex, then trigger terminal LPRO.
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(live.on_bad_stream(), Flow::Continue);
+    assert_eq!(live.on_bad_stream(), Flow::Close(Close::Lpro));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(saver.join().unwrap(), Flow::Close(Close::Lpro));
+    assert_eq!(
+        rig.dump(),
+        before,
+        "a save awaiting the store lock must not commit after LPRO"
+    );
+    assert!(
+        frames(conn.inbox.drain())
+            .iter()
+            .all(|f| !matches!(f, ControlFrame::SaveReceipt(_)))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_then_parent_traversal_cannot_bypass_mirror_independence() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("journal");
+    let sub = journal.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let alias = root.path().join("alias");
+    symlink(&sub, &alias).unwrap();
+    // `/tmp/.../alias/..` resolves via symlink target `/.../journal/sub/..` to `/.../journal`.
+    let sneaky_mirror = alias.join("..");
+    assert!(
+        cli::settings(&journal, &sneaky_mirror, None).is_err(),
+        "symlink followed by `..` resolving to the journal dir must be rejected"
+    );
+    // A genuinely distinct sibling directory through a symlink is still accepted.
+    let other = root.path().join("other");
+    let other_sub = other.join("sub");
+    std::fs::create_dir_all(&other_sub).unwrap();
+    let other_alias = root.path().join("other_alias");
+    symlink(&other_sub, &other_alias).unwrap();
+    assert!(cli::settings(&journal, &other_alias.join(".."), None).is_ok());
+}
+
+#[test]
 fn close_codes_are_the_ascii_tags() {
     for (close, tag) in [
         (Close::Naut, b"NAUT"),

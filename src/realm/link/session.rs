@@ -457,11 +457,21 @@ impl LiveSession {
     }
 
     fn tx<T>(&self, body: impl FnOnce(&mut Link<'_>) -> TxResult<T>) -> TxResult<T> {
-        self.hub.link().with(body)
+        self.hub.link().with(|link| {
+            // Recheck terminal state inside the store-locked boundary so a frame or save
+            // that paused during decode or while waiting on the store lock cannot commit after close.
+            if self.outbox.terminal.closing().is_some() {
+                return Err(TxError::Invalid("link session closed"));
+            }
+            body(link)
+        })
     }
 
     /// A refused or failed transaction: a violation closes the link, a busy store only skips the reply.
     fn fail(&self, error: TxError) -> Flow {
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         match error {
             TxError::Refuse(refusal) => self.close(Close::of(refusal)),
             TxError::Busy(_) | TxError::SeqExhausted(_) => Flow::Continue,
@@ -823,13 +833,22 @@ impl LiveSession {
             Ok(row.is_some_and(|lease| lease.requires_stash))
         };
         let Ok((group, digest)) = WireGroup::decode_with_digest(bytes, requires_stash) else {
+            if let Some(ended) = self.ended() {
+                return ended;
+            }
             return self.on_bad_stream();
         };
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         let Ok(save) = convert::save_group(&group, digest, self.hub.config().soj) else {
             return self.close(Close::Lpro);
         };
         match self.tx(|l| l.save(&self.session, &save)) {
             Ok(outcome) => {
+                if let Some(ended) = self.ended() {
+                    return ended;
+                }
                 self.send(ControlFrame::SaveReceipt(convert::receipt(
                     group.group_id,
                     &outcome,
@@ -837,6 +856,9 @@ impl LiveSession {
                 Flow::Continue
             }
             Err(TxError::Busy(_)) => {
+                if let Some(ended) = self.ended() {
+                    return ended;
+                }
                 self.send(ControlFrame::SaveReceipt(convert::receipt(
                     group.group_id,
                     &crate::native::link_pg::tx::save::SaveOutcome::Busy,

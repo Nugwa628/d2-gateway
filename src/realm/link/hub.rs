@@ -304,12 +304,19 @@ impl Drop for IngestPermit {
     }
 }
 
+#[derive(Default)]
+struct LiveSessions {
+    active: BTreeMap<String, Arc<LiveSession>>,
+    /// Highest generation ever registered for each node in this hub's lifetime; never cleared on unregister.
+    highest_gen: BTreeMap<String, i64>,
+}
+
 struct Inner {
     link: LinkHandle,
     config: HubConfig,
     key_dir: Option<PathBuf>,
     keys: RwLock<Keys>,
-    live: Mutex<BTreeMap<String, Arc<LiveSession>>>,
+    live: Mutex<LiveSessions>,
     lobby: Mutex<VecDeque<LobbyEvent>>,
     waiters: Mutex<Waiters>,
     permits: Arc<Permits>,
@@ -361,13 +368,17 @@ impl LinkHub {
         self.0.allowlist.clone()
     }
 
-    /// The hub's authorization clock in Unix milliseconds: what `Welcome`, acks and tickets are stamped with.
-    pub(crate) fn hub_unix_ms(&self) -> u64 {
-        let now = self
-            .0
+    /// The hub's authorization clock in Unix microseconds, if the link store is reachable.
+    pub(crate) fn auth_now(&self) -> Option<crate::native::link_pg::model::Ts> {
+        self.0
             .link
             .with(|l| l.hub.auth_now().map_err(TxError::Store))
-            .map_or(0, |ts| ts.0);
+            .ok()
+    }
+
+    /// The hub's authorization clock in Unix milliseconds: what `Welcome`, acks and tickets are stamped with.
+    pub(crate) fn hub_unix_ms(&self) -> u64 {
+        let now = self.auth_now().map_or(0, |ts| ts.0);
         u64::try_from(now / 1000).unwrap_or(0)
     }
 
@@ -382,7 +393,11 @@ impl LinkHub {
     }
 
     pub(crate) fn online_nodes(&self) -> Vec<OnlineNode> {
-        lock(&self.0.live).values().map(|s| s.online()).collect()
+        lock(&self.0.live)
+            .active
+            .values()
+            .map(|s| s.online())
+            .collect()
     }
 
     pub(crate) fn online_node(&self, node_id: &str) -> Option<OnlineNode> {
@@ -403,7 +418,7 @@ impl LinkHub {
     }
 
     pub(super) fn session(&self, node_id: &str) -> Option<Arc<LiveSession>> {
-        lock(&self.0.live).get(node_id).cloned()
+        lock(&self.0.live).active.get(node_id).cloned()
     }
 
     pub(crate) fn open_games(&self) -> TxResult<Vec<Game>> {
@@ -492,7 +507,7 @@ impl LinkHub {
     #[cfg(test)]
     pub(crate) fn broadcast_keys_update(&self) {
         let keys = self.public_keys();
-        let sessions: Vec<_> = lock(&self.0.live).values().cloned().collect();
+        let sessions: Vec<_> = lock(&self.0.live).active.values().cloned().collect();
         for session in sessions {
             session.try_send(ControlFrame::KeysUpdate { keys: keys.clone() });
         }
@@ -511,14 +526,23 @@ impl LinkHub {
     ) -> Result<(), StaleGeneration> {
         let previous = {
             let mut sessions = lock(&self.0.live);
+            let node_id = live.node_id();
             if sessions
-                .get(live.node_id())
+                .active
+                .get(node_id)
                 .is_some_and(|current| current.generation() >= live.generation())
+                || sessions
+                    .highest_gen
+                    .get(node_id)
+                    .is_some_and(|&high| high >= live.generation())
             {
                 return Err(StaleGeneration);
             }
             activate();
-            sessions.insert(live.node_id().to_owned(), Arc::clone(live))
+            sessions
+                .highest_gen
+                .insert(node_id.to_owned(), live.generation());
+            sessions.active.insert(node_id.to_owned(), Arc::clone(live))
         };
         if let Some(previous) = previous {
             previous.supersede();
@@ -530,9 +554,9 @@ impl LinkHub {
     pub(super) fn unregister(&self, live: &LiveSession) {
         let removed = {
             let mut sessions = lock(&self.0.live);
-            match sessions.get(live.node_id()) {
+            match sessions.active.get(live.node_id()) {
                 Some(current) if std::ptr::eq(Arc::as_ptr(current), live) => {
-                    sessions.remove(live.node_id())
+                    sessions.active.remove(live.node_id())
                 }
                 _ => None,
             }

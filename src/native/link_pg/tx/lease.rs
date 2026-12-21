@@ -70,7 +70,12 @@ pub(crate) enum Busy {
 // The granted lease is returned by value, once per grant.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum GrantOutcome {
-    Granted { lease: Lease, load: Reply },
+    Granted {
+        lease: Lease,
+        load: Reply,
+        /// Predecessor `offered` lease IDs of the same connection revoked by this grant.
+        superseded: Vec<i64>,
+    },
     Busy(Busy),
     Unavailable(Unavailable),
 }
@@ -136,6 +141,7 @@ pub(crate) fn t_grant(
         std::slice::from_ref(&req.account),
         std::slice::from_ref(&character_key),
     )?;
+    let mut superseded_ids = Vec::new();
     for mut holder in holders {
         let dead = !holder.live(now);
         let superseded = req.offer_conn.is_some()
@@ -145,6 +151,7 @@ pub(crate) fn t_grant(
         if dead {
             end_lease(s, ctx, &mut holder, EndState::Expired)?;
         } else if superseded {
+            superseded_ids.push(holder.lease_id);
             end_lease(s, ctx, &mut holder, EndState::Revoked)?;
         }
     }
@@ -205,7 +212,11 @@ pub(crate) fn t_grant(
         }
     }
     let load = s.kv_read(&load_command(req))?.map_err(TxError::Invalid)?;
-    Ok(GrantOutcome::Granted { lease, load })
+    Ok(GrantOutcome::Granted {
+        lease,
+        load,
+        superseded: superseded_ids,
+    })
 }
 
 /// T-CANCEL-OFFER: the gateway gives up an offer the node never claimed. Only the exact live `offered`

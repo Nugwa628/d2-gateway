@@ -832,7 +832,7 @@ fn a_character_only_grant_loads_the_character_without_the_stash<R: Rig>(rig: &mu
             ..grant_req("a", g, "alice", "Iris", 1)
         },
     );
-    let GrantOutcome::Granted { lease, load } = rig.link(|l| l.grant(&req)).unwrap() else {
+    let GrantOutcome::Granted { lease, load, .. } = rig.link(|l| l.grant(&req)).unwrap() else {
         panic!("grant refused")
     };
     assert!(!lease.requires_stash);

@@ -115,6 +115,8 @@ pub(super) struct LinkGame {
     pub(super) local_id: u16,
     digest: Option<[u8; 32]>,
     attempts: Vec<Attempt>,
+    /// The durable offered `(lease_id, lease_epoch)` backing each reserved seat on this game.
+    reservations: Vec<(RealmIdentity, u64, u64)>,
 }
 
 /// A join in flight toward this game: its own slot, apart from the seat reservation an earlier ticket holds.
@@ -275,6 +277,7 @@ impl Meta {
                 local_id: self.local_id,
                 digest: self.digest,
                 attempts: Vec::new(),
+                reservations: Vec::new(),
             }),
         })
     }
@@ -725,13 +728,22 @@ impl Games {
         Ok(plan)
     }
 
-    /// Settle the attempt: the seat is reserved for the offer's lifetime, replacing the joiner's older reservation, only
-    /// while the very game that was offered still holds this attempt. Attempts live on their game, so a closed game, or
-    /// another one that took over its handle, never has it and the join is refused.
-    fn join_commit(&mut self, plan: &JoinPlan, minted: &Decision<Offered>) -> Decision<Joined> {
+    /// Settle the attempt: the seat is reserved for the offer's remaining authoritative lifetime,
+    /// replacing the joiner's older reservation only while the very game that was offered still holds
+    /// this attempt. If a same-connection retry superseded a predecessor lease before failing, that
+    /// superseded predecessor reservation is removed so no phantom reservation remains.
+    fn join_commit(
+        &mut self,
+        plan: &JoinPlan,
+        minted: &Result<Offered, MintFail>,
+    ) -> Decision<Joined> {
         let ticket = match minted {
             Ok(offered) => self.tick().map_err(|_| DOWN).map(|()| offered),
-            Err(code) => Err(*code),
+            Err(fail) => Err(fail.code),
+        };
+        let superseded = match minted {
+            Ok(offered) => offered.superseded.as_slice(),
+            Err(fail) => fail.superseded.as_slice(),
         };
         let settled = self
             .games
@@ -743,18 +755,52 @@ impl Games {
                     .retain(|attempt| attempt.reservation_id != plan.reservation_id);
                 link.attempts.len() != before
             });
+        // Any predecessor lease that T-GRANT already revoked is unusable even if the retry failed
+        // or the offer expired before delivery: clear its lobby reservation across all games.
+        if !superseded.is_empty() {
+            for game in self.games.values_mut() {
+                let Some(link) = game.link.as_mut() else {
+                    continue;
+                };
+                let mut cleared = Vec::new();
+                link.reservations.retain(|(owner, lease_id, _)| {
+                    let drop_it = i64::try_from(*lease_id)
+                        .ok()
+                        .is_some_and(|id| superseded.contains(&id));
+                    if drop_it {
+                        cleared.push(owner.clone());
+                    }
+                    !drop_it
+                });
+                if !cleared.is_empty() {
+                    game.pending.retain(|(owner, _)| !cleared.contains(owner));
+                }
+            }
+        }
         let offered = ticket?;
         if !settled {
             return Err(result::JOIN_NO_SUCH_GAME);
         }
+        // Derive the remaining lifetime from the authoritative lease deadline and hub clock;
+        // refuse an offer that already expired during load/ack/sign before delivery.
+        let now = plan.hub.auth_now().ok_or(DOWN)?;
+        let remaining_us = offered.expires_at.0.saturating_sub(now.0);
+        if remaining_us <= 0 {
+            return Err(DOWN);
+        }
+        let remaining =
+            Duration::from_micros(u64::try_from(remaining_us).unwrap_or(0)).min(RESERVATION_TTL);
         let game = self
             .games
             .get_mut(&plan.handle)
             .ok_or(result::JOIN_NO_SUCH_GAME)?;
-        game.reserve(
-            plan.owner.clone(),
-            Some(offered.granted_at + RESERVATION_TTL),
-        );
+        game.reserve(plan.owner.clone(), Some(Instant::now() + remaining));
+        if let Some(link) = game.link.as_mut() {
+            link.reservations
+                .retain(|(owner, _, _)| owner != &plan.owner);
+            link.reservations
+                .push((plan.owner.clone(), offered.lease_id, offered.lease_epoch));
+        }
         Ok(plan.answer(offered.ticket.clone()))
     }
 }
@@ -882,23 +928,42 @@ struct Offered {
     ticket: Vec<u8>,
     lease_id: u64,
     lease_epoch: u64,
-    /// When the grant committed: the offer cannot outlive this by more than its TTL.
-    granted_at: Instant,
+    /// Authoritative offer deadline from `T-GRANT` (hub authorization clock).
+    expires_at: crate::native::link_pg::model::Ts,
+    /// Predecessor `offered` lease IDs of the same connection revoked by `T-GRANT`.
+    superseded: Vec<i64>,
+}
+
+/// A failed mint attempt, carrying any predecessor lease IDs already revoked by `T-GRANT`.
+struct MintFail {
+    code: u32,
+    superseded: Vec<i64>,
+}
+
+impl MintFail {
+    fn pre_grant(code: u32) -> Self {
+        Self {
+            code,
+            superseded: Vec::new(),
+        }
+    }
 }
 
 impl JoinPlan {
     /// `T-GRANT`, the `SeatOffer` with its `D2SR`, then the signed ticket; no lock is held.
     /// Any failure after the grant cancels that exact offer, so a fresh connection need not wait out its expiry.
-    fn mint(&self, hero: &Selected, conn: Option<u64>) -> Decision<Offered> {
+    fn mint(&self, hero: &Selected, conn: Option<u64>) -> Result<Offered, MintFail> {
         let hub = &self.hub;
         // The generation and the acknowledged key are re-read: the link may have turned over since the plan.
-        let node = hub.online_node(&self.node.node_id).ok_or(DOWN)?;
+        let node = hub
+            .online_node(&self.node.node_id)
+            .ok_or_else(|| MintFail::pre_grant(DOWN))?;
         if hub.active_signing_key() != Some(self.key_id)
             || !node.acked_key_ids.contains(&self.key_id)
         {
-            return Err(DOWN);
+            return Err(MintFail::pre_grant(DOWN));
         }
-        let nonce = generate_nonce().map_err(|_| DOWN)?;
+        let nonce = generate_nonce().map_err(|_| MintFail::pre_grant(DOWN))?;
         let identity_ref = identity_ref_from_user_hash(&self.identity.user_hash);
         let request = GrantReq {
             node_id: node.node_id.clone(),
@@ -913,27 +978,36 @@ impl JoinPlan {
             ticket_nonce_hash: nonce_hash(&nonce).to_vec(),
             identity_ref,
         };
-        let (lease, load) = match hub.link().with(|l| l.grant(&request)) {
-            Ok(GrantOutcome::Granted { lease, load }) => (lease, load),
-            Ok(GrantOutcome::Busy(_)) => return Err(result::LOGON_FAILED),
+        let (lease, load, superseded) = match hub.link().with(|l| l.grant(&request)) {
+            Ok(GrantOutcome::Granted {
+                lease,
+                load,
+                superseded,
+            }) => (lease, load, superseded),
+            Ok(GrantOutcome::Busy(_)) => return Err(MintFail::pre_grant(result::LOGON_FAILED)),
             Ok(GrantOutcome::Unavailable(Unavailable::Game)) => {
-                return Err(result::JOIN_NO_SUCH_GAME);
+                return Err(MintFail::pre_grant(result::JOIN_NO_SUCH_GAME));
             }
             Ok(GrantOutcome::Unavailable(Unavailable::Request)) => {
-                return Err(result::CHAR_NOT_FOUND);
+                return Err(MintFail::pre_grant(result::CHAR_NOT_FOUND));
             }
-            Ok(GrantOutcome::Unavailable(_)) | Err(_) => return Err(DOWN),
+            Ok(GrantOutcome::Unavailable(_)) | Err(_) => return Err(MintFail::pre_grant(DOWN)),
         };
-        let granted_at = Instant::now();
         let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
-        self.offer_and_sign(hero, &node, &lease, &load, nonce, identity_ref)
-            .map(|ticket| Offered {
+        let expires_at = lease.expires_at;
+        match self.offer_and_sign(hero, &node, &lease, &load, nonce, identity_ref) {
+            Ok(ticket) => Ok(Offered {
                 ticket,
                 lease_id,
                 lease_epoch,
-                granted_at,
-            })
-            .inspect_err(|_| self.cancel(lease_id, lease_epoch))
+                expires_at,
+                superseded,
+            }),
+            Err(code) => {
+                self.cancel(lease_id, lease_epoch);
+                Err(MintFail { code, superseded })
+            }
+        }
     }
 
     fn offer_and_sign(

@@ -1160,6 +1160,106 @@ fn a_join_needs_a_quic_lobby_a_known_game_and_a_character_nobody_holds() {
 }
 
 #[test]
+fn a_failed_same_connection_retry_clears_its_superseded_predecessor_reservation() {
+    let w = world();
+    // Leave the real-time startup window so same-connection supersession commits cleanly.
+    w.rig.secs(130);
+    assert_eq!(w.create_sized("Solo", 1).result, result::OK);
+    // First JOIN on connection 7 reserves the game's only seat.
+    assert_eq!(w.join("Solo", "", &seat(7)).reply.result, result::OK);
+    // Retry on the SAME connection 7, but the node rejects the replacement SeatOffer.
+    // T-GRANT already revoked the predecessor lease, and cancel_offer releases the replacement.
+    lock(&w.sim.script).ack = false;
+    let retry = w.join("Solo", "", &seat(7));
+    assert_eq!(retry.reply.result, DOWN);
+    assert!(retry.endpoint.is_none());
+    lock(&w.sim.script).ack = true;
+    // The predecessor reservation must NOT remain as a phantom slot: a second player can now join.
+    assert!(!lock(&w.games).account_busy("alice").unwrap());
+    let mut rival = hero();
+    rival.account = "bob".into();
+    rival.name = "Rival".into();
+    seed_character(&w.rig, "bob", "Rival");
+    w.rig.link(|l| l.bind("bob", [0xbb; 32])).unwrap();
+    let rival_seat = Seat {
+        identity: Some(VerifiedIdentity {
+            user_hash: [0xbb; 32],
+            entitlements: 7,
+        }),
+        conn: Some(9),
+    };
+    let joined = Access::Shared(&w.games)
+        .join(&rival, &join_req("Solo", ""), true, true, &rival_seat)
+        .unwrap();
+    assert_eq!(joined.reply.result, result::OK);
+    assert!(joined.endpoint.is_some());
+}
+
+#[test]
+fn a_lobby_reservation_tracks_remaining_authoritative_offer_ttl_and_rejects_expired_offers() {
+    let w = world();
+    // Leave the real-time startup window so the Case 2 same-connection retry commits T-GRANT.
+    w.rig.secs(130);
+    assert_eq!(w.create_sized("Solo", 1).result, result::OK);
+
+    // Case 1: 12s elapse on the authoritative hub clock while the offer is in flight;
+    // the lobby reservation must receive only the remaining ~18s, not a fresh 30s.
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    {
+        let mut script = lock(&w.sim.script);
+        script.arrived = Some(arrived_tx);
+        script.gate = Some(gate_rx);
+    }
+    let games = Arc::clone(&w.games);
+    let joiner = thread::spawn(move || {
+        Access::Shared(&games)
+            .join(&hero(), &join_req("Solo", ""), true, true, &seat(7))
+            .unwrap()
+    });
+    assert_eq!(arrived_rx.recv_timeout(Duration::from_secs(5)), Ok("offer"));
+    w.rig.secs(12);
+    let before_commit = Instant::now();
+    gate_tx.send(()).unwrap();
+    let joined = joiner.join().unwrap();
+    let after_commit = Instant::now();
+    assert_eq!(joined.reply.result, result::OK);
+    let handle = lock(&w.games).find("solo").unwrap();
+    let expires = lock(&w.games).games[&handle].pending[0].1.unwrap();
+    assert!(
+        expires <= after_commit + Duration::from_secs(18),
+        "reservation must reflect remaining 18s authoritative TTL, not a fresh 30s"
+    );
+    assert!(
+        expires >= before_commit + Duration::from_secs(17),
+        "reservation should retain the remaining ~18s lifetime"
+    );
+
+    // Case 2: 31s elapse (> OFFER_TTL_MS) while a same-connection retry is in flight;
+    // the already-expired offer is refused before delivery and cancelled cleanly.
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    {
+        let mut script = lock(&w.sim.script);
+        script.arrived = Some(arrived_tx);
+        script.gate = Some(gate_rx);
+    }
+    let games = Arc::clone(&w.games);
+    let joiner = thread::spawn(move || {
+        Access::Shared(&games)
+            .join(&hero(), &join_req("Solo", ""), true, true, &seat(7))
+            .unwrap()
+    });
+    assert_eq!(arrived_rx.recv_timeout(Duration::from_secs(5)), Ok("offer"));
+    w.rig.secs(31);
+    gate_tx.send(()).unwrap();
+    let expired = joiner.join().unwrap();
+    assert_eq!(expired.reply.result, DOWN);
+    assert!(expired.endpoint.is_none());
+    assert!(!lock(&w.games).account_busy("alice").unwrap());
+}
+
+#[test]
 fn tickets_carry_the_hub_manifest_digest_and_incarnation() {
     let rig = Rig::with(crate::realm::link::HubConfig {
         expected_manifest: Some([0x5a; 32]),
