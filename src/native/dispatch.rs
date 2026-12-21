@@ -219,6 +219,7 @@ pub(super) fn apply(
     expiry: &mut Expiry,
     cmd: &[Bytes],
     namespace: Namespace,
+    expected_save_version: u32,
 ) -> Result<Reply> {
     for slot in save_slots(cmd, cmd.len(), namespace)? {
         if !image_bounds(cmd, slot, namespace).contains(&cmd[slot].len()) {
@@ -229,7 +230,7 @@ pub(super) fn apply(
         return Err("missing key");
     };
     if pair_request(cmd, cmd.len(), namespace)? {
-        return pair::apply_in(db, cmd, namespace);
+        return pair::apply_in(db, cmd, namespace, expected_save_version);
     }
     if op != b"EVAL" {
         return commands::command(db, expiry, cmd, namespace);
@@ -254,6 +255,7 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use crate::native::resp;
+    use d2_save::d2r::DEFAULT_VERSION;
     use std::io::{self, Write};
 
     fn frame(count: usize, prefix: &[Bytes]) -> Bytes {
@@ -329,7 +331,7 @@ mod tests {
                         cmd[slot].resize(invalid, 0);
                         let mut db = Db::new();
                         assert_eq!(
-                            apply(&mut db, &mut Expiry::new(), &cmd, namespace),
+                            apply(&mut db, &mut Expiry::new(), &cmd, namespace, DEFAULT_VERSION),
                             Err("invalid character save length")
                         );
                         assert!(db.is_empty());
@@ -446,7 +448,7 @@ mod tests {
         ];
         // Keys omit stash slots on Legacy, while stashful SAVE2 is still refused.
         assert!(keys(&cmd, legacy).unwrap().eq(&cmd[1..5]));
-        let reply = apply(&mut db, &mut Expiry::new(), &cmd, legacy).unwrap();
+        let reply = apply(&mut db, &mut Expiry::new(), &cmd, legacy, DEFAULT_VERSION).unwrap();
         assert_eq!(
             reply,
             Reply::Array(vec![Reply::Bulk(b"2".to_vec()), Reply::Nil])
@@ -460,7 +462,7 @@ mod tests {
         with_stash[10] = b"0".to_vec();
         with_stash[13] = vec![0xcc; 64];
         assert!(keys(&with_stash, legacy).is_err());
-        assert!(apply(&mut db, &mut Expiry::new(), &with_stash, legacy).is_err());
+        assert!(apply(&mut db, &mut Expiry::new(), &with_stash, legacy, DEFAULT_VERSION).is_err());
     }
 
     #[test]
@@ -484,7 +486,16 @@ mod tests {
         );
         for mut cmd in [load, save, sale] {
             assert!(keys(&cmd, Namespace::Legacy).is_err());
-            assert!(apply(&mut Db::new(), &mut Expiry::new(), &cmd, Namespace::Legacy).is_err());
+            assert!(
+                apply(
+                    &mut Db::new(),
+                    &mut Expiry::new(),
+                    &cmd,
+                    Namespace::Legacy,
+                    DEFAULT_VERSION
+                )
+                .is_err()
+            );
             assert!(keys(&cmd[..cmd.len() - 1], native).is_err());
             cmd.push(vec![]);
             assert!(keys(&cmd, native).is_err());
@@ -507,7 +518,7 @@ mod tests {
                     rejects_header(native, cmd.len(), &cmd[..slot], len);
                     cmd[slot].resize(len, 0);
                     assert_eq!(
-                        apply(&mut Db::new(), &mut Expiry::new(), &cmd, native),
+                        apply(&mut Db::new(), &mut Expiry::new(), &cmd, native, DEFAULT_VERSION),
                         Err("invalid character save length")
                     );
                     cmd[slot].resize(1, 0);
@@ -548,15 +559,15 @@ mod tests {
         ];
         assert!(keys(&cmd, Namespace::Legacy).unwrap().eq(&cmd[3..5]));
         cmd[1].push(b' ');
-        assert!(apply(&mut db, &mut expiry, &cmd, Namespace::Legacy).is_err());
+        assert!(apply(&mut db, &mut expiry, &cmd, Namespace::Legacy, DEFAULT_VERSION).is_err());
         assert!(db.is_empty());
         cmd[1].pop();
         assert_eq!(
-            apply(&mut db, &mut expiry, &cmd, Namespace::Legacy),
+            apply(&mut db, &mut expiry, &cmd, Namespace::Legacy, DEFAULT_VERSION),
             Ok(Reply::Int(1))
         );
         assert_eq!(
-            apply(&mut db, &mut expiry, &cmd, Namespace::Legacy),
+            apply(&mut db, &mut expiry, &cmd, Namespace::Legacy, DEFAULT_VERSION),
             Ok(Reply::Int(0))
         );
         for invalid in ["4", "-1", "9223372036854775808"] {

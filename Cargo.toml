@@ -14,8 +14,10 @@ bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a2
 ctrlc = { version = "=3.5.2", features = ["termination"] }
 d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["server"] }
 d2-link = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false }
 d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-tickets = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-transport = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 getrandom = "=0.4.3"

@@ -5,6 +5,8 @@ mod native34;
 #[cfg(test)]
 mod native34_tests;
 
+pub(super) use native34::FLAG_ROTW;
+
 use std::{
     io,
     time::{SystemTime, UNIX_EPOCH},
@@ -63,6 +65,7 @@ pub(in crate::realm) enum Profile<'a> {
         starter: Option<&'a Starter<'a>>,
         /// Supply the D2R encoder only when the realm supports class 7 end to end.
         encode_d2r: Option<Encoder>,
+        expected_save_version: u32,
     },
 }
 
@@ -233,28 +236,39 @@ pub(super) fn list(
 impl Profile<'_> {
     fn target_edition(self, request: &mc::CharCreate, rotw_allowed: bool) -> Option<u8> {
         use d2_save::d2r::game_version;
+        let expansion = request.flags & char_flags::EXPANSION != 0;
+        let rotw = request.flags & native34::FLAG_ROTW != 0;
         match self {
-            Self::Legacy => valid_class(request.character_class, request.flags).then_some(
-                if request.flags & char_flags::EXPANSION != 0 {
-                    game_version::EXPANSION
-                } else {
-                    game_version::CLASSIC
-                },
-            ),
-            Self::Native34 { encode_d2r, .. } => {
-                if request.flags & char_flags::EXPANSION == 0 {
-                    (request.character_class <= class::BARBARIAN).then_some(game_version::CLASSIC)
-                } else if rotw_allowed {
-                    (request.character_class <= class::ASSASSIN
-                        || (encode_d2r.is_some()
-                            && request.character_class == u32::from(native34::WARLOCK)))
-                    .then_some(game_version::WARLOCK)
-                } else {
-                    // Without ROTW_DLC, Warlock and RotW character creation are refused;
-                    // Expansion (edition 2) characters for classes 0..=6 remain allowed.
-                    (request.character_class <= class::ASSASSIN).then_some(game_version::EXPANSION)
-                }
+            Self::Legacy => {
+                (!rotw && valid_class(request.character_class, request.flags)).then_some(
+                    if expansion {
+                        game_version::EXPANSION
+                    } else {
+                        game_version::CLASSIC
+                    },
+                )
             }
+            Self::Native34 { encode_d2r, .. } => match (expansion, rotw) {
+                (false, false) => {
+                    (request.character_class <= class::BARBARIAN).then_some(game_version::CLASSIC)
+                }
+                (false, true) => None,
+                (true, true) => (rotw_allowed
+                    && (request.character_class <= class::ASSASSIN
+                        || (encode_d2r.is_some()
+                            && request.character_class == u32::from(native34::WARLOCK))))
+                .then_some(game_version::WARLOCK),
+                (true, false) => {
+                    if request.character_class == u32::from(native34::WARLOCK) {
+                        // Backwards compat for clients that send Warlock + EXPANSION without FLAG_ROTW.
+                        (rotw_allowed && encode_d2r.is_some()).then_some(game_version::WARLOCK)
+                    } else if request.character_class <= class::ASSASSIN {
+                        Some(game_version::EXPANSION)
+                    } else {
+                        None
+                    }
+                }
+            },
         }
     }
 
@@ -273,7 +287,7 @@ impl Profile<'_> {
                 };
                 let hero = self.read_character(&request.name, &image)?;
                 (u32::from(hero.summary.class) == request.character_class
-                    && hero.flags == request.flags
+                    && hero.flags == (request.flags & !native34::FLAG_ROTW)
                     && hero.edition == edition
                     && hero.level == 1
                     && hero.summary.title_progression() == 0
@@ -290,8 +304,9 @@ impl Profile<'_> {
             Self::Native34 {
                 inspect,
                 encode_d2r,
+                expected_save_version,
                 ..
-            } => native34::character(name, save, inspect, encode_d2r),
+            } => native34::character(name, save, inspect, encode_d2r, expected_save_version),
         }
     }
 
@@ -317,8 +332,12 @@ impl Profile<'_> {
                 result: result::CHAR_INVALID_NAME,
             });
         };
+        let allowed_flags = match self {
+            Self::Legacy => MODES,
+            Self::Native34 { .. } => MODES | native34::FLAG_ROTW,
+        };
         if !valid_identity(account.as_bytes(), request.name.as_bytes())
-            || request.flags & !MODES != 0
+            || request.flags & !allowed_flags != 0
         {
             return Ok(ms::CharCreate {
                 result: result::CHAR_INVALID_NAME,

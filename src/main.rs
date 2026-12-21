@@ -37,6 +37,7 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   3.4 capabilities: realm-terror-zones-v1 shared-stash-v1
   --server-exe PATH     Character service executable (required for 3.4 only)
   --data-dir PATH       Installed server data (required for 3.4 only)
+  --mods-dir PATH       Modular mods directory for 3.4 character service and save version (3.4 only)
   --no-rotw             Refuse Reign of the Warlock characters and games on a 3.4 realm
   --database PATH       Store accounts and saves in a local redb file
   --postgres            Store accounts and saves in PostgreSQL
@@ -207,6 +208,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     let mut profile = None;
     let mut server_exe = None;
     let mut data_dir = None;
+    let mut mods_dir = None;
     let mut rotw_enabled = true;
     let mut database = None;
     let mut db = DbArgs::default();
@@ -255,6 +257,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             "--profile" => set_once(&mut profile, value()?, flag)?,
             "--server-exe" => set_once(&mut server_exe, PathBuf::from(raw_value()?), flag)?,
             "--data-dir" => set_once(&mut data_dir, PathBuf::from(raw_value()?), flag)?,
+            "--mods-dir" => set_once(&mut mods_dir, PathBuf::from(raw_value()?), flag)?,
             "--no-rotw" => rotw_enabled = false,
             "--database" => set_once(&mut database, PathBuf::from(raw_value()?), flag)?,
             "--postgres" | "--db-host" | "--db-port" | "--db-user" | "--db-name"
@@ -310,14 +313,24 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
         _ => return Err("select exactly one of --database PATH or --postgres".into()),
     };
     let characters = match profile.as_deref().unwrap_or("1.14d") {
-        "1.14d" if server_exe.is_some() || data_dir.is_some() => {
-            return Err("--server-exe and --data-dir require --profile 3.4".into());
+        "1.14d" if server_exe.is_some() || data_dir.is_some() || mods_dir.is_some() => {
+            return Err("--server-exe, --data-dir and --mods-dir require --profile 3.4".into());
         }
         "1.14d" => None,
-        "3.4" => Some(Arc::new(gateway::characters::Provider::new(
-            server_exe.ok_or("--profile 3.4 requires --server-exe PATH")?,
-            data_dir.ok_or("--profile 3.4 requires --data-dir PATH")?,
-        ))),
+        "3.4" => {
+            let server_exe = server_exe.ok_or("--profile 3.4 requires --server-exe PATH")?;
+            let data_dir = data_dir.ok_or("--profile 3.4 requires --data-dir PATH")?;
+            let expected_save_version = match &mods_dir {
+                Some(dir) => gateway::characters::resolve_save_version(dir)?,
+                None => d2_save::d2r::DEFAULT_VERSION,
+            };
+            Some(Arc::new(gateway::characters::Provider::with_mods_dir(
+                server_exe,
+                data_dir,
+                mods_dir,
+                expected_save_version,
+            )))
+        }
         _ => return Err("--profile must be 1.14d or 3.4".into()),
     };
     let policy = if quic.only {
@@ -421,10 +434,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 interrupted.request_stop();
             })?;
             let service = match (&link, backend) {
-                (Some(link), Backend::Postgres(db)) => {
-                    native::start_link(config.store_addr, db, config.namespace(), link.settings()?)?
-                }
-                (_, backend) => native::start(config.store_addr, backend, config.namespace())?,
+                (Some(link), Backend::Postgres(db)) => native::start_link(
+                    config.store_addr,
+                    db,
+                    config.namespace(),
+                    config.expected_save_version(),
+                    link.settings()?,
+                )?,
+                (_, backend) => native::start(
+                    config.store_addr,
+                    backend,
+                    config.namespace(),
+                    config.expected_save_version(),
+                )?,
             };
             config.store_addr = service.address();
             config.claims = service.claims();
@@ -635,6 +657,8 @@ mod tests {
                 &["--data-dir", "data", "--server-exe", "d2-server"],
                 &["--profile", "1.14d", "--server-exe", "d2-server"],
                 &["--profile", "1.14d", "--data-dir", "data"],
+                &["--profile", "1.14d", "--mods-dir", "mods"],
+                &["--mods-dir", "mods"],
                 &["--profile", "3.4", "--server-exe", "", "--data-dir", "data"],
                 &[
                     "--profile",
@@ -643,9 +667,104 @@ mod tests {
                     "d2-server",
                     "--data-dir",
                 ],
+                &[
+                    "--profile",
+                    "3.4",
+                    "--server-exe",
+                    "d2-server",
+                    "--data-dir",
+                    "data",
+                    "--mods-dir",
+                ],
             ] {
                 assert!(args(bad).is_err(), "{bad:?}");
             }
+        }
+    }
+
+    #[test]
+    fn mods_dir_resolves_extended_and_vanilla_save_versions_and_refuses_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let vanilla_dir = dir.path().join("vanilla");
+        std::fs::create_dir(&vanilla_dir).unwrap();
+        let vanilla_str = vanilla_dir.to_str().unwrap();
+
+        let extended_dir = dir.path().join("extended");
+        std::fs::create_dir_all(extended_dir.join("ext-mod")).unwrap();
+        std::fs::write(
+            extended_dir.join("ext-mod/mod.toml"),
+            "id = \"ext-mod\"\nname = \"Ext Mod\"\nversion = \"1.0.0\"\ndata_profile = \"d2r34-extended\"\n",
+        )
+        .unwrap();
+        let extended_str = extended_dir.to_str().unwrap();
+
+        let conflict_dir = dir.path().join("conflict");
+        std::fs::create_dir_all(conflict_dir.join("a")).unwrap();
+        std::fs::create_dir_all(conflict_dir.join("b")).unwrap();
+        std::fs::write(
+            conflict_dir.join("a/mod.toml"),
+            "id = \"mod-a\"\nname = \"A\"\ndata_profile = \"d2r34-extended\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            conflict_dir.join("b/mod.toml"),
+            "id = \"mod-b\"\nname = \"B\"\ndata_profile = \"d2r34-vanilla\"\n",
+        )
+        .unwrap();
+        let conflict_str = conflict_dir.to_str().unwrap();
+
+        let missing_dir = dir.path().join("missing");
+        let missing_str = missing_dir.to_str().unwrap();
+
+        let file_path = dir.path().join("not-a-dir");
+        std::fs::write(&file_path, b"hi").unwrap();
+        let file_str = file_path.to_str().unwrap();
+
+        let base = [
+            "--database",
+            "realm.redb",
+            "--profile",
+            "3.4",
+            "--server-exe",
+            "d2-server",
+            "--data-dir",
+            "data",
+        ];
+
+        // No --mods-dir -> vanilla v105.
+        let Command::Serve { config, .. } = parse(&base).unwrap() else {
+            panic!("expected gateway config");
+        };
+        assert_eq!(config.expected_save_version(), d2_save::d2r::DEFAULT_VERSION);
+
+        // Empty --mods-dir -> vanilla v105.
+        let Command::Serve { config, .. } =
+            parse(&[&base[..], &["--mods-dir", vanilla_str]].concat()).unwrap()
+        else {
+            panic!("expected gateway config");
+        };
+        assert_eq!(config.expected_save_version(), d2_save::d2r::DEFAULT_VERSION);
+
+        // Extended mod -> EXTENDED_VERSION (0x5844_0069).
+        let Command::Serve { config, .. } =
+            parse(&[&base[..], &["--mods-dir", extended_str]].concat()).unwrap()
+        else {
+            panic!("expected gateway config");
+        };
+        assert_eq!(
+            config.expected_save_version(),
+            d2_save::d2r::EXTENDED_VERSION
+        );
+
+        // Refused: duplicate, missing dir, non-directory file, conflicting profiles, 1.14d.
+        for bad in [
+            [&base[..], &["--mods-dir", vanilla_str, "--mods-dir", extended_str]].concat(),
+            [&base[..], &["--mods-dir", missing_str]].concat(),
+            [&base[..], &["--mods-dir", file_str]].concat(),
+            [&base[..], &["--mods-dir", conflict_str]].concat(),
+            vec!["--database", "realm.redb", "--profile", "1.14d", "--mods-dir", vanilla_str],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
 

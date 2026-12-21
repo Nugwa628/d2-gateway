@@ -3,12 +3,13 @@ use crate::native::Namespace;
 use d2_bnet::statstring::parse_character;
 use d2_save::{
     char_stats::{BaseColumns, CharStat, SaveTables, StatColumns},
-    d2r::{D2rSave, game_version},
+    d2r::{DEFAULT_VERSION, D2rSave, EXTENDED_VERSION, game_version},
     layout::{
         d2r_head::{self as dh, HeaderLadder},
         d2r_item_lists::{DemonSection, ExpansionTail},
     },
 };
+use d2_tables::DataProfile;
 use std::net::SocketAddr;
 
 // Synthetic fixtures have no items or non-terminator stats. Never use these
@@ -23,6 +24,19 @@ impl SaveTables for Empty {
     }
 }
 
+struct EmptyExtended;
+impl SaveTables for EmptyExtended {
+    fn base(&self, _: [u8; 4]) -> Option<BaseColumns> {
+        None
+    }
+    fn stat(&self, _: u16) -> Option<StatColumns> {
+        None
+    }
+    fn data_profile(&self) -> DataProfile {
+        DataProfile::D2r34Extended
+    }
+}
+
 fn request(name: &str, class: u32) -> mc::CharCreate {
     mc::CharCreate {
         name: name.into(),
@@ -31,11 +45,15 @@ fn request(name: &str, class: u32) -> mc::CharCreate {
     }
 }
 
-fn fixture_with_edition(request: &mc::CharCreate, edition: u8) -> D2rSave {
+fn fixture_with_version_and_edition(
+    request: &mc::CharCreate,
+    version: u32,
+    edition: u8,
+) -> D2rSave {
     let mut save = D2rSave::default();
     let mut blank = [0; 403];
     blank[..4].copy_from_slice(&MAGIC);
-    blank[4..8].copy_from_slice(&105u32.to_le_bytes());
+    blank[4..8].copy_from_slice(&version.to_le_bytes());
     let h = &mut save.head.header;
     *h = dh::Header::read(&mut dh::Reader::new(&blank), &dh::Params {}).unwrap();
     let HeaderLadder::LadderV104(ladder) = &mut h.ladder else {
@@ -43,7 +61,7 @@ fn fixture_with_edition(request: &mc::CharCreate, edition: u8) -> D2rSave {
     };
     ladder.game_version = edition;
     h.class = request.character_class as u8;
-    h.status = (request.flags & !char_flags::EXPANSION) as u8;
+    h.status = (request.flags & !(char_flags::EXPANSION | native34::FLAG_ROTW)) as u8;
     h.stats = 16;
     h.skills = 30;
     h.level = 1;
@@ -73,7 +91,11 @@ fn fixture_with_edition(request: &mc::CharCreate, edition: u8) -> D2rSave {
         npc_intro: vec![vec![0; 8]; 3],
     };
     save.stats.stats.push(CharStat {
-        id: 511,
+        id: if version == EXTENDED_VERSION {
+            DataProfile::D2r34Extended.stat_id_terminator()
+        } else {
+            511
+        },
         ..Default::default()
     });
     save.skills.ranks = vec![0; 30];
@@ -89,6 +111,10 @@ fn fixture_with_edition(request: &mc::CharCreate, edition: u8) -> D2rSave {
     save
 }
 
+fn fixture_with_edition(request: &mc::CharCreate, edition: u8) -> D2rSave {
+    fixture_with_version_and_edition(request, DEFAULT_VERSION, edition)
+}
+
 fn fixture(request: &mc::CharCreate) -> D2rSave {
     fixture_with_edition(request, game_version::WARLOCK)
 }
@@ -99,8 +125,13 @@ fn factory(request: &mc::CharCreate, edition: u8, _: u32) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn inspect(bytes: &[u8]) -> Option<Inspected> {
-    let save = D2rSave::parse_native(bytes, &Empty).ok()?;
+fn factory_extended(request: &mc::CharCreate, edition: u8, _: u32) -> Option<Vec<u8>> {
+    fixture_with_version_and_edition(request, EXTENDED_VERSION, edition)
+        .encode_extended(&EmptyExtended)
+        .ok()
+}
+
+fn inspect_save(save: D2rSave) -> Option<Inspected> {
     let h = &save.head.header;
     let expansion = save.game_version() != game_version::CLASSIC;
     let acts = if expansion { 5 } else { 4 };
@@ -119,6 +150,14 @@ fn inspect(bytes: &[u8]) -> Option<Inspected> {
     })
 }
 
+fn inspect(bytes: &[u8]) -> Option<Inspected> {
+    inspect_save(D2rSave::parse_native(bytes, &Empty).ok()?)
+}
+
+fn inspect_extended(bytes: &[u8]) -> Option<Inspected> {
+    inspect_save(D2rSave::parse_extended(bytes, &EmptyExtended).ok()?)
+}
+
 // Stand-in for a class-aware encoder. Exercise the public decoder's documented
 // class + 1 field without requiring a newer protocol crate to run these tests.
 fn fixture_encoder(summary: &CharacterSummary, count: u16) -> WireResult<CBytes> {
@@ -134,6 +173,16 @@ fn native(encode_d2r: Option<Encoder>) -> Profile<'static> {
         inspect: &inspect,
         starter: Some(&factory),
         encode_d2r,
+        expected_save_version: DEFAULT_VERSION,
+    }
+}
+
+fn native_extended(encode_d2r: Option<Encoder>) -> Profile<'static> {
+    Profile::Native34 {
+        inspect: &inspect_extended,
+        starter: Some(&factory_extended),
+        encode_d2r,
+        expected_save_version: EXTENDED_VERSION,
     }
 }
 
@@ -203,6 +252,7 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
                 inspect: &inspect,
                 starter,
                 encode_d2r: Some(fixture_encoder),
+                expected_save_version: DEFAULT_VERSION,
             },
             &mut store,
             &req,
@@ -278,7 +328,7 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
         })
     };
     assert_eq!(
-        native34::character("River", &save, &unknown_act, None)
+        native34::character("River", &save, &unknown_act, None, DEFAULT_VERSION)
             .unwrap()
             .act,
         None
@@ -325,9 +375,12 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
             ..row.clone()
         },
     ] {
-        assert!(native34::character("River", &save, &|_| Some(invalid.clone()), None).is_none());
+        assert!(
+            native34::character("River", &save, &|_| Some(invalid.clone()), None, DEFAULT_VERSION)
+                .is_none()
+        );
     }
-    assert!(native34::character("River", &save, &|_| None, None).is_none());
+    assert!(native34::character("River", &save, &|_| None, None, DEFAULT_VERSION).is_none());
     let mut other = fixture(&req);
     let HeaderLadder::LadderV104(ladder) = &mut other.head.header.ladder else {
         panic!()
@@ -380,7 +433,7 @@ fn native_roster_checks_length_before_inspection() {
             Some(row.clone())
         };
         assert_eq!(
-            native34::character("River", &save, &inspect, None).is_some(),
+            native34::character("River", &save, &inspect, None, DEFAULT_VERSION).is_some(),
             len == 1_048_575
         );
         image = save.bytes;
@@ -518,17 +571,18 @@ fn native_charlist2_statstring_distinguishes_all_three_editions() -> io::Result<
     let rotw_req = mc::CharCreate {
         name: "RotwThree".into(),
         character_class: 1,
-        flags: char_flags::EXPANSION,
+        flags: char_flags::EXPANSION | native34::FLAG_ROTW,
     };
+    // An account WITH rotw_allowed=true can explicitly create all 3 editions.
     assert_eq!(
         profile
-            .create_with_entitlement(&mut store, "Owner", &classic_req, false)?
+            .create_with_entitlement(&mut store, "Owner", &classic_req, true)?
             .result,
         result::OK
     );
     assert_eq!(
         profile
-            .create_with_entitlement(&mut store, "Owner", &expansion_req, false)?
+            .create_with_entitlement(&mut store, "Owner", &expansion_req, true)?
             .result,
         result::OK
     );
@@ -555,5 +609,179 @@ fn native_charlist2_statstring_distinguishes_all_three_editions() -> io::Result<
     assert!(!s1.expansion() && (s1.flags & native34::FLAG_ROTW == 0));
     assert!(s2.expansion() && (s2.flags & native34::FLAG_ROTW == 0));
     assert!(s3.expansion() && (s3.flags & native34::FLAG_ROTW != 0));
+    Ok(())
+}
+
+#[test]
+fn native_charcreate_explicit_three_editions_with_and_without_rotw_entitlement() -> io::Result<()> {
+    let service = crate::native::test_service_for(Namespace::Native34);
+    let mut store = Store::for_namespace(service.address(), Namespace::Native34);
+    let with_d2r = native(Some(fixture_encoder));
+    let no_d2r = native(None);
+
+    let req = |class, flags| mc::CharCreate {
+        name: "Hero".into(),
+        character_class: class,
+        flags,
+    };
+
+    // Classic (!EXPANSION && !FLAG_ROTW): classes 0..=4 -> CLASSIC (1), 5..=7 -> None.
+    for rotw_allowed in [false, true] {
+        for class in 0..=4 {
+            assert_eq!(
+                with_d2r.target_edition(&req(class, 0), rotw_allowed),
+                Some(game_version::CLASSIC)
+            );
+        }
+        for class in 5..=7 {
+            assert_eq!(with_d2r.target_edition(&req(class, 0), rotw_allowed), None);
+        }
+        // Invalid combo: !EXPANSION && FLAG_ROTW is always refused.
+        for class in 0..=7 {
+            assert_eq!(
+                with_d2r.target_edition(&req(class, native34::FLAG_ROTW), rotw_allowed),
+                None
+            );
+        }
+    }
+
+    // Explicit Expansion (EXPANSION && !FLAG_ROTW): classes 0..=6 -> EXPANSION (2) even when rotw_allowed=true!
+    for rotw_allowed in [false, true] {
+        for class in 0..=6 {
+            assert_eq!(
+                with_d2r.target_edition(&req(class, char_flags::EXPANSION), rotw_allowed),
+                Some(game_version::EXPANSION)
+            );
+        }
+    }
+    // Backwards compat: Warlock (class 7) + EXPANSION without FLAG_ROTW -> WARLOCK when rotw_allowed && encode_d2r.
+    assert_eq!(
+        with_d2r.target_edition(&req(7, char_flags::EXPANSION), true),
+        Some(game_version::WARLOCK)
+    );
+    assert_eq!(
+        with_d2r.target_edition(&req(7, char_flags::EXPANSION), false),
+        None
+    );
+    assert_eq!(
+        no_d2r.target_edition(&req(7, char_flags::EXPANSION), true),
+        None
+    );
+
+    // Explicit RotW (EXPANSION && FLAG_ROTW): requires rotw_allowed, classes 0..=7 -> WARLOCK (class 7 needs encode_d2r).
+    let rotw_flags = char_flags::EXPANSION | native34::FLAG_ROTW;
+    for class in 0..=6 {
+        assert_eq!(
+            with_d2r.target_edition(&req(class, rotw_flags), true),
+            Some(game_version::WARLOCK)
+        );
+        assert_eq!(
+            no_d2r.target_edition(&req(class, rotw_flags), true),
+            Some(game_version::WARLOCK)
+        );
+        assert_eq!(
+            with_d2r.target_edition(&req(class, rotw_flags), false),
+            None
+        );
+    }
+    assert_eq!(
+        with_d2r.target_edition(&req(7, rotw_flags), true),
+        Some(game_version::WARLOCK)
+    );
+    assert_eq!(no_d2r.target_edition(&req(7, rotw_flags), true), None);
+    assert_eq!(with_d2r.target_edition(&req(7, rotw_flags), false), None);
+    assert_eq!(with_d2r.target_edition(&req(8, rotw_flags), true), None);
+
+    // Legacy realm always refuses FLAG_ROTW.
+    assert_eq!(Profile::Legacy.target_edition(&req(1, rotw_flags), true), None);
+    assert_eq!(
+        Profile::Legacy
+            .create_with_entitlement(&mut store, "Owner", &req(1, rotw_flags), true)?
+            .result,
+        result::CHAR_INVALID_NAME
+    );
+
+    // End-to-end creation with HC + Ladder + FLAG_ROTW stores hero without FLAG_ROTW in hero.flags
+    // and lists it with FLAG_ROTW on CHARLIST2.
+    let hc_rotw = mc::CharCreate {
+        name: "HcRotw".into(),
+        character_class: 1,
+        flags: char_flags::EXPANSION
+            | char_flags::HARDCORE
+            | char_flags::LADDER
+            | native34::FLAG_ROTW,
+    };
+    assert_eq!(
+        with_d2r
+            .create_with_entitlement(&mut store, "Owner", &hc_rotw, false)?
+            .result,
+        result::CHAR_INVALID_NAME
+    );
+    assert_eq!(
+        with_d2r
+            .create_with_entitlement(&mut store, "Owner", &hc_rotw, true)?
+            .result,
+        result::OK
+    );
+    let hero = with_d2r
+        .logon(&mut store, "Owner", &mc::CharLogon { name: "HcRotw".into() })?
+        .1
+        .unwrap();
+    assert_eq!(hero.edition, game_version::WARLOCK);
+    assert_eq!(
+        hero.flags,
+        char_flags::EXPANSION | char_flags::HARDCORE | char_flags::LADDER
+    );
+    assert_ne!(hero.summary.flags & native34::FLAG_ROTW, 0);
+    Ok(())
+}
+
+#[test]
+fn native_extended_save_version_accepts_extended_and_rejects_vanilla() -> io::Result<()> {
+    let service = crate::native::test_service_for(Namespace::Native34);
+    let mut store = Store::for_namespace(service.address(), Namespace::Native34);
+    let ext_profile = native_extended(Some(fixture_encoder));
+    let vanilla_profile = native(Some(fixture_encoder));
+
+    let req = mc::CharCreate {
+        name: "ExtHero".into(),
+        character_class: 1,
+        flags: char_flags::EXPANSION | char_flags::LADDER,
+    };
+    assert_eq!(
+        ext_profile
+            .create_with_entitlement(&mut store, "Owner", &req, true)?
+            .result,
+        result::OK
+    );
+
+    // Extended profile reads the extended save; vanilla profile refuses it.
+    let loaded = store.load_character(b"Owner", b"ExtHero")?.unwrap();
+    let hero = ext_profile.read_character("ExtHero", &loaded).unwrap();
+    assert_eq!(hero.edition, game_version::EXPANSION);
+    assert!(vanilla_profile.read_character("ExtHero", &loaded).is_none());
+
+    // Extended saves support levels up to 127 (e.g. level 120).
+    let mut high_level =
+        fixture_with_version_and_edition(&req, EXTENDED_VERSION, game_version::EXPANSION);
+    high_level.head.header.level = 120;
+    let high_bytes = high_level.encode_extended(&EmptyExtended).unwrap();
+    let high_save = LoadedCharacter {
+        bytes: high_bytes,
+        version: 2,
+    };
+    assert_eq!(
+        ext_profile.read_character("ExtHero", &high_save).unwrap().level,
+        120
+    );
+
+    // Vanilla v105 save is refused on the extended profile.
+    let v105_bytes = factory(&req, game_version::EXPANSION, 0).unwrap();
+    let v105_save = LoadedCharacter {
+        bytes: v105_bytes,
+        version: 3,
+    };
+    assert!(ext_profile.read_character("ExtHero", &v105_save).is_none());
+    assert!(vanilla_profile.read_character("ExtHero", &v105_save).is_some());
     Ok(())
 }

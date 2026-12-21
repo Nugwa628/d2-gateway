@@ -1,10 +1,13 @@
 use super::*;
-use d2_save::save_header::MAGIC;
+use d2_save::{
+    d2r::{DEFAULT_VERSION, EXTENDED_VERSION},
+    save_header::MAGIC,
+};
 
-fn image_for(edition: u8, flags: u16, level: u8) -> Bytes {
+fn image_for_version(version: u32, edition: u8, flags: u16, level: u8) -> Bytes {
     let mut blank = vec![0; 403 + 298 + 80 + 52];
     blank[..4].copy_from_slice(&MAGIC);
-    blank[4..8].copy_from_slice(&105u32.to_le_bytes());
+    blank[4..8].copy_from_slice(&version.to_le_bytes());
     blank[403..407].copy_from_slice(b"Woo!");
     blank[701..703].copy_from_slice(b"WS");
     blank[781..783].copy_from_slice(&[1, 119]);
@@ -20,6 +23,10 @@ fn image_for(edition: u8, flags: u16, level: u8) -> Bytes {
     head.header.size = head.encode().len() as u32;
     head.header.checksum = checksum(&head.encode());
     head.encode()
+}
+
+fn image_for(edition: u8, flags: u16, level: u8) -> Bytes {
+    image_for_version(DEFAULT_VERSION, edition, flags, level)
 }
 
 fn image(flags: u16, level: u8) -> Bytes {
@@ -171,13 +178,16 @@ fn rejects_aliases_malformed_images_and_bad_revisions_without_writes() {
         for (flags, suffix) in [(0, "sc"), (4, "hc"), (64, "scl"), (68, "hcl")] {
             let expected = format!("{prefix}{suffix}");
             assert_eq!(
-                mode(&image_for(edition, flags, 1), b"Iris").unwrap(),
+                mode(&image_for(edition, flags, 1), b"Iris", DEFAULT_VERSION).unwrap(),
                 expected.as_bytes()
             );
         }
     }
     for bad_edition in [0u8, 4] {
-        assert_eq!(mode(&image_for(bad_edition, 0, 1), b"Iris"), Err(BAD_IMAGE));
+        assert_eq!(
+            mode(&image_for(bad_edition, 0, 1), b"Iris", DEFAULT_VERSION),
+            Err(BAD_IMAGE)
+        );
     }
     let mut bad = cmd.clone();
     bad[11] = image(0, 8);
@@ -440,4 +450,63 @@ fn soj2_binds_the_sale_to_the_digest_checked_character() {
     other[16] = b"id:two".to_vec();
     assert_eq!(apply(&mut db, &other), Ok(Reply::Nil));
     assert_eq!(db, after);
+}
+
+#[test]
+fn extended_save_version_accepts_extended_and_rejects_cross_version() {
+    let flags = char_flags::HARDCORE | char_flags::LADDER;
+    for (edition, prefix) in [
+        (game_version::CLASSIC, "e1:"),
+        (game_version::EXPANSION, "e2:"),
+        (game_version::WARLOCK, ""),
+    ] {
+        let ext_img = image_for_version(EXTENDED_VERSION, edition, flags, 120);
+        let v105_img = image_for_version(DEFAULT_VERSION, edition, flags, 80);
+        assert_eq!(
+            mode(&ext_img, b"Iris", EXTENDED_VERSION).unwrap(),
+            format!("{prefix}hcl").as_bytes()
+        );
+        // Cross-version rejection in both directions.
+        assert_eq!(mode(&v105_img, b"Iris", EXTENDED_VERSION), Err(BAD_IMAGE));
+        assert_eq!(mode(&ext_img, b"Iris", DEFAULT_VERSION), Err(BAD_IMAGE));
+    }
+
+    let (mut db, mut cmd) = fixture();
+    let ext_before = image_for_version(EXTENDED_VERSION, game_version::EXPANSION, flags, 100);
+    let ext_after = image_for_version(EXTENDED_VERSION, game_version::EXPANSION, flags, 101);
+    cmd[5] = b"realmd:stash:alice:e2:hcl".to_vec();
+    cmd[6] = b"realmd:stashver:alice:e2:hcl".to_vec();
+    cmd[11] = ext_after.clone();
+    cmd[12] = ext_before.clone();
+    db.remove(b"realmd:stash:alice:hcl".as_slice());
+    db.remove(b"realmd:stashver:alice:hcl".as_slice());
+    db.insert(cmd[1].clone(), Value::Blob(ext_before.clone()));
+    db.insert(cmd[5].clone(), Value::Blob(cmd[14].clone()));
+    db.insert(cmd[6].clone(), Value::Blob(cmd[10].clone()));
+
+    // Extended realm accepts LOAD1, SAVE1, SAVE2, and SOJ2 for EXTENDED_VERSION images.
+    let load = load_cmd(&cmd);
+    assert!(apply_with_version(&mut db, &load, EXTENDED_VERSION).is_ok());
+    assert_eq!(apply(&mut db, &load), Err(BAD_IMAGE));
+
+    let cmd2 = v2(&cmd, b"D2PAIR.SAVE2");
+    assert_eq!(apply(&mut db.clone(), &cmd2), Err(BAD_IMAGE));
+    assert_eq!(
+        apply_with_version(&mut db, &cmd2, EXTENDED_VERSION),
+        saved()
+    );
+
+    // A v105 update on an extended realm is rejected without mutating the store.
+    let mut mixed = cmd2.clone();
+    mixed[7] = b"38".to_vec();
+    mixed[10] = b"3".to_vec();
+    mixed[11] = image_for_version(DEFAULT_VERSION, game_version::EXPANSION, flags, 80);
+    mixed[12] = sha256(&ext_after).to_vec();
+    mixed[14] = sha256(&cmd[13]).to_vec();
+    let before = db.clone();
+    assert_eq!(
+        apply_with_version(&mut db, &mixed, EXTENDED_VERSION),
+        Err(BAD_IMAGE)
+    );
+    assert_eq!(db, before);
 }

@@ -29,7 +29,7 @@ fn sized(bytes: &[u8]) -> Result<()> {
 
 // Use the same fixed head and envelope checks as the gateway starter inspector.
 // The server remains responsible for the table-dependent tail.
-fn mode(image: &[u8], name: &[u8]) -> Result<&'static [u8]> {
+fn mode(image: &[u8], name: &[u8], expected_save_version: u32) -> Result<&'static [u8]> {
     sized(image)?;
     let mut reader = Reader::new(image);
     let h = D2rHead::read(&mut reader, &Params {})
@@ -42,7 +42,7 @@ fn mode(image: &[u8], name: &[u8]) -> Result<&'static [u8]> {
         return Err(BAD_IMAGE);
     };
     let edition = ladder.game_version;
-    if h.version != 105
+    if h.version != expected_save_version
         || !matches!(
             edition,
             game_version::CLASSIC | game_version::EXPANSION | game_version::WARLOCK
@@ -168,13 +168,20 @@ fn read_stash<'a>(
     }
 }
 
-fn load(db: &Db, cv: &[u8], character: &[u8], sv: &[u8], stash: &[u8]) -> Result<Reply> {
+fn load(
+    db: &Db,
+    cv: &[u8],
+    character: &[u8],
+    sv: &[u8],
+    stash: &[u8],
+    expected_save_version: u32,
+) -> Result<Reply> {
     let owner = keys(cv, character, sv, stash)?;
     let Some(image) = blob(db, character)? else {
         // Deleted characters can retain a tombstone revision.
         return Ok(Reply::Array(vec![Reply::Nil; 4]));
     };
-    if mode(image, owner.name)? != owner.mode {
+    if mode(image, owner.name, expected_save_version)? != owner.mode {
         return Err(BAD_KEYS);
     }
     let version = blob(db, cv)?;
@@ -189,13 +196,27 @@ fn load(db: &Db, cv: &[u8], character: &[u8], sv: &[u8], stash: &[u8]) -> Result
 
 #[cfg(test)]
 pub(super) fn apply(db: &mut Db, cmd: &[Bytes]) -> Result<Reply> {
-    apply_in(db, cmd, Namespace::Native34)
+    apply_in(db, cmd, Namespace::Native34, d2_save::d2r::DEFAULT_VERSION)
 }
 
-pub(super) fn apply_in(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Result<Reply> {
+#[cfg(test)]
+pub(super) fn apply_with_version(
+    db: &mut Db,
+    cmd: &[Bytes],
+    expected_save_version: u32,
+) -> Result<Reply> {
+    apply_in(db, cmd, Namespace::Native34, expected_save_version)
+}
+
+pub(super) fn apply_in(
+    db: &mut Db,
+    cmd: &[Bytes],
+    namespace: Namespace,
+    expected_save_version: u32,
+) -> Result<Reply> {
     match cmd {
         [op, cv, character, sv, stash] if op == b"D2PAIR.LOAD1" => {
-            return load(db, cv, character, sv, stash);
+            return load(db, cv, character, sv, stash, expected_save_version);
         }
         [op, ..]
             if (op == b"D2PAIR.SAVE1" && cmd.len() == 15)
@@ -204,7 +225,7 @@ pub(super) fn apply_in(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Resu
             if (op == b"D2PAIR.SAVE2" && cmd.len() == 15)
                 || (op == b"D2PAIR.SOJ2" && cmd.len() == 19) =>
         {
-            return apply_v2(db, cmd, namespace);
+            return apply_v2(db, cmd, namespace, expected_save_version);
         }
         _ => return Err("invalid pair command"),
     }
@@ -227,7 +248,7 @@ pub(super) fn apply_in(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Resu
         sized(&cmd[14])?;
     }
     for image in &cmd[11..=12] {
-        if mode(image, owner.name)? != owner.mode {
+        if mode(image, owner.name, expected_save_version)? != owner.mode {
             return Err(BAD_KEYS);
         }
     }
@@ -287,7 +308,12 @@ pub(super) fn apply_in(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Resu
 }
 
 // SAVE2/SOJ2 use the SAVE1 layout with SHA-256 baselines in slots 12 and 14; empty slot 10: character only.
-fn apply_v2(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Result<Reply> {
+fn apply_v2(
+    db: &mut Db,
+    cmd: &[Bytes],
+    namespace: Namespace,
+    expected_save_version: u32,
+) -> Result<Reply> {
     let owner = keys(&cmd[2], &cmd[1], &cmd[6], &cmd[5])?;
     if cmd[3] != [b"realmd:chars:".as_slice(), owner.account].concat()
         || cmd[4] != b"realmd:dirty"
@@ -301,7 +327,8 @@ fn apply_v2(db: &mut Db, cmd: &[Bytes], namespace: Namespace) -> Result<Reply> {
         return Err("invalid pair image length");
     }
     if cmd[12].len() != 32
-        || (namespace == Namespace::Native34 && mode(&cmd[11], owner.name)? != owner.mode)
+        || (namespace == Namespace::Native34
+            && mode(&cmd[11], owner.name, expected_save_version)? != owner.mode)
     {
         return Err(BAD_KEYS);
     }

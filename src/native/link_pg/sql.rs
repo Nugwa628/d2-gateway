@@ -450,6 +450,7 @@ fn receipt_from(row: &Row) -> TxResult<Receipt> {
 pub(crate) struct PgStore<'a, 'b> {
     pub tx: &'a mut Transaction<'b>,
     pub namespace: Namespace,
+    pub expected_save_version: u32,
 }
 
 impl PgStore<'_, '_> {
@@ -483,12 +484,13 @@ impl PgStore<'_, '_> {
 
     fn run_kv(&mut self, cmd: &[Bytes]) -> TxResult<Result<Reply, &'static str>> {
         let namespace = self.namespace;
+        let expected_save_version = self.expected_save_version;
         let keys = match dispatch::keys(cmd, namespace) {
             Ok(keys) => keys.collect::<BTreeSet<_>>(),
             Err(error) => return Ok(Err(error)),
         };
         run_keys(self.tx, &keys, |db: &mut Db| {
-            dispatch::apply(db, &mut Expiry::new(), cmd, namespace)
+            dispatch::apply(db, &mut Expiry::new(), cmd, namespace, expected_save_version)
         })
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::InvalidData => TxError::Invalid("stored realm value is invalid"),

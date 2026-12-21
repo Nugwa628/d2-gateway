@@ -181,8 +181,12 @@ pub(crate) fn start(
     address: SocketAddr,
     backend: Backend,
     namespace: Namespace,
+    expected_save_version: u32,
 ) -> io::Result<listener::Service> {
-    listener::Service::start(address, Engine::open(backend, namespace)?)
+    listener::Service::start(
+        address,
+        Engine::open_with_save_version(backend, namespace, expected_save_version)?,
+    )
 }
 
 /// Start the store in `d2link` mode: hub lock, migration, journal recovery and the RESP fence.
@@ -192,9 +196,11 @@ pub(crate) fn start_link(
     address: SocketAddr,
     config: pg::Config,
     namespace: Namespace,
+    expected_save_version: u32,
     settings: link_pg::hub::Settings,
 ) -> io::Result<listener::Service> {
-    let mut engine = Engine::open(Backend::Postgres(config), namespace)?;
+    let mut engine =
+        Engine::open_with_save_version(Backend::Postgres(config), namespace, expected_save_version)?;
     engine.start_link(settings)?;
     listener::Service::start(address, engine)
 }
@@ -423,6 +429,7 @@ impl Storage {
 
 pub(crate) struct Engine {
     namespace: Namespace,
+    expected_save_version: u32,
     fencing: FencingMode,
     storage: Storage,
     temporary: Db,
@@ -433,17 +440,30 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
+    #[cfg(test)]
     fn open(backend: Backend, namespace: Namespace) -> io::Result<Self> {
+        Self::open_with_save_version(backend, namespace, d2_save::d2r::DEFAULT_VERSION)
+    }
+
+    fn open_with_save_version(
+        backend: Backend,
+        namespace: Namespace,
+        expected_save_version: u32,
+    ) -> io::Result<Self> {
         let storage = match backend {
             Backend::Local(path) => {
                 let (disk, records) = Disk::open(&path, namespace)?;
                 Storage::Local { disk, records }
             }
-            Backend::Postgres(config) => {
-                Storage::Postgres(Box::new(pg::Pg::open(config, namespace)?))
-            }
+            Backend::Postgres(config) => Storage::Postgres(Box::new(
+                pg::Pg::open_with_save_version(config, namespace, expected_save_version)?,
+            )),
         };
-        Ok(Self::new(storage, namespace))
+        Ok(Self::new_with_save_version(
+            storage,
+            namespace,
+            expected_save_version,
+        ))
     }
 
     #[cfg(test)]
@@ -451,9 +471,19 @@ impl Engine {
         Self::new(Storage::Memory(Db::new()), Namespace::Legacy)
     }
 
+    #[cfg(test)]
     fn new(storage: Storage, namespace: Namespace) -> Self {
+        Self::new_with_save_version(storage, namespace, d2_save::d2r::DEFAULT_VERSION)
+    }
+
+    fn new_with_save_version(
+        storage: Storage,
+        namespace: Namespace,
+        expected_save_version: u32,
+    ) -> Self {
         Self {
             namespace,
+            expected_save_version,
             fencing: FencingMode::Off,
             storage,
             temporary: Db::new(),
@@ -535,7 +565,13 @@ impl Engine {
                     expiry.insert(key.clone(), deadline);
                 }
             }
-            let reply = dispatch::apply(staged, &mut expiry, cmd, self.namespace)?;
+            let reply = dispatch::apply(
+                staged,
+                &mut expiry,
+                cmd,
+                self.namespace,
+                self.expected_save_version,
+            )?;
             if expiry.keys().any(|key| persistent(key)) {
                 return Err("persistent realm key cannot expire");
             }
@@ -819,6 +855,7 @@ mod tests {
             invalid_address,
             Backend::Local(path.clone()),
             Namespace::Legacy,
+            d2_save::d2r::DEFAULT_VERSION,
         ) else {
             panic!("unexpected listener");
         };
@@ -910,6 +947,7 @@ mod tests {
             ([127, 0, 0, 1], 0).into(),
             Backend::Postgres(fixture.config()),
             Namespace::Legacy,
+            d2_save::d2r::DEFAULT_VERSION,
         )
         .unwrap();
         let claims = service.claims();

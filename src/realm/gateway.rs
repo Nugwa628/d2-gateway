@@ -78,6 +78,13 @@ impl Config {
         }
     }
 
+    pub(crate) fn expected_save_version(&self) -> u32 {
+        self.characters.as_deref().map_or(
+            d2_save::d2r::DEFAULT_VERSION,
+            characters::Provider::expected_save_version,
+        )
+    }
+
     /// The IPv4 address the TCP realm ticket names.
     fn advertise_v4(&self) -> Option<Ipv4Addr> {
         self.advertise.iter().find_map(|ip| match ip {
@@ -261,6 +268,7 @@ impl Gateway {
                 inspect: &inspect,
                 starter: Some(&starter),
                 encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
+                expected_save_version: provider.expected_save_version(),
             }
         } else {
             roster::Profile::Legacy

@@ -8,6 +8,7 @@ use crate::native::{Db, Expiry, FenceToken, Namespace, Reply, dispatch};
 #[derive(Clone)]
 pub(crate) struct MemState {
     pub namespace: Namespace,
+    pub expected_save_version: u32,
     pub meta: Meta,
     pub ceilings: BTreeMap<Seq, i64>,
     pub last_values: BTreeMap<Seq, i64>,
@@ -30,6 +31,7 @@ impl MemState {
     pub(crate) fn new(namespace: Namespace, incarnation: Id16) -> Self {
         Self {
             namespace,
+            expected_save_version: d2_save::d2r::DEFAULT_VERSION,
             meta: Meta {
                 version: 1,
                 incarnation,
@@ -711,7 +713,13 @@ impl MemStore<'_> {
             }
         }
         let mut expiry = Expiry::new();
-        let reply = match dispatch::apply(&mut staged, &mut expiry, cmd, namespace) {
+        let reply = match dispatch::apply(
+            &mut staged,
+            &mut expiry,
+            cmd,
+            namespace,
+            self.state.expected_save_version,
+        ) {
             Ok(reply) => reply,
             Err(error) => return Ok(Err(error)),
         };

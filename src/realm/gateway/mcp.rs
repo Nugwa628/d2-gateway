@@ -732,6 +732,7 @@ mod tests {
             inspect: &|_| None,
             starter: None,
             encode_d2r: None,
+            expected_save_version: d2_save::d2r::DEFAULT_VERSION,
         };
         assert!(peer.send(eligibility(1)).is_err());
         peer.signed_in("Owner");
@@ -850,6 +851,7 @@ mod tests {
             inspect: &|_| None,
             starter: Some(&|_, _, _| None),
             encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
+            expected_save_version: d2_save::d2r::DEFAULT_VERSION,
         };
         peer.games = Mutex::new(games::Games::for_namespace(
             service.address(),

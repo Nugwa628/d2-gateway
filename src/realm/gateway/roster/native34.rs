@@ -3,25 +3,26 @@
 
 use super::*;
 use crate::native::Namespace;
+use crate::realm::gateway::characters::max_level_for_save_version;
 use d2_bnet::statstring::parse_character;
 use d2_save::{
     d2r::game_version,
     layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
 };
 
-const VERSION_34: u32 = 105;
 pub(super) const WARLOCK: u8 = 7;
-/// Native 3.4 statstring flag (bit 13 of the 14-bit `CharacterSummary.flags`) marking Reign of the
-/// Warlock (edition 3) characters on `CHARLIST2` so clients distinguish edition 2 (Expansion,
-/// `FLAG_EXPANSION` without `FLAG_ROTW`) from edition 3 (RotW, `FLAG_EXPANSION | FLAG_ROTW`)
-/// without altering 1.14d legacy realms.
-pub(super) const FLAG_ROTW: u16 = 0x2000;
+/// Native 3.4 flag (bit 13 of `CharCreate.flags` and the 14-bit `CharacterSummary.flags`) marking
+/// Reign of the Warlock (edition 3) characters on `CHARCREATE` and `CHARLIST2` so clients
+/// distinguish edition 2 (Expansion, `FLAG_EXPANSION` without `FLAG_ROTW`) from edition 3
+/// (RotW, `FLAG_EXPANSION | FLAG_ROTW`) without altering 1.14d legacy realms.
+pub(in crate::realm::gateway) const FLAG_ROTW: u16 = 0x2000;
 
 pub(super) fn character(
     name: &str,
     save: &LoadedCharacter,
     inspect: &Inspector<'_>,
     encode_d2r: Option<Encoder>,
+    expected_save_version: u32,
 ) -> Option<Character> {
     let bytes = &save.bytes;
     // The store's character length upper bound is exclusive. Apply it to
@@ -41,12 +42,13 @@ pub(super) fn character(
         game_version::WARLOCK => WARLOCK,
         _ => return None,
     };
-    if h.version != VERSION_34
+    let max_level = max_level_for_save_version(expected_save_version);
+    if h.version != expected_save_version
         || h.size as usize != bytes.len()
         || h.checksum != checksum(bytes)
         || h.class > max_class
         || (h.class == WARLOCK && encode_d2r.is_none())
-        || !(1..=99).contains(&h.level)
+        || !(1..=max_level).contains(&h.level)
         || !saved_name.eq_ignore_ascii_case(name.as_bytes())
         || padding.iter().any(|&byte| byte != 0)
     {

@@ -274,6 +274,7 @@ mod tests {
             address,
             Backend::Local(path.clone()),
             crate::native::Namespace::Legacy,
+            d2_save::d2r::DEFAULT_VERSION,
         )
         .unwrap();
         let claims = service.claims();
@@ -285,6 +286,7 @@ mod tests {
             address,
             Backend::Local(path),
             crate::native::Namespace::Legacy,
+            d2_save::d2r::DEFAULT_VERSION,
         )
         .unwrap();
         assert!(Claims::default().try_claim("alice").unwrap());

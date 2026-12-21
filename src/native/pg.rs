@@ -33,6 +33,7 @@ pub(crate) struct Config {
 pub(crate) struct Pg {
     client: Client,
     namespace: Namespace,
+    expected_save_version: u32,
     // PostgreSQL permits the same session to take a lock repeatedly. Track
     // the actual lock ID as well as its owner so even a collision fails closed.
     claims: BTreeMap<i64, String>,
@@ -169,6 +170,14 @@ fn bind_profile(tx: &mut Transaction<'_>, namespace: Namespace) -> io::Result<()
 
 impl Pg {
     pub(super) fn open(config: Config, namespace: Namespace) -> io::Result<Self> {
+        Self::open_with_save_version(config, namespace, d2_save::d2r::DEFAULT_VERSION)
+    }
+
+    pub(super) fn open_with_save_version(
+        config: Config,
+        namespace: Namespace,
+        expected_save_version: u32,
+    ) -> io::Result<Self> {
         let mut options = postgres::Config::new();
         options
             .host(&config.host)
@@ -193,6 +202,7 @@ impl Pg {
         Ok(Self {
             client,
             namespace,
+            expected_save_version,
             claims: BTreeMap::new(),
             hub: None,
         })
@@ -224,6 +234,7 @@ impl Pg {
             let mut store = PgStore {
                 tx: &mut tx,
                 namespace: self.namespace,
+                expected_save_version: self.expected_save_version,
             };
             store
                 .auth_tick(hub_now)
@@ -269,6 +280,7 @@ impl Pg {
         let mut backend = PgBackend {
             client: &mut self.client,
             namespace: self.namespace,
+            expected_save_version: self.expected_save_version,
         };
         self.hub = Some(Box::new(Hub::start(&mut backend, settings)?));
         Ok(())
@@ -292,6 +304,7 @@ impl Pg {
         let mut backend = PgBackend {
             client: &mut self.client,
             namespace: self.namespace,
+            expected_save_version: self.expected_save_version,
         };
         body(&mut link_pg::link::Link {
             hub,
@@ -421,6 +434,7 @@ fn finish(
 pub(super) struct PgBackend<'a> {
     pub client: &'a mut Client,
     pub namespace: Namespace,
+    pub expected_save_version: u32,
 }
 
 impl Backend for PgBackend<'_> {
@@ -433,6 +447,7 @@ impl Backend for PgBackend<'_> {
             let mut store = PgStore {
                 tx: &mut tx,
                 namespace: self.namespace,
+                expected_save_version: self.expected_save_version,
             };
             body(&mut store)
         };

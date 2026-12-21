@@ -759,3 +759,83 @@ scenarios!(
     damaged_soj_ledgers_are_rejected,
     character_only_seats_save_without_the_stash,
 );
+
+#[test]
+fn link_t_save_accepts_extended_save_version_and_rejects_cross_version() {
+    use d2_save::{
+        d2r::{EXTENDED_VERSION, game_version},
+        layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+        save_header::{MAGIC, checksum},
+    };
+
+    let ext_image = |name: &[u8], level: u8| -> Bytes {
+        let mut blank = vec![0; 403 + 298 + 80 + 52];
+        blank[..4].copy_from_slice(&MAGIC);
+        blank[4..8].copy_from_slice(&EXTENDED_VERSION.to_le_bytes());
+        blank[403..407].copy_from_slice(b"Woo!");
+        blank[701..703].copy_from_slice(b"WS");
+        blank[781..783].copy_from_slice(&[1, 119]);
+        let mut head = D2rHead::read(&mut Reader::new(&blank), &Params {}).unwrap();
+        let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
+            panic!()
+        };
+        ladder.game_version = game_version::WARLOCK;
+        head.header.preview_name[..name.len()].copy_from_slice(name);
+        head.header.status =
+            (d2_bnet::mcp_client::char_flags::HARDCORE | d2_bnet::mcp_client::char_flags::LADDER)
+                as u8;
+        head.header.level = level;
+        head.trailing = b"gf\0".to_vec();
+        head.header.size = head.encode().len() as u32;
+        head.header.checksum = checksum(&head.encode());
+        head.encode()
+    };
+
+    let mut rig = MemRig::new();
+    rig.backend.state.expected_save_version = EXTENDED_VERSION;
+    let s = link_node(&mut rig, "a", 1, 1, 1);
+    let g = open_game(&mut rig, &s, 1);
+    let initial = ext_image(b"Iris", 1);
+    rig.seed(
+        b"realmd:char:alice:Iris",
+        crate::native::Value::Blob(initial.clone()),
+    );
+    rig.seed(
+        b"realmd:charver:alice/Iris",
+        crate::native::Value::Blob(b"1".to_vec()),
+    );
+    rig.seed(
+        format!("realmd:stash:alice:{MODE}").as_bytes(),
+        crate::native::Value::Blob(stash_image(1)),
+    );
+    rig.seed(
+        format!("realmd:stashver:alice:{MODE}").as_bytes(),
+        crate::native::Value::Blob(b"2".to_vec()),
+    );
+    bind(&mut rig, "alice");
+    let lease = grant(&mut rig, &grant_req("a", g, "alice", "Iris", 1));
+    activate(&mut rig, &s, &lease, 1);
+    let inc = meta(&mut rig).incarnation;
+
+    // Extended image commits cleanly through T-SAVE -> D2PAIR.SAVE2.
+    let updated = ext_image(b"Iris", 120);
+    let mut seat = next_seat(&mut rig, &lease, 1, 120, false);
+    seat.base_char_rev = 1;
+    seat.base_char_sha256 = crate::native::sha256::sha256(&initial);
+    seat.char_image = updated.clone();
+    let one = group(g, 1, 1, ZERO_ID, 0xD1, inc, vec![seat]);
+    let receipts = committed(save_group(&mut rig, &s, &one));
+    assert_eq!((receipts[0].char_rev, receipts[0].stash_rev), (2, Some(3)));
+    assert_eq!(kv(&mut rig, "realmd:char:alice:Iris"), Some(updated.clone()));
+
+    // A vanilla v105 image on the same extended realm is rejected with RejectReason::Kv.
+    let mut bad_seat = next_seat(&mut rig, &lease, 2, 10, false);
+    bad_seat.base_char_rev = 2;
+    bad_seat.base_char_sha256 = crate::native::sha256::sha256(&updated);
+    bad_seat.char_image = image(b"Iris", 10);
+    let two = group(g, 1, 2, one.group_id, 0xD2, inc, vec![bad_seat]);
+    assert_eq!(
+        save_group(&mut rig, &s, &two),
+        SaveOutcome::Rejected(RejectReason::Kv)
+    );
+}
