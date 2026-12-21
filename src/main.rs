@@ -76,6 +76,9 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
                         (link mode)
   --edition-mask MASK   Editions the realm serves as 1 << (edition - 1), for example 0b011 or 3
                         (link mode; default 0b111, or 0b011 with --no-rotw)
+  --dev-menu-accounts LIST
+                        Comma-separated accounts allowed the dev menu in addition to the d2link store's
+                        list; repeatable; also read from D2_GATEWAY_DEV_MENU_ACCOUNTS (link mode)
   --restore-recovery    Start after a database restore (needs --restore-generation)
   --restore-generation N
                         Restore generation, above every earlier one (with --restore-recovery)
@@ -96,6 +99,10 @@ Admin commands (offline: stop the gateway first; each needs --postgres, the --db
   d2-gateway key stage --key-id N --ticket-key-dir PATH
   d2-gateway key activate|retire|emergency --key-id N
   d2-gateway account unbind --account NAME
+  d2-gateway dev-menu grant --account NAME [--note TEXT]
+  d2-gateway dev-menu revoke --account NAME
+  d2-gateway dev-menu list
+        (dev-menu changes take effect at each account's next join)
 
 Use a dedicated store and matching game hosts for each profile.
 Run the loopback store and game hosts on the same trusted machine. Use a private
@@ -263,7 +270,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             | "--ticket-key-dir"
             | "--manifest-sha256"
             | "--data-hash"
-            | "--edition-mask" => {
+            | "--edition-mask"
+            | "--dev-menu-accounts" => {
                 link.flag(flag, &mut raw_value)?;
             }
             "--store-bind" => {
@@ -370,6 +378,26 @@ fn stop_on_input_end(mut input: impl io::Read, stop: &StopHandle) {
     stop.request_stop();
 }
 
+const DEV_MENU_ACCOUNTS_ENV: &str = "D2_GATEWAY_DEV_MENU_ACCOUNTS";
+
+/// Adds the accounts of `D2_GATEWAY_DEV_MENU_ACCOUNTS` (comma-separated, as `--dev-menu-accounts`) to link mode's list.
+fn union_dev_menu_env(link: Option<&mut LinkServe>, value: Option<OsString>) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let value = value
+        .into_string()
+        .map_err(|_| format!("{DEV_MENU_ACCOUNTS_ENV} must be valid UTF-8"))?;
+    if value.split(',').all(|entry| entry.trim().is_empty()) {
+        return Ok(());
+    }
+    let link = link.ok_or_else(|| format!("{DEV_MENU_ACCOUNTS_ENV} requires --link-bind"))?;
+    let accounts = cli::parse_dev_menu_accounts_list(&value)
+        .map_err(|error| format!("{DEV_MENU_ACCOUNTS_ENV}: {error}"))?;
+    link.dev_menu_accounts.extend(accounts);
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     match parse_args(env::args_os().skip(1))? {
         Command::Help => println!("{HELP}"),
@@ -380,8 +408,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             stop,
             backend,
             exit_on_input_end,
-            link,
+            mut link,
         } => {
+            union_dev_menu_env(link.as_deref_mut(), env::var_os(DEV_MENU_ACCOUNTS_ENV))?;
             let interrupted = stop.clone();
             let mut stopping = false;
             ctrlc::set_handler(move || {
@@ -455,6 +484,86 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Command, Box<dyn Error>> {
         parse_args(args.iter().map(OsString::from))
+    }
+
+    fn serve_with(accounts: &[&str]) -> LinkServe {
+        LinkServe {
+            bind: "127.0.0.1:6114".parse().unwrap(),
+            journal_dir: "j".into(),
+            journal_mirror: "m".into(),
+            restore_generation: None,
+            ticket_key_dir: None,
+            manifest: [0; 32],
+            data_hash: None,
+            editions: 0b111,
+            dev_menu_accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn dev_menu_env_unions_into_link_mode_only() {
+        let env = |value: &str| Some(OsString::from(value));
+        let mut serve = serve_with(&["cli-one"]);
+        union_dev_menu_env(Some(&mut serve), None).unwrap();
+        union_dev_menu_env(Some(&mut serve), env("")).unwrap();
+        union_dev_menu_env(Some(&mut serve), env(" , ,")).unwrap();
+        assert_eq!(
+            serve.dev_menu_accounts,
+            serve_with(&["cli-one"]).dev_menu_accounts
+        );
+
+        union_dev_menu_env(Some(&mut serve), env(" DevOne , acct-two ,,cli-one")).unwrap();
+        assert_eq!(
+            serve.dev_menu_accounts,
+            serve_with(&["acct-two", "cli-one", "devone"]).dev_menu_accounts
+        );
+
+        let mut invalid = serve_with(&[]);
+        for bad in [
+            "bad name",
+            "a;b",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "ok,bad name",
+        ] {
+            assert!(
+                union_dev_menu_env(Some(&mut invalid), env(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(invalid.dev_menu_accounts.is_empty());
+
+        union_dev_menu_env(None, None).unwrap();
+        union_dev_menu_env(None, env("  ")).unwrap();
+        let error = union_dev_menu_env(None, env("devone")).unwrap_err();
+        assert_eq!(error, "D2_GATEWAY_DEV_MENU_ACCOUNTS requires --link-bind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_menu_env_rejects_invalid_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut serve = serve_with(&[]);
+        let bytes = OsString::from_vec(vec![0x64, 0xff]);
+        assert!(union_dev_menu_env(Some(&mut serve), Some(bytes)).is_err());
+    }
+
+    #[test]
+    fn dev_menu_accounts_flag_needs_link_mode() {
+        assert!(
+            parse(&["--database", "a", "--dev-menu-accounts", "devone"]).is_err(),
+            "no --link-bind"
+        );
+        assert!(
+            parse(&[
+                "--database",
+                "a",
+                "--dev-menu-accounts",
+                "bad name",
+                "--link-bind",
+                "127.0.0.1:6114"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

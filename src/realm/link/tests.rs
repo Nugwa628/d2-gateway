@@ -1266,6 +1266,7 @@ fn tickets_sign_only_with_the_active_key() {
         mod_manifest_sha256: [7; 32],
         incarnation: rig.incarnation(),
         identity_ref: [8; 16],
+        dev_menu: false,
     };
     let ticket = rig.hub.sign_ticket(key, &body).unwrap();
     assert_eq!(ticket.key_id(), key);
@@ -1515,6 +1516,166 @@ fn job_args(args: &[&str]) -> cli::AdminJob {
 }
 
 #[test]
+fn dev_menu_subcommands_parse_normalize_and_refuse_bad_input() {
+    assert!(cli::is_admin(Some(&"dev-menu".into())));
+    assert_eq!(
+        job_args(&[
+            "dev-menu",
+            "grant",
+            "--account",
+            " DevOne ",
+            "--note",
+            "ops"
+        ])
+        .cmd,
+        AdminCmd::DevMenuGrant {
+            account: "devone".into(),
+            note: Some("ops".into())
+        }
+    );
+    assert_eq!(
+        job_args(&["dev-menu", "grant", "--account", "acct-one"]).cmd,
+        AdminCmd::DevMenuGrant {
+            account: "acct-one".into(),
+            note: None
+        }
+    );
+    assert_eq!(
+        job_args(&[
+            "dev-menu",
+            "grant",
+            "--account",
+            "devone",
+            "--note",
+            "  padded  "
+        ])
+        .cmd,
+        AdminCmd::DevMenuGrant {
+            account: "devone".into(),
+            note: Some("padded".into())
+        }
+    );
+    assert_eq!(
+        job_args(&["dev-menu", "revoke", "--account", "DevOne"]).cmd,
+        AdminCmd::DevMenuRevoke {
+            account: "devone".into()
+        }
+    );
+    assert_eq!(job_args(&["dev-menu", "list"]).cmd, AdminCmd::DevMenuList);
+    let long_note = "n".repeat(201);
+    for bad in [
+        vec!["dev-menu", "grant"],
+        vec!["dev-menu", "revoke"],
+        vec!["dev-menu", "grant", "--account", "a b"],
+        vec!["dev-menu", "grant", "--account", "devone", "--note", ""],
+        vec!["dev-menu", "grant", "--account", "devone", "--note", "   "],
+        vec!["dev-menu", "grant", "--account", "devone", "--note", "a\tb"],
+        vec![
+            "dev-menu",
+            "grant",
+            "--account",
+            "devone",
+            "--note",
+            &long_note,
+        ],
+        vec!["dev-menu", "grant", "--account", "devone", "--bogus", "1"],
+        vec!["dev-menu", "revoke", "--account", "devone", "--note", "x"],
+        vec!["dev-menu", "list", "--account", "devone"],
+        vec!["dev-menu", "bounce"],
+        vec!["dev-menu"],
+    ] {
+        assert!(job(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn dev_menu_admin_execute_scopes_messages_to_database_and_warns_about_static_grants() {
+    let rig = Rig::new();
+
+    let empty = rig
+        .link(|link| cli::execute(link, &AdminCmd::DevMenuList))
+        .unwrap();
+    assert!(
+        empty.contains("database dev-menu allowlist")
+            && empty.contains("--dev-menu-accounts")
+            && empty.contains("D2_GATEWAY_DEV_MENU_ACCOUNTS"),
+        "unexpected empty list output: {empty}"
+    );
+
+    let added = rig
+        .link(|link| {
+            cli::execute(
+                link,
+                &AdminCmd::DevMenuGrant {
+                    account: "devone".into(),
+                    note: Some("ops".into()),
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        added,
+        "account devone granted on database dev-menu allowlist (added)"
+    );
+
+    let unchanged = rig
+        .link(|link| {
+            cli::execute(
+                link,
+                &AdminCmd::DevMenuGrant {
+                    account: "devone".into(),
+                    note: Some("ops".into()),
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        unchanged,
+        "account devone granted on database dev-menu allowlist (unchanged)"
+    );
+
+    let listed = rig
+        .link(|link| cli::execute(link, &AdminCmd::DevMenuList))
+        .unwrap();
+    assert!(listed.starts_with("devone\t"), "unexpected list: {listed}");
+    assert!(listed.ends_with("\tops"), "unexpected list: {listed}");
+
+    let revoked = rig
+        .link(|link| {
+            cli::execute(
+                link,
+                &AdminCmd::DevMenuRevoke {
+                    account: "devone".into(),
+                },
+            )
+        })
+        .unwrap();
+    assert!(
+        revoked.contains("removed from database dev-menu allowlist")
+            && revoked.contains("--dev-menu-accounts")
+            && revoked.contains("D2_GATEWAY_DEV_MENU_ACCOUNTS"),
+        "unexpected revoke output: {revoked}"
+    );
+
+    let absent = rig
+        .link(|link| {
+            cli::execute(
+                link,
+                &AdminCmd::DevMenuRevoke {
+                    account: "devone".into(),
+                },
+            )
+        })
+        .unwrap();
+    assert!(
+        absent.contains("not on the database dev-menu allowlist")
+            && absent.contains("--dev-menu-accounts")
+            && absent.contains("D2_GATEWAY_DEV_MENU_ACCOUNTS"),
+        "unexpected absent revoke output: {absent}"
+    );
+}
+
+#[test]
 fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
     let fp = "01".repeat(32);
     assert_eq!(
@@ -1678,6 +1839,7 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
         &["--manifest-sha256", MANIFEST],
         &["--data-hash", MANIFEST],
         &["--edition-mask", "3"],
+        &["--dev-menu-accounts", "devone"],
         &["--restore-recovery", "--restore-generation", "2"],
     ] {
         assert!(parse(orphan).is_err(), "{orphan:?}");
@@ -1884,6 +2046,65 @@ fn link_mode_needs_an_independent_mirror_and_defaults_to_the_empty_manifest() {
             bad,
         ]);
         assert!(rejected.is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn dev_menu_account_lists_skip_empty_entries_and_normalize() {
+    let parse = cli::parse_dev_menu_accounts_list;
+    assert_eq!(parse(" A , b ").unwrap(), ["a", "b"]);
+    assert_eq!(parse("a,,b,").unwrap(), ["a", "b"]);
+    assert!(parse("").unwrap().is_empty());
+    assert!(parse(" , ").unwrap().is_empty());
+    let long = "x".repeat(32);
+    for bad in ["bad name", long.as_str(), "a;b", "ok,bad name", "ok,é"] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse(&"x".repeat(31)).is_ok());
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn dev_menu_accounts_flag_is_repeatable_and_reaches_the_hub_config() {
+    let base = [
+        "--link-bind",
+        "127.0.0.1:6114",
+        "--link-journal-dir",
+        "j",
+        "--link-journal-mirror",
+        "m",
+        "--manifest-sha256",
+        MANIFEST,
+    ];
+    let with = |extra: &[&str]| {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        parse_link(&args, true)
+    };
+    assert!(with(&[]).unwrap().unwrap().dev_menu_accounts.is_empty());
+    let serve = with(&[
+        "--dev-menu-accounts",
+        " DevOne , acct-two ",
+        "--dev-menu-accounts",
+        "devone,,third",
+    ])
+    .unwrap()
+    .unwrap();
+    let expected: std::collections::BTreeSet<String> = ["acct-two", "devone", "third"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(serve.dev_menu_accounts, expected);
+    assert_eq!(serve.hub_config().dev_menu_accounts, expected);
+    assert!(
+        with(&["--dev-menu-accounts", ""])
+            .unwrap()
+            .unwrap()
+            .dev_menu_accounts
+            .is_empty()
+    );
+    for bad in ["bad name", "a;b", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        assert!(with(&["--dev-menu-accounts", bad]).is_err(), "{bad}");
     }
 }
 

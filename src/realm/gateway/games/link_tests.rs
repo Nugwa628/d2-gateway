@@ -108,7 +108,10 @@ struct World {
 
 /// One node up with its key acknowledged, one bound account with a seeded character, and a lobby following the hub.
 fn lobby(namespace: Namespace) -> (Rig, Node, Conn, Arc<Mutex<Games>>, u8) {
-    let rig = Rig::new();
+    lobby_on(Rig::new(), namespace)
+}
+
+fn lobby_on(rig: Rig, namespace: Namespace) -> (Rig, Node, Conn, Arc<Mutex<Games>>, u8) {
     // The link store speaks the namespace of the realm it fronts.
     rig.hub
         .link()
@@ -124,7 +127,11 @@ fn lobby(namespace: Namespace) -> (Rig, Node, Conn, Arc<Mutex<Games>>, u8) {
 }
 
 fn world() -> World {
-    let (rig, node, conn, games, key) = lobby(Namespace::Native34);
+    world_on(Rig::new())
+}
+
+fn world_on(rig: Rig) -> World {
+    let (rig, node, conn, games, key) = lobby_on(rig, Namespace::Native34);
     World {
         rig,
         node,
@@ -537,11 +544,23 @@ fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_di
         .unwrap();
     assert_eq!(empty_pw.reply.result, result::JOIN_WRONG_PASSWORD);
     let wrong_pw = Access::Shared(&w.games)
-        .join(&rival, &join_req("Arena", "swordfish "), true, true, &rival_seat)
+        .join(
+            &rival,
+            &join_req("Arena", "swordfish "),
+            true,
+            true,
+            &rival_seat,
+        )
         .unwrap();
     assert_eq!(wrong_pw.reply.result, result::JOIN_WRONG_PASSWORD);
     let right_pw = Access::Shared(&w.games)
-        .join(&rival, &join_req("Arena", "swordfish"), true, true, &rival_seat)
+        .join(
+            &rival,
+            &join_req("Arena", "swordfish"),
+            true,
+            true,
+            &rival_seat,
+        )
         .unwrap();
     assert_eq!(right_pw.reply.result, result::OK);
     // A second create of the same name is refused while the first exists.
@@ -1373,4 +1392,64 @@ fn tickets_carry_the_hub_manifest_digest_and_incarnation() {
     assert_eq!(rig.hub.manifest_digest(), [0x5a; 32]);
     assert_eq!(Rig::new().hub.manifest_digest(), empty_manifest_digest());
     assert_eq!(rig.hub.incarnation().unwrap(), rig.incarnation());
+}
+
+// ---- dev menu ticket flag -------------------------------------------------------------------------------------------
+
+/// The `dev_menu` bit of the verified ticket the join of "alice" minted.
+fn joined_dev_menu(w: &World) -> bool {
+    assert_eq!(w.create("Arena", "swordfish").result, result::OK);
+    let joined = w.join("Arena", "swordfish", &seat(7));
+    assert_eq!(joined.reply.result, result::OK);
+    let endpoint = joined.endpoint.expect("the 0xE4 precedes the answer");
+    let context = VerifyContext::new(
+        d2_tickets::encode_node_id("node-a").unwrap(),
+        [0x11; 32],
+        3,
+        w.rig.incarnation(),
+        w.rig.hub.hub_unix_ms(),
+    );
+    verify_ticket(&endpoint.ticket, &w.rig.verifier(), &context)
+        .unwrap()
+        .body()
+        .dev_menu
+}
+
+fn listed(accounts: &[&str]) -> Rig {
+    Rig::with(crate::realm::link::HubConfig {
+        dev_menu_accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_join_by_an_account_in_neither_list_mints_no_dev_menu_ticket() {
+    assert!(!joined_dev_menu(&world()));
+}
+
+#[test]
+fn a_store_granted_account_mints_a_dev_menu_ticket() {
+    let w = world();
+    w.rig.link(|l| l.dev_menu_grant("alice", None)).unwrap();
+    assert!(joined_dev_menu(&w));
+}
+
+#[test]
+fn an_account_on_the_static_list_mints_a_dev_menu_ticket() {
+    assert!(joined_dev_menu(&world_on(listed(&["alice"]))));
+}
+
+#[test]
+fn another_listed_account_does_not_widen_the_dev_menu() {
+    let w = world_on(listed(&["devone"]));
+    w.rig.link(|l| l.dev_menu_grant("acct-one", None)).unwrap();
+    assert!(!joined_dev_menu(&w));
+}
+
+#[test]
+fn a_revoked_account_mints_no_dev_menu_ticket() {
+    let w = world();
+    w.rig.link(|l| l.dev_menu_grant("alice", None)).unwrap();
+    assert!(w.rig.link(|l| l.dev_menu_revoke("alice")).unwrap());
+    assert!(!joined_dev_menu(&w));
 }

@@ -74,6 +74,12 @@ pub(crate) trait LinkStore {
     fn put_binding(&mut self, binding: &Binding) -> TxResult<()>;
     fn delete_binding(&mut self, account_key: &str) -> TxResult<bool>;
 
+    fn dev_menu_account(&mut self, account_key: &str) -> TxResult<Option<DevMenuAccount>>;
+    /// Ordered by `account_key`.
+    fn dev_menu_accounts(&mut self) -> TxResult<Vec<DevMenuAccount>>;
+    fn put_dev_menu_account(&mut self, row: &DevMenuAccount) -> TxResult<()>;
+    fn delete_dev_menu_account(&mut self, account_key: &str) -> TxResult<bool>;
+
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>>;
     fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()>;
     /// Has the node acknowledged holding this ticket key since its current boot began?

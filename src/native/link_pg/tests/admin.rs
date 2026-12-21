@@ -3,7 +3,11 @@
 use super::rig::*;
 use crate::native::link_pg::{
     model::*,
-    tx::{admin::BindOutcome, hello::HelloOutcome},
+    tx::{
+        admin::{BindOutcome, DevMenuGrant},
+        hello::HelloOutcome,
+        lease::GrantOutcome,
+    },
 };
 
 fn journal_len<R: Rig>(rig: &mut R) -> usize {
@@ -223,6 +227,100 @@ fn account_keys_are_canonical_or_refused<R: Rig>(rig: &mut R) {
     );
 }
 
+fn dev_menu_row<R: Rig>(rig: &mut R, account: &str) -> Option<DevMenuAccount> {
+    rig.link(|l| l.read(|s| s.dev_menu_account(account)))
+        .unwrap()
+}
+
+fn dev_menu_grants_and_revokes_are_idempotent<R: Rig>(rig: &mut R) {
+    let start = journal_len(rig);
+    assert_eq!(
+        rig.link(|l| l.dev_menu_grant("devone", None)).unwrap(),
+        DevMenuGrant::Added
+    );
+    assert_eq!(journal_len(rig), start + 2);
+    let added = dev_menu_row(rig, "devone").unwrap();
+    assert_eq!(added.note, None);
+    assert_eq!(
+        rig.link(|l| l.dev_menu_grant("devone", None)).unwrap(),
+        DevMenuGrant::Unchanged
+    );
+    assert_eq!(journal_len(rig), start + 2);
+    rig.clock().advance(secs(5));
+    assert_eq!(
+        rig.link(|l| l.dev_menu_grant("devone", Some("ops; qa")))
+            .unwrap(),
+        DevMenuGrant::Updated
+    );
+    assert_eq!(journal_len(rig), start + 4);
+    let updated = dev_menu_row(rig, "devone").unwrap();
+    assert_eq!(updated.note.as_deref(), Some("ops; qa"));
+    assert_eq!(updated.granted_at, added.granted_at);
+    assert!(updated.updated_at > added.updated_at);
+    assert_eq!(
+        rig.link(|l| l.dev_menu_grant("devone", Some("ops; qa")))
+            .unwrap(),
+        DevMenuGrant::Unchanged
+    );
+    assert_eq!(journal_len(rig), start + 4);
+    assert!(rig.link(|l| l.dev_menu_revoke("devone")).unwrap());
+    assert_eq!(journal_len(rig), start + 6);
+    assert!(!rig.link(|l| l.dev_menu_revoke("devone")).unwrap());
+    assert_eq!(journal_len(rig), start + 6);
+    assert!(dev_menu_row(rig, "devone").is_none());
+}
+
+fn dev_menu_rejects_bad_keys_and_notes_without_journaling<R: Rig>(rig: &mut R) {
+    let start = journal_len(rig);
+    for key in ["Dev", "", &"a".repeat(32), "a;b"] {
+        invalid(rig.link(|l| l.dev_menu_grant(key, None)));
+        invalid(rig.link(|l| l.dev_menu_revoke(key)));
+    }
+    for note in ["", "tab\there", "line\nbreak", &"n".repeat(201)] {
+        invalid(rig.link(|l| l.dev_menu_grant("devone", Some(note))));
+    }
+    assert_eq!(journal_len(rig), start);
+    assert!(rig.link(|l| l.dev_menu_list()).unwrap().is_empty());
+    let longest = "n".repeat(200);
+    assert_eq!(
+        rig.link(|l| l.dev_menu_grant(&"d".repeat(31), Some(&longest)))
+            .unwrap(),
+        DevMenuGrant::Added
+    );
+}
+
+fn dev_menu_list_is_sorted_by_account<R: Rig>(rig: &mut R) {
+    for account in ["devtwo", "acct-one", "devone"] {
+        rig.link(|l| l.dev_menu_grant(account, Some("n"))).unwrap();
+    }
+    let keys: Vec<String> = rig
+        .link(|l| l.dev_menu_list())
+        .unwrap()
+        .into_iter()
+        .map(|row| row.account_key)
+        .collect();
+    assert_eq!(keys, ["acct-one", "devone", "devtwo"]);
+}
+
+fn a_grant_reports_whether_the_account_is_on_the_dev_menu_list<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    for (account, name) in [("devone", "Dev"), ("acct-one", "Plain")] {
+        seed_character(rig, account, name, 37, 2);
+        bind(rig, account);
+    }
+    rig.link(|l| l.dev_menu_grant("devone", None)).unwrap();
+    let mut flags = Vec::new();
+    for (conn, account, name) in [(1, "devone", "Dev"), (2, "acct-one", "Plain")] {
+        let req = ready(rig, &grant_req("a", g, account, name, conn));
+        match rig.link(|l| l.grant(&req)).unwrap() {
+            GrantOutcome::Granted { dev_menu, .. } => flags.push(dev_menu),
+            other => panic!("grant failed: {other:?}"),
+        }
+    }
+    assert_eq!(flags, [true, false]);
+}
+
 scenarios!(
     enrollment_is_validated_before_anything_is_journaled,
     rekey_accepts_both_keys_until_it_is_finished,
@@ -230,4 +328,8 @@ scenarios!(
     the_key_lifecycle_only_moves_forward,
     bindings_are_journaled_once,
     account_keys_are_canonical_or_refused,
+    dev_menu_grants_and_revokes_are_idempotent,
+    dev_menu_rejects_bad_keys_and_notes_without_journaling,
+    dev_menu_list_is_sorted_by_account,
+    a_grant_reports_whether_the_account_is_on_the_dev_menu_list,
 );

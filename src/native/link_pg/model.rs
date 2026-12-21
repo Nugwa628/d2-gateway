@@ -387,6 +387,19 @@ pub(crate) struct Binding {
     pub bound_via: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevMenuAccount {
+    pub account_key: String,
+    pub note: Option<String>,
+    pub granted_at: Ts,
+    pub updated_at: Ts,
+}
+
+/// Matches the `dev_menu_accounts.note` CHECK plus the no-control-character rule.
+pub(crate) fn dev_menu_note_ok(note: &str) -> bool {
+    (1..=200).contains(&note.chars().count()) && !note.chars().any(char::is_control)
+}
+
 /// Why a link request is refused. The hub maps these to the wire tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {

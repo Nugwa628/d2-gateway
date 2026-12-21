@@ -20,6 +20,7 @@ pub(crate) struct MemState {
     pub groups: BTreeMap<Id16, Group>,
     pub receipts: BTreeMap<(Id16, i64), Receipt>,
     pub bindings: BTreeMap<String, Binding>,
+    pub dev_menu: BTreeMap<String, DevMenuAccount>,
     pub keys: BTreeMap<i16, TicketKey>,
     pub key_acks: BTreeMap<(String, i16), Ts>,
     pub db: Db,
@@ -50,6 +51,7 @@ impl MemState {
             groups: BTreeMap::new(),
             receipts: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            dev_menu: BTreeMap::new(),
             keys: BTreeMap::new(),
             key_acks: BTreeMap::new(),
             db: Db::new(),
@@ -554,6 +556,25 @@ impl LinkStore for MemStore<'_> {
 
     fn delete_binding(&mut self, account_key: &str) -> TxResult<bool> {
         Ok(self.state.bindings.remove(account_key).is_some())
+    }
+
+    fn dev_menu_account(&mut self, account_key: &str) -> TxResult<Option<DevMenuAccount>> {
+        Ok(self.state.dev_menu.get(account_key).cloned())
+    }
+
+    fn dev_menu_accounts(&mut self) -> TxResult<Vec<DevMenuAccount>> {
+        Ok(self.state.dev_menu.values().cloned().collect())
+    }
+
+    fn put_dev_menu_account(&mut self, row: &DevMenuAccount) -> TxResult<()> {
+        self.state
+            .dev_menu
+            .insert(row.account_key.clone(), row.clone());
+        Ok(())
+    }
+
+    fn delete_dev_menu_account(&mut self, account_key: &str) -> TxResult<bool> {
+        Ok(self.state.dev_menu.remove(account_key).is_some())
     }
 
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>> {

@@ -89,6 +89,13 @@ CREATE TABLE IF NOT EXISTS d2link.account_bindings (
   bound_via text NOT NULL CHECK (bound_via IN ('gateway_login', 'support', 'tofu_node'))
 );
 
+CREATE TABLE IF NOT EXISTS d2link.dev_menu_accounts (
+  account_key text PRIMARY KEY CHECK (account_key ~ '^[a-z0-9_-]{1,31}$'),
+  note text CHECK (note IS NULL OR (char_length(note) BETWEEN 1 AND 200 AND note !~ '[[:cntrl:]]')),
+  granted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
 CREATE TABLE IF NOT EXISTS d2link.games (
   game_uid bigint PRIMARY KEY,
   node_id text NOT NULL REFERENCES d2link.nodes(node_id),

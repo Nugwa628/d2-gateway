@@ -75,6 +75,8 @@ pub(crate) enum GrantOutcome {
         load: Reply,
         /// Predecessor `offered` lease IDs of the same connection revoked by this grant.
         superseded: Vec<i64>,
+        /// Whether the account is on `d2link.dev_menu_accounts` at grant time.
+        dev_menu: bool,
     },
     Busy(Busy),
     Unavailable(Unavailable),
@@ -228,10 +230,12 @@ pub(crate) fn t_grant(
         }
     }
     let load = s.kv_read(&load_command(req))?.map_err(TxError::Invalid)?;
+    let dev_menu = s.dev_menu_account(&req.account)?.is_some();
     Ok(GrantOutcome::Granted {
         lease,
         load,
         superseded: superseded_ids,
+        dev_menu,
     })
 }
 

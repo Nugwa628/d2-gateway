@@ -398,6 +398,43 @@ fn restore_replays_what_the_backup_missed() {
     ));
 }
 
+fn dev_menu_rows(rig: &mut MemRig) -> Vec<DevMenuAccount> {
+    rig.link(|l| l.dev_menu_list()).unwrap()
+}
+
+/// A revoke the backup missed is replayed, so the account is not allowlisted after the restore.
+#[test]
+fn restore_replays_a_dev_menu_revoke_the_backup_missed() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    rig.link(|l| l.dev_menu_grant("devone", Some("ops")))
+        .unwrap();
+    let backup = rig.backend.state.clone();
+    assert!(rig.link(|l| l.dev_menu_revoke("devone")).unwrap());
+    rig.backend.state = backup;
+    assert_eq!(dev_menu_rows(&mut rig).len(), 1);
+    rig.restart(Some(1)).unwrap();
+    assert!(dev_menu_rows(&mut rig).is_empty());
+}
+
+/// A grant and a later note change the backup missed are replayed into one row.
+#[test]
+fn restore_replays_a_dev_menu_grant_the_backup_missed() {
+    let mut rig = MemRig::new();
+    enroll(&mut rig, "a", 1, 1);
+    let backup = rig.backend.state.clone();
+    rig.link(|l| l.dev_menu_grant("devone", None)).unwrap();
+    rig.link(|l| l.dev_menu_grant("devone", Some("ops")))
+        .unwrap();
+    rig.backend.state = backup;
+    assert!(dev_menu_rows(&mut rig).is_empty());
+    rig.restart(Some(1)).unwrap();
+    let rows = dev_menu_rows(&mut rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].account_key, "devone");
+    assert_eq!(rows[0].note.as_deref(), Some("ops"));
+}
+
 /// A restored database with a journal that is not the one it was made under is refused.
 #[test]
 fn a_database_behind_the_journal_needs_restore_recovery() {

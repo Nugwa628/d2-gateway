@@ -248,6 +248,17 @@ const BINDINGS: Table = Table {
     ],
 };
 
+const DEV_MENU: Table = Table {
+    name: "dev_menu_accounts",
+    key: "account_key",
+    cols: &[
+        ("account_key", false),
+        ("note", false),
+        ("granted_at", true),
+        ("updated_at", true),
+    ],
+};
+
 const KEYS: Table = Table {
     name: "ticket_keys",
     key: "key_id",
@@ -1033,6 +1044,36 @@ impl LinkStore for PgStore<'_, '_> {
         )? == 1)
     }
 
+    fn dev_menu_account(&mut self, account_key: &str) -> TxResult<Option<DevMenuAccount>> {
+        let sql = format!("{} WHERE account_key = $1", DEV_MENU.select());
+        self.one(&sql, &params![account_key.to_owned()], dev_menu_from)
+    }
+
+    fn dev_menu_accounts(&mut self) -> TxResult<Vec<DevMenuAccount>> {
+        let sql = format!("{} ORDER BY account_key ASC", DEV_MENU.select());
+        self.many(&sql, &[], dev_menu_from)
+    }
+
+    fn put_dev_menu_account(&mut self, row: &DevMenuAccount) -> TxResult<()> {
+        self.exec(
+            &DEV_MENU.upsert(),
+            &params![
+                row.account_key.clone(),
+                row.note.clone(),
+                Some(row.granted_at.0),
+                Some(row.updated_at.0),
+            ],
+        )
+        .map(drop)
+    }
+
+    fn delete_dev_menu_account(&mut self, account_key: &str) -> TxResult<bool> {
+        Ok(self.exec(
+            "DELETE FROM d2link.dev_menu_accounts WHERE account_key = $1",
+            &params![account_key.to_owned()],
+        )? > 0)
+    }
+
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>> {
         let sql = format!("{} ORDER BY key_id FOR UPDATE", KEYS.select());
         self.many(&sql, &[], key_from)
@@ -1202,6 +1243,16 @@ fn binding_from(row: &Row) -> TxResult<Binding> {
             .map_err(|_| TxError::Invalid("stored user hash has the wrong length"))?,
         bound_at: c.ts()?,
         bound_via: c.get()?,
+    })
+}
+
+fn dev_menu_from(row: &Row) -> TxResult<DevMenuAccount> {
+    let mut c = Cursor::new(row);
+    Ok(DevMenuAccount {
+        account_key: c.get()?,
+        note: c.get()?,
+        granted_at: c.ts()?,
+        updated_at: c.ts()?,
     })
 }
 

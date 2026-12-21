@@ -1,6 +1,7 @@
 //! Command line for the link: the `serve-gateway` link flags, the shared database flags and the admin subcommands.
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     ffi::OsString,
     fs, io,
@@ -24,7 +25,11 @@ use crate::native::{
         hub::Settings,
         journal::{FsMirror, Mirror},
         link::Link,
-        tx::{Policy, admin::NodeSpec},
+        model::dev_menu_note_ok,
+        tx::{
+            Policy,
+            admin::{DevMenuGrant, NodeSpec},
+        },
     },
     pg,
 };
@@ -50,9 +55,9 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
     Ok(())
 }
 
-/// The account key `d2link` stores: the logon's lowercase spelling of the name.
+/// The account key `d2link` stores: the logon's trimmed lowercase spelling of the name.
 fn canonical_account(name: &str) -> Result<String> {
-    let key = name.to_ascii_lowercase();
+    let key = name.trim().to_ascii_lowercase();
     if (1..=31).contains(&key.len())
         && key
             .bytes()
@@ -62,6 +67,21 @@ fn canonical_account(name: &str) -> Result<String> {
     } else {
         Err("invalid value for --account".into())
     }
+}
+
+/// Splits a comma-separated account list into canonical keys; empty entries are skipped, a bad one is an error.
+pub(crate) fn parse_dev_menu_accounts_list(raw: &str) -> std::result::Result<Vec<String>, String> {
+    raw.split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(|entry| {
+            canonical_account(entry).map_err(|_| {
+                format!(
+                    "invalid account {:?} in the dev menu account list",
+                    entry.trim()
+                )
+            })
+        })
+        .collect()
 }
 
 fn valid_host(host: &str) -> bool {
@@ -220,6 +240,7 @@ pub(crate) struct LinkArgs {
     manifest: Option<[u8; 32]>,
     data_hash: Option<[u8; 32]>,
     edition_mask: Option<u16>,
+    dev_menu_accounts: BTreeSet<String>,
 }
 
 impl LinkArgs {
@@ -263,6 +284,11 @@ impl LinkArgs {
                     flag,
                 )?;
             }
+            "--dev-menu-accounts" => {
+                let list = text(raw()?, flag)?;
+                self.dev_menu_accounts
+                    .extend(parse_dev_menu_accounts_list(&list)?);
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -290,6 +316,7 @@ impl LinkArgs {
                 || self.manifest.is_some()
                 || self.data_hash.is_some()
                 || self.edition_mask.is_some()
+                || !self.dev_menu_accounts.is_empty()
             {
                 return Err("the link options require --link-bind".into());
             }
@@ -345,6 +372,7 @@ impl LinkArgs {
             manifest,
             data_hash: self.data_hash,
             editions,
+            dev_menu_accounts: self.dev_menu_accounts,
         }))
     }
 }
@@ -359,6 +387,7 @@ pub(crate) struct LinkServe {
     pub manifest: [u8; 32],
     pub data_hash: Option<[u8; 32]>,
     pub editions: u16,
+    pub dev_menu_accounts: BTreeSet<String>,
 }
 
 /// The journal's copy in a directory of its own: every entry is appended and fsynced before the hub goes on.
@@ -419,6 +448,7 @@ impl LinkServe {
             expected_manifest: Some(self.manifest),
             expected_data_hash: self.data_hash,
             supported_editions: self.editions,
+            dev_menu_accounts: self.dev_menu_accounts.clone(),
             ..super::HubConfig::default()
         }
     }
@@ -506,19 +536,45 @@ pub(crate) struct NodeAdd {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AdminCmd {
     NodeAdd(NodeAdd),
-    NodeRekey { id: String, fingerprint: [u8; 32] },
-    NodeRekeyFinish { id: String },
-    NodeRevoke { id: String },
-    KeyStage { key_id: u8, dir: PathBuf },
-    KeyActivate { key_id: u8 },
-    KeyRetire { key_id: u8 },
-    KeyEmergency { key_id: u8 },
-    AccountUnbind { account: String },
+    NodeRekey {
+        id: String,
+        fingerprint: [u8; 32],
+    },
+    NodeRekeyFinish {
+        id: String,
+    },
+    NodeRevoke {
+        id: String,
+    },
+    KeyStage {
+        key_id: u8,
+        dir: PathBuf,
+    },
+    KeyActivate {
+        key_id: u8,
+    },
+    KeyRetire {
+        key_id: u8,
+    },
+    KeyEmergency {
+        key_id: u8,
+    },
+    AccountUnbind {
+        account: String,
+    },
+    DevMenuGrant {
+        account: String,
+        note: Option<String>,
+    },
+    DevMenuRevoke {
+        account: String,
+    },
+    DevMenuList,
 }
 
 /// Whether `first` starts an admin subcommand rather than a `serve-gateway` option.
 pub(crate) fn is_admin(first: Option<&OsString>) -> bool {
-    first.is_some_and(|arg| arg == "node" || arg == "key" || arg == "account")
+    first.is_some_and(|arg| arg == "node" || arg == "key" || arg == "account" || arg == "dev-menu")
 }
 
 /// `--flag value` pairs plus the database flags; a command takes what it knows and the rest is an error.
@@ -603,6 +659,15 @@ impl Opts {
     }
 }
 
+fn dev_menu_note(value: String) -> Result<String> {
+    let note = value.trim();
+    if dev_menu_note_ok(note) {
+        Ok(note.to_owned())
+    } else {
+        Err("invalid value for --note".into())
+    }
+}
+
 fn node_id(opts: &mut Opts) -> Result<String> {
     opts.required("--id")
 }
@@ -643,7 +708,7 @@ fn node_add(opts: &mut Opts) -> Result<NodeAdd> {
     Ok(add)
 }
 
-/// `node|key|account VERB [OPTIONS]`.
+/// `node|key|account|dev-menu VERB [OPTIONS]`.
 pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<AdminJob> {
     let group = args.next().ok_or("missing command")?;
     let verb = args.next().ok_or("missing subcommand (see --help)")?;
@@ -680,6 +745,14 @@ pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<Ad
         ("account", "unbind") => AdminCmd::AccountUnbind {
             account: canonical_account(&opts.required("--account")?)?,
         },
+        ("dev-menu", "grant") => AdminCmd::DevMenuGrant {
+            account: canonical_account(&opts.required("--account")?)?,
+            note: opts.take("--note").map(dev_menu_note).transpose()?,
+        },
+        ("dev-menu", "revoke") => AdminCmd::DevMenuRevoke {
+            account: canonical_account(&opts.required("--account")?)?,
+        },
+        ("dev-menu", "list") => AdminCmd::DevMenuList,
         _ => return Err("unknown subcommand (see --help)".into()),
     };
     let Opts {
@@ -765,7 +838,7 @@ pub(super) fn stage_key(link: &mut Link<'_>, dir: &Path, key_id: u8) -> Result<S
     .into())
 }
 
-fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
+pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
     Ok(match cmd {
         AdminCmd::NodeAdd(add) => {
             link.node_add(&NodeSpec {
@@ -808,6 +881,44 @@ fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
                 format!("account {account} unbound from its Battle.net identity")
             } else {
                 format!("account {account} had no binding")
+            }
+        }
+        AdminCmd::DevMenuGrant { account, note } => {
+            let outcome = match link.dev_menu_grant(account, note.as_deref())? {
+                DevMenuGrant::Added => "added",
+                DevMenuGrant::Updated => "note updated",
+                DevMenuGrant::Unchanged => "unchanged",
+            };
+            format!("account {account} granted on database dev-menu allowlist ({outcome})")
+        }
+        AdminCmd::DevMenuRevoke { account } => {
+            if link.dev_menu_revoke(account)? {
+                format!(
+                    "account {account} removed from database dev-menu allowlist (note: static --dev-menu-accounts / D2_GATEWAY_DEV_MENU_ACCOUNTS grants, if configured, still apply)"
+                )
+            } else {
+                format!(
+                    "account {account} was not on the database dev-menu allowlist (note: static --dev-menu-accounts / D2_GATEWAY_DEV_MENU_ACCOUNTS grants, if configured, still apply)"
+                )
+            }
+        }
+        AdminCmd::DevMenuList => {
+            let rows = link.dev_menu_list()?;
+            if rows.is_empty() {
+                "no accounts on the database dev-menu allowlist (static --dev-menu-accounts / D2_GATEWAY_DEV_MENU_ACCOUNTS grants are not shown here)".to_owned()
+            } else {
+                rows.iter()
+                    .map(|row| {
+                        format!(
+                            "{}\t{}\t{}\t{}",
+                            row.account_key,
+                            row.granted_at.0,
+                            row.updated_at.0,
+                            row.note.as_deref().unwrap_or("-")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
         }
     })

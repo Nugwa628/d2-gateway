@@ -1,4 +1,4 @@
-//! Journaled authority operations: nodes, ticket keys and account bindings.
+//! Journaled authority operations: nodes, ticket keys and account bindings and the dev-menu allowlist.
 
 use super::{Ctx, end_lease};
 use crate::native::link_pg::{journal::JournalOp, model::*, store::LinkStore};
@@ -235,6 +235,66 @@ pub(crate) fn t_unbind(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DevMenuGrant {
+    Added,
+    Updated,
+    Unchanged,
+}
+
+/// Add an account to the dev-menu allowlist or change its note; a repeat is not journaled.
+pub(crate) fn t_dev_menu_grant(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    account_key: &str,
+    note: Option<&str>,
+) -> TxResult<DevMenuGrant> {
+    canonical_key(account_key)?;
+    if note.is_some_and(|n| !dev_menu_note_ok(n)) {
+        return Err(TxError::Invalid("dev menu note is not valid"));
+    }
+    let existing = s.dev_menu_account(account_key)?;
+    if existing
+        .as_ref()
+        .is_some_and(|row| row.note.as_deref() == note)
+    {
+        return Ok(DevMenuGrant::Unchanged);
+    }
+    journaled(
+        s,
+        ctx,
+        JournalOp::DevMenuGrant {
+            account_key: account_key.to_owned(),
+            note: note.map(str::to_owned),
+        },
+    )?;
+    Ok(if existing.is_some() {
+        DevMenuGrant::Updated
+    } else {
+        DevMenuGrant::Added
+    })
+}
+
+/// Journaled support command; `false` when the account was not allowlisted.
+pub(crate) fn t_dev_menu_revoke(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    account_key: &str,
+) -> TxResult<bool> {
+    canonical_key(account_key)?;
+    if s.dev_menu_account(account_key)?.is_none() {
+        return Ok(false);
+    }
+    journaled(
+        s,
+        ctx,
+        JournalOp::DevMenuRevoke {
+            account_key: account_key.to_owned(),
+        },
+    )?;
+    Ok(true)
+}
+
 /// Apply one journaled operation.
 pub(crate) fn apply_op(
     s: &mut dyn LinkStore,
@@ -374,6 +434,20 @@ pub(crate) fn apply_op(
         }
         JournalOp::AccountUnbind { account_key } => {
             s.delete_binding(account_key)?;
+        }
+        JournalOp::DevMenuGrant { account_key, note } => {
+            let granted_at = s
+                .dev_menu_account(account_key)?
+                .map_or(now, |row| row.granted_at);
+            s.put_dev_menu_account(&DevMenuAccount {
+                account_key: account_key.clone(),
+                note: note.clone(),
+                granted_at,
+                updated_at: now,
+            })?;
+        }
+        JournalOp::DevMenuRevoke { account_key } => {
+            s.delete_dev_menu_account(account_key)?;
         }
         JournalOp::BootAccept {
             node_id,

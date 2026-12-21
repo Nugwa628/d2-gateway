@@ -10,7 +10,8 @@ use std::{
 
 use super::{
     clock::sync_parent,
-    model::{Bytes, CEILING_BLOCK, Seq, Ts},
+    model::{Bytes, CEILING_BLOCK, Seq, Ts, dev_menu_note_ok},
+    tx::lease::account_key_ok,
 };
 use crate::native::sha256::{Digest, sha256};
 
@@ -83,6 +84,13 @@ pub(crate) enum JournalOp {
     AccountUnbind {
         account_key: String,
     },
+    DevMenuGrant {
+        account_key: String,
+        note: Option<String>,
+    },
+    DevMenuRevoke {
+        account_key: String,
+    },
     Ceiling {
         seq: Seq,
         ceiling: i64,
@@ -141,6 +149,14 @@ impl JournalOp {
                 text(via)
             ),
             Self::AccountUnbind { account_key } => format!("unbind;{}", text(account_key)),
+            Self::DevMenuGrant { account_key, note } => format!(
+                "dev-menu-grant;{};{}",
+                text(account_key),
+                note.as_deref().map_or_else(|| "-".to_owned(), text)
+            ),
+            Self::DevMenuRevoke { account_key } => {
+                format!("dev-menu-revoke;{}", text(account_key))
+            }
             Self::Ceiling { seq, ceiling } => format!("ceiling;{};{ceiling}", seq_code(*seq)),
             Self::BootAccept {
                 node_id,
@@ -210,6 +226,16 @@ impl JournalOp {
             },
             ["unbind", account] => Self::AccountUnbind {
                 account_key: string(account)?,
+            },
+            ["dev-menu-grant", account, note] => Self::DevMenuGrant {
+                account_key: string(account).filter(|a| account_key_ok(a))?,
+                note: match *note {
+                    "-" => None,
+                    note => Some(string(note).filter(|n| dev_menu_note_ok(n))?),
+                },
+            },
+            ["dev-menu-revoke", account] => Self::DevMenuRevoke {
+                account_key: string(account).filter(|a| account_key_ok(a))?,
             },
             ["ceiling", seq, ceiling] => Self::Ceiling {
                 seq: Seq::parse(seq)?,
@@ -919,6 +945,17 @@ mod tests {
             JournalOp::AccountUnbind {
                 account_key: "x".into(),
             },
+            JournalOp::DevMenuGrant {
+                account_key: "devone".into(),
+                note: None,
+            },
+            JournalOp::DevMenuGrant {
+                account_key: "devone".into(),
+                note: Some("ops; qa;team".into()),
+            },
+            JournalOp::DevMenuRevoke {
+                account_key: "devone".into(),
+            },
             JournalOp::Ceiling {
                 seq: Seq::Game,
                 ceiling: 1 << 33,
@@ -944,6 +981,8 @@ mod tests {
             assert_eq!(JournalOp::decode(&op.encode()), Some(op));
         }
         assert_eq!(JournalOp::decode("bogus;1"), None);
+        assert_eq!(JournalOp::decode("dev-menu-grant;646576;"), None);
+        assert_eq!(JournalOp::decode("dev-menu-grant;4465;-"), None);
         assert_eq!(JournalOp::decode("ceiling;nope_seq;1"), None);
     }
 

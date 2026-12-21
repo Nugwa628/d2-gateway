@@ -989,12 +989,13 @@ impl JoinPlan {
             ticket_nonce_hash: nonce_hash(&nonce).to_vec(),
             identity_ref,
         };
-        let (lease, load, superseded) = match hub.link().with(|l| l.grant(&request)) {
+        let (lease, load, superseded, dev_menu) = match hub.link().with(|l| l.grant(&request)) {
             Ok(GrantOutcome::Granted {
                 lease,
                 load,
                 superseded,
-            }) => (lease, load, superseded),
+                dev_menu,
+            }) => (lease, load, superseded, dev_menu),
             Ok(GrantOutcome::Busy(_)) => return Err(MintFail::pre_grant(result::LOGON_FAILED)),
             Ok(GrantOutcome::Unavailable(Unavailable::Game)) => {
                 return Err(MintFail::pre_grant(result::JOIN_NO_SUCH_GAME));
@@ -1006,7 +1007,16 @@ impl JoinPlan {
         };
         let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
         let expires_at = lease.expires_at;
-        match self.offer_and_sign(hero, &node, &lease, &load, nonce, identity_ref) {
+        let dev_menu_allowed = dev_menu || hub.dev_menu_listed(&hero.account);
+        match self.offer_and_sign(
+            hero,
+            &node,
+            &lease,
+            &load,
+            nonce,
+            identity_ref,
+            dev_menu_allowed,
+        ) {
             Ok(ticket) => Ok(Offered {
                 ticket,
                 lease_id,
@@ -1021,6 +1031,7 @@ impl JoinPlan {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn offer_and_sign(
         &self,
         hero: &Selected,
@@ -1029,6 +1040,7 @@ impl JoinPlan {
         load: &Reply,
         nonce: [u8; 16],
         identity_ref: [u8; 16],
+        dev_menu: bool,
     ) -> Decision<Vec<u8>> {
         let hub = &self.hub;
         let record = seat_record(lease, load).ok_or(result::CHAR_NOT_FOUND)?;
@@ -1076,6 +1088,7 @@ impl JoinPlan {
             mod_manifest_sha256: hub.manifest_digest(),
             incarnation: hub.incarnation().map_err(|_| DOWN)?,
             identity_ref,
+            dev_menu,
         };
         hub.sign_ticket(self.key_id, &body)
             .map(|ticket| ticket.to_vec())

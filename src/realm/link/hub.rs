@@ -1,7 +1,7 @@
 //! `LinkHub`: the live node sessions, the lobby event queue, request waiters, ticket keys and the maintenance sweep.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, RwLock},
@@ -73,6 +73,8 @@ pub(crate) struct HubConfig {
     pub soj: SojTerms,
     pub ingest_per_node: usize,
     pub ingest_total: usize,
+    /// Accounts the operator allows to use the dev menu in addition to `d2link.dev_menu_accounts` (canonical keys).
+    pub dev_menu_accounts: BTreeSet<String>,
 }
 
 impl Default for HubConfig {
@@ -90,6 +92,7 @@ impl Default for HubConfig {
             },
             ingest_per_node: 2,
             ingest_total: 8,
+            dev_menu_accounts: BTreeSet::new(),
         }
     }
 }
@@ -408,6 +411,14 @@ impl LinkHub {
 
     pub(crate) fn online_node(&self, node_id: &str) -> Option<OnlineNode> {
         self.session(node_id).map(|live| live.online())
+    }
+
+    /// Whether the operator's static list allows `account_key` the dev menu.
+    pub(crate) fn dev_menu_listed(&self, account_key: &str) -> bool {
+        self.0
+            .config
+            .dev_menu_accounts
+            .contains(account_key.trim().to_ascii_lowercase().as_str())
     }
 
     /// The realm's mod manifest digest, which join tickets carry (the empty mod list's when none is configured).

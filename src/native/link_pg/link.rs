@@ -5,7 +5,7 @@ use super::{
     model::*,
     tx::{
         Ctx, Session,
-        admin::{self, BindOutcome, NodeSpec},
+        admin::{self, BindOutcome, DevMenuGrant, NodeSpec},
         games::{
             self, CloseOutcome, OpenOutcome, ReserveOutcome, ReserveReq, SnapshotEntry,
             SnapshotOutcome,
@@ -206,6 +206,22 @@ impl Link<'_> {
 
     pub(crate) fn unbind(&mut self, account_key: &str) -> TxResult<bool> {
         self.run(|s, c| admin::t_unbind(s, c, account_key))
+    }
+
+    pub(crate) fn dev_menu_grant(
+        &mut self,
+        account_key: &str,
+        note: Option<&str>,
+    ) -> TxResult<DevMenuGrant> {
+        self.run(|s, c| admin::t_dev_menu_grant(s, c, account_key, note))
+    }
+
+    pub(crate) fn dev_menu_revoke(&mut self, account_key: &str) -> TxResult<bool> {
+        self.run(|s, c| admin::t_dev_menu_revoke(s, c, account_key))
+    }
+
+    pub(crate) fn dev_menu_list(&mut self) -> TxResult<Vec<DevMenuAccount>> {
+        self.run(|s, _| s.dev_menu_accounts())
     }
 
     pub(crate) fn node_add(&mut self, spec: &NodeSpec) -> TxResult<()> {
