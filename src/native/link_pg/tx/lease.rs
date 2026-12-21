@@ -95,7 +95,8 @@ pub(crate) fn t_grant(
     let boot = s.current_boot(&node.node_id)?;
     let live_session = node.revoked_at.is_none()
         && node.link_epoch > 0
-        && node.link_epoch == req.expected_link_epoch;
+        && node.link_epoch == req.expected_link_epoch
+        && ctx.is_connected(&node.node_id, req.expected_link_epoch);
     let Some(boot) = boot.filter(|_| live_session) else {
         return Ok(GrantOutcome::Unavailable(Unavailable::Node));
     };
@@ -462,15 +463,21 @@ pub(crate) fn t_renew(
     let mut presented = std::collections::BTreeSet::new();
     for seat in &beat.seats {
         presented.insert(seat.lease);
+        if seat.local == Local::PendingFinal && seat.attached_mgen == 0 {
+            return refuse(Refusal::Lpro);
+        }
         let Some(mut lease) = rows.iter().find(|l| l.lease_id == seat.lease).cloned() else {
             verdicts.push((seat.lease, HbVerdict::Unknown));
             continue;
         };
-        if seat.local == Local::PendingFinal
-            && released_by_final(s, &session.node_id, &lease, &seat.final_group_id)?
-        {
-            verdicts.push((seat.lease, HbVerdict::ReleasedByFinal));
-            continue;
+        if seat.local == Local::PendingFinal && lease.owner_node == session.node_id {
+            if !attachment_ok(lease.attached_mgen, seat.attached_mgen, true) {
+                return refuse(Refusal::Lpro);
+            }
+            if released_by_final(s, &session.node_id, &lease, &seat.final_group_id)? {
+                verdicts.push((seat.lease, HbVerdict::ReleasedByFinal));
+                continue;
+            }
         }
         if !owned(&lease, session, seat.epoch, now) {
             verdicts.push((seat.lease, classify_dead(&lease, now)));

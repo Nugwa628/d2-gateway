@@ -441,7 +441,14 @@ impl Engine {
         {
             return Err("key outside realm namespace");
         }
-        let admission = fence::admit(self.fencing, token, dispatch::access(cmd), keys.clone())?;
+        let eval_args = dispatch::eval_args(cmd)?;
+        let admission = fence::admit(
+            self.fencing,
+            token,
+            dispatch::access(cmd),
+            keys.clone(),
+            eval_args,
+        )?;
         let scopes = match &admission {
             fence::Admission::Gateway(scopes) => Some(scopes),
             fence::Admission::Open => None,
@@ -918,9 +925,27 @@ mod tests {
             keys[slot] = b"realmd:entitlements:alice";
             let mut cmd = vec![b"EVAL".as_slice(), change, b"5"];
             cmd.extend(keys);
-            cmd.extend([b"Hero".as_slice(), b"Hero", b"10", b"image"]);
+            cmd.extend([b"alice/Hero".as_slice(), b"Hero", b"10", b"image"]);
             assert_eq!(run(&mut engine, &cmd), Err(refused), "slot {slot}");
         }
+        // Canonical keys for a free character must not smuggle another character's member or name in ARGV.
+        for bad_args in [
+            [b"bob/Leased".as_slice(), b"Hero", b"10", b"image"],
+            [b"alice/Hero".as_slice(), b"Leased", b"10", b"image"],
+        ] {
+            let mut cmd = vec![b"EVAL".as_slice(), change, b"5"];
+            cmd.extend(valid);
+            cmd.extend(bad_args);
+            assert_eq!(run(&mut engine, &cmd), Err(refused));
+        }
+        // A well-formed change request passes validation and then needs the PostgreSQL store's lease check.
+        let mut ok_change = vec![b"EVAL".as_slice(), change, b"5"];
+        ok_change.extend(valid);
+        ok_change.extend([b"alice/Hero".as_slice(), b"Hero", b"10", b"image"]);
+        assert_eq!(
+            run(&mut engine, &ok_change),
+            Err("gateway fence needs the PostgreSQL store")
+        );
         // A well-formed request passes validation and then needs the PostgreSQL store's lease check.
         let cmd = [
             b"EVAL".as_slice(),

@@ -117,11 +117,19 @@ fn identity(bytes: &[u8], max: usize) -> Option<&str> {
 
 impl GatewayScopes {
     /// The scopes follow from the validated key roles, so a missing record still names its real owner.
-    fn validated<'a>(op: GatewayOp, keys: impl Iterator<Item = &'a Bytes>) -> Result<Self> {
+    /// `ARGV` must also match the validated key identity so the script cannot touch another scope's index.
+    fn validated<'a>(
+        op: GatewayOp,
+        keys: impl Iterator<Item = &'a Bytes>,
+        args: &[Bytes],
+    ) -> Result<Self> {
         let keys: Vec<&[u8]> = keys.map(Vec::as_slice).collect();
         let mut scopes = Self::default();
         match (op, keys.as_slice()) {
             (GatewayOp::Register, [account_key, roster]) => {
+                if args.len() != 1 {
+                    return Err(BAD_GATEWAY_KEYS);
+                }
                 let account = account_key
                     .strip_prefix(b"realmd:gateway:account:")
                     .and_then(|a| identity(a, 31))
@@ -149,6 +157,15 @@ impl GatewayScopes {
                     (dirty, "realmd:dirty".to_owned()),
                 ];
                 if expected.iter().any(|(key, want)| **key != want.as_bytes()) {
+                    return Err(BAD_GATEWAY_KEYS);
+                }
+                let ([member, arg_name, _, _] | [member, arg_name, _, _, _]) = args else {
+                    return Err(BAD_GATEWAY_KEYS);
+                };
+                let expected_member = format!("{account}/{name}");
+                if member.as_slice() != expected_member.as_bytes()
+                    || arg_name.as_slice() != name.as_bytes()
+                {
                     return Err(BAD_GATEWAY_KEYS);
                 }
                 scopes.accounts.insert(account.to_ascii_lowercase());
@@ -179,13 +196,16 @@ pub(super) fn admit<'a>(
     token: Option<&FenceToken>,
     access: Access,
     keys: impl Iterator<Item = &'a Bytes> + Clone,
+    args: &[Bytes],
 ) -> Result<Admission> {
     if mode == FencingMode::Off || token.is_some() || access == Access::Read {
         return Ok(Admission::Open);
     }
     let touches_fence = keys.clone().any(|key| fenced_key(key));
     match access {
-        Access::Gateway(op) => Ok(Admission::Gateway(GatewayScopes::validated(op, keys)?)),
+        Access::Gateway(op) => Ok(Admission::Gateway(GatewayScopes::validated(
+            op, keys, args,
+        )?)),
         Access::Write if touches_fence => Err("fenced key requires a fence token"),
         Access::Write => Ok(Admission::Open),
         // A mutation whose keys cannot be classified is refused, whatever it names.
@@ -232,7 +252,8 @@ mod tests {
     #[test]
     fn deny_by_default_only_under_required_without_a_token() {
         let keys = [key("realmd:charowner:x")];
-        let go = |mode, token: Option<&FenceToken>, access| admit(mode, token, access, keys.iter());
+        let go =
+            |mode, token: Option<&FenceToken>, access| admit(mode, token, access, keys.iter(), &[]);
         assert_eq!(
             go(FencingMode::Off, None, Access::Write),
             Ok(Admission::Open)
@@ -250,7 +271,13 @@ mod tests {
         );
         let unfenced = [key("realmd:gs:a")];
         assert_eq!(
-            admit(FencingMode::Required, None, Access::Write, unfenced.iter()),
+            admit(
+                FencingMode::Required,
+                None,
+                Access::Write,
+                unfenced.iter(),
+                &[]
+            ),
             Ok(Admission::Open)
         );
     }
@@ -265,13 +292,15 @@ mod tests {
         );
     }
 
-    fn gateway(op: GatewayOp, keys: &[&str]) -> Result<Admission> {
+    fn gateway(op: GatewayOp, keys: &[&str], args: &[&str]) -> Result<Admission> {
         let keys: Vec<Bytes> = keys.iter().map(|k| key(k)).collect();
+        let args: Vec<Bytes> = args.iter().map(|a| key(a)).collect();
         admit(
             FencingMode::Required,
             None,
             Access::Gateway(op),
             keys.iter(),
+            &args,
         )
     }
 
@@ -282,16 +311,23 @@ mod tests {
         "realmd:chars:Alice",
         "realmd:dirty",
     ];
+    const CHANGE_ARGS: [&str; 4] = ["Alice/Hero", "Hero", "10", "image"];
     const REGISTER: [&str; 2] = ["realmd:gateway:account:alice", "realmd:chars:alice"];
+    const REGISTER_ARGS: [&str; 1] = ["verifier"];
 
     #[test]
     fn gateway_scopes_derive_from_the_key_roles() {
-        let Ok(Admission::Gateway(scopes)) = gateway(GatewayOp::Change, &CHANGE) else {
+        let Ok(Admission::Gateway(scopes)) = gateway(GatewayOp::Change, &CHANGE, &CHANGE_ARGS)
+        else {
             panic!("expected a gateway fence request");
         };
         assert_eq!(scopes.accounts, BTreeSet::from(["alice".to_owned()]));
         assert_eq!(scopes.characters, BTreeSet::from(["hero".to_owned()]));
-        let Ok(Admission::Gateway(scopes)) = gateway(GatewayOp::Register, &REGISTER) else {
+        let delete_args = ["Alice/Hero", "Hero", "10", "image", "1"];
+        assert!(gateway(GatewayOp::Change, &CHANGE, &delete_args).is_ok());
+        let Ok(Admission::Gateway(scopes)) =
+            gateway(GatewayOp::Register, &REGISTER, &REGISTER_ARGS)
+        else {
             panic!("expected a gateway fence request");
         };
         assert_eq!(scopes.accounts, BTreeSet::from(["alice".to_owned()]));
@@ -305,14 +341,17 @@ mod tests {
             let mut keys = REGISTER;
             keys[slot] = "realmd:entitlements:bob";
             assert!(
-                gateway(GatewayOp::Register, &keys).is_err(),
+                gateway(GatewayOp::Register, &keys, &REGISTER_ARGS).is_err(),
                 "register {slot}"
             );
         }
         for slot in 0..CHANGE.len() {
             let mut keys = CHANGE;
             keys[slot] = "realmd:entitlements:bob";
-            assert!(gateway(GatewayOp::Change, &keys).is_err(), "change {slot}");
+            assert!(
+                gateway(GatewayOp::Change, &keys, &CHANGE_ARGS).is_err(),
+                "change {slot}"
+            );
         }
         // One account in one slot and another elsewhere, or a different character.
         for (slot, other) in [
@@ -326,26 +365,54 @@ mod tests {
         ] {
             let mut keys = CHANGE;
             keys[slot] = other;
-            assert!(gateway(GatewayOp::Change, &keys).is_err(), "{other}");
+            assert!(
+                gateway(GatewayOp::Change, &keys, &CHANGE_ARGS).is_err(),
+                "{other}"
+            );
         }
         for other in ["realmd:gateway:account:bob", "realmd:chars:bob"] {
             let slot = usize::from(other.starts_with("realmd:chars"));
             let mut keys = REGISTER;
             keys[slot] = other;
-            assert!(gateway(GatewayOp::Register, &keys).is_err(), "{other}");
+            assert!(
+                gateway(GatewayOp::Register, &keys, &REGISTER_ARGS).is_err(),
+                "{other}"
+            );
         }
         // Missing, extra and separator-bearing keys.
-        assert!(gateway(GatewayOp::Register, &REGISTER[..1]).is_err());
-        assert!(gateway(GatewayOp::Change, &CHANGE[..4]).is_err());
+        assert!(gateway(GatewayOp::Register, &REGISTER[..1], &REGISTER_ARGS).is_err());
+        assert!(gateway(GatewayOp::Change, &CHANGE[..4], &CHANGE_ARGS).is_err());
         let mut extra = CHANGE.to_vec();
         extra.push("realmd:entitlements:alice");
-        assert!(gateway(GatewayOp::Change, &extra).is_err());
+        assert!(gateway(GatewayOp::Change, &extra, &CHANGE_ARGS).is_err());
         assert!(
             gateway(
                 GatewayOp::Register,
-                &["realmd:gateway:account:a:b", "realmd:chars:a:b"]
+                &["realmd:gateway:account:a:b", "realmd:chars:a:b"],
+                &REGISTER_ARGS,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn gateway_scripts_with_mismatched_args_are_refused() {
+        // Canonical keys for Alice/Hero must not write Bob/Other into the dirty or roster indices.
+        for bad in [
+            ["Bob/Other", "Hero", "10", "image"].as_slice(),
+            ["alice/Hero", "Hero", "10", "image"].as_slice(),
+            ["Alice/Rook", "Hero", "10", "image"].as_slice(),
+            ["Alice/Hero", "Other", "10", "image"].as_slice(),
+            ["Alice/Hero", "hero", "10", "image"].as_slice(),
+            ["Alice/Hero", "Hero", "10"].as_slice(),
+            ["Alice/Hero", "Hero", "10", "image", "1", "extra"].as_slice(),
+        ] {
+            assert!(
+                gateway(GatewayOp::Change, &CHANGE, bad).is_err(),
+                "change args {bad:?}"
+            );
+        }
+        assert!(gateway(GatewayOp::Register, &REGISTER, &[]).is_err());
+        assert!(gateway(GatewayOp::Register, &REGISTER, &["v1", "v2"]).is_err());
     }
 }

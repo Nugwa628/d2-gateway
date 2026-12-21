@@ -58,10 +58,20 @@ impl Link<'_> {
 
     /// A refusal that ends the Hello without effect is an outcome, not a failure.
     pub(crate) fn hello(&mut self, req: &HelloReq) -> TxResult<HelloOutcome> {
-        match self.run(|s, c| hello::t_hello(s, c, req)) {
+        let outcome = match self.run(|s, c| hello::t_hello(s, c, req)) {
             Err(TxError::Refuse(refusal)) => Ok(HelloOutcome::Refused(refusal)),
             other => other,
+        }?;
+        if let HelloOutcome::Welcome(ref welcome) = outcome {
+            self.hub.mark_connected(&req.node_id, welcome.generation);
         }
+        Ok(outcome)
+    }
+
+    /// Release a node's live connection guard when its link closes (no-op for obsolete sessions).
+    pub(crate) fn disconnect(&mut self, session: &Session) {
+        self.hub
+            .mark_disconnected(&session.node_id, session.generation);
     }
 
     pub(crate) fn sweep(&mut self) -> TxResult<(SweepReport, Vec<Lease>)> {
@@ -202,11 +212,15 @@ impl Link<'_> {
     }
 
     pub(crate) fn node_rekey_finish(&mut self, node_id: &str) -> TxResult<()> {
-        self.run(|s, c| admin::t_node_rekey_finish(s, c, node_id))
+        self.run(|s, c| admin::t_node_rekey_finish(s, c, node_id))?;
+        self.hub.clear_connected(node_id);
+        Ok(())
     }
 
     pub(crate) fn node_revoke(&mut self, node_id: &str) -> TxResult<Vec<i64>> {
-        self.run(|s, c| admin::t_node_revoke(s, c, node_id))
+        let revoked = self.run(|s, c| admin::t_node_revoke(s, c, node_id))?;
+        self.hub.clear_connected(node_id);
+        Ok(revoked)
     }
 
     pub(crate) fn key_stage(&mut self, key_id: i16, public_key: &[u8]) -> TxResult<()> {

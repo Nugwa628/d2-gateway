@@ -304,16 +304,23 @@ fn reconcile(
     let mut listed = std::collections::BTreeSet::new();
     let mut verdicts = Vec::with_capacity(req.held.len());
     for held in &req.held {
+        if held.local == Local::PendingFinal && held.attached_mgen == 0 {
+            return refuse(Refusal::Lpro);
+        }
         let Some(mut lease) = rows.iter().find(|l| l.lease_id == held.lease).cloned() else {
             verdicts.push((held.lease, HeldVerdict::Lost));
             continue;
         };
-        // [R6] a committed final answers whatever generation the lease was last at.
-        if held.local == Local::PendingFinal
-            && released_by_final(s, &req.node_id, &lease, &held.final_group_id)?
-        {
-            verdicts.push((held.lease, HeldVerdict::ReleasedByFinal));
-            continue;
+        // [R6] a committed final answers whatever generation the lease was last at,
+        // after §R5.5's attachment sentinel and immutability checks pass.
+        if held.local == Local::PendingFinal {
+            if !attachment_ok(lease.attached_mgen, held.attached_mgen, true) {
+                return refuse(Refusal::Lpro);
+            }
+            if released_by_final(s, &req.node_id, &lease, &held.final_group_id)? {
+                verdicts.push((held.lease, HeldVerdict::ReleasedByFinal));
+                continue;
+            }
         }
         if lease.link_epoch != gen_resumed || lease.lease_epoch != held.epoch {
             verdicts.push((held.lease, HeldVerdict::Lost));

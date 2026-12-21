@@ -607,7 +607,69 @@ fn a_grant_needs_the_live_session_and_an_acknowledged_active_key<R: Rig>(rig: &m
         Unavailable::Node,
     );
     rig.link(|l| l.ack_key(&s2, 1)).unwrap();
+    // Disconnecting an obsolete session must not clear the current connection's guard.
+    rig.link(|l| l.disconnect(&s));
     live(rig, &next);
+
+    // Disconnecting the live connection refuses a queued grant carrying its persisted generation.
+    seed_character(rig, "carol", "Cal", 37, 2);
+    bind(rig, "carol");
+    let mut queued = grant_req("a", g2, "carol", "Cal", 3);
+    queued.expected_link_epoch = s2.generation;
+    queued.key_id = 1;
+    rig.link(|l| l.disconnect(&s2));
+    refused(rig, &queued, Unavailable::Node);
+
+    // Reconnecting via R1 restores the live guard at the new generation; hub restart clears it again.
+    let inc = meta(rig).incarnation;
+    let w = welcome(rig, &hello_req("a", 1, 2, 41, s2.generation, inc));
+    let s3 = crate::native::link_pg::tx::Session {
+        generation: w.generation,
+        ..s2.clone()
+    };
+    queued.expected_link_epoch = s3.generation;
+    rig.restart(None).unwrap();
+    // Persisted boot, open game, acked key and generation all survived restart,
+    // yet no grant is allowed until the node reconnects on the new hub process.
+    refused(rig, &queued, Unavailable::Node);
+    let w2 = welcome(rig, &hello_req("a", 1, 2, 42, s3.generation, inc));
+    queued.expected_link_epoch = w2.generation;
+    assert!(matches!(
+        rig.link(|l| l.grant(&queued)).unwrap(),
+        GrantOutcome::Granted { .. }
+    ));
+}
+
+fn heartbeat_receipt_recovery_still_enforces_attachment_sentinel<R: Rig>(rig: &mut R) {
+    let s = link_node(rig, "a", 1, 1, 1);
+    let g = open_game(rig, &s, 1);
+    let seated = seat(rig, &s, g, "alice", "Iris", 1);
+    let inc = meta(rig).incarnation;
+    let final_seat = seat_save(rig, &seated, 1, 9, true);
+    let grp = group(g, 1, 1, ZERO_ID, 0x77, inc, vec![final_seat]);
+    assert!(matches!(
+        rig.link(|l| l.save(&s, &grp)).unwrap(),
+        crate::native::link_pg::tx::save::SaveOutcome::Committed(_)
+    ));
+    // §R5.5: reporting attached_mgen=0 or a mismatched value on pending_final is LPRO,
+    // even when final_group_id matches the committed final.
+    for bad_mgen in [0, 2] {
+        let mut entry = hb(&seated, Local::PendingFinal, bad_mgen);
+        entry.final_group_id = [0x77; 16];
+        let r = rig.link(|l| l.renew(&s, &beat(vec![entry])));
+        assert!(
+            matches!(r, Err(TxError::Refuse(Refusal::Lpro))),
+            "mgen {bad_mgen}: {r:?}"
+        );
+    }
+    // Reporting the stored non-zero attached_mgen still returns ReleasedByFinal.
+    let mut ok = hb(&seated, Local::PendingFinal, 1);
+    ok.final_group_id = [0x77; 16];
+    let out = rig.link(|l| l.renew(&s, &beat(vec![ok]))).unwrap();
+    assert_eq!(
+        out.verdicts,
+        vec![(seated.lease_id, HbVerdict::ReleasedByFinal)]
+    );
 }
 
 fn taking_seats_get_the_hubs_state<R: Rig>(rig: &mut R) {
@@ -698,6 +760,7 @@ scenarios!(
     the_sentinel_rules_hold_even_after_the_seat_attached,
     duplicate_heartbeat_seats_are_a_protocol_violation,
     a_grant_needs_the_live_session_and_an_acknowledged_active_key,
+    heartbeat_receipt_recovery_still_enforces_attachment_sentinel,
     taking_seats_get_the_hubs_state,
     seats_missing_from_two_heartbeats_are_revoked,
     entitlements_are_stored_for_live_seats_only,

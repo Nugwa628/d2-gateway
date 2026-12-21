@@ -272,6 +272,15 @@ fn the_committed_final_answers_after_a_generation_bump<R: Rig>(rig: &mut R) {
         );
         current = w.generation;
     }
+    // §R5.5: pending_final with reported 0 or a mismatched attached_mgen is LPRO,
+    // even when the final group committed and its receipt would otherwise match.
+    for bad_mgen in [0, 2] {
+        let mut req = hello_req("a", 1, 1, 13, current, inc);
+        let mut entry = held(&lease, Local::PendingFinal, bad_mgen);
+        entry.final_group_id = [0x31; 16];
+        req.held = vec![entry];
+        assert_eq!(refused(rig, &req), Refusal::Lpro, "mgen {bad_mgen}");
+    }
     // Any other group id is not a committed final of this lease.
     let mut req = hello_req("a", 1, 1, 12, current, inc);
     let mut entry = held(&lease, Local::PendingFinal, 1);

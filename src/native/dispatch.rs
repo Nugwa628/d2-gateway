@@ -155,6 +155,14 @@ pub(super) fn access(cmd: &[Bytes]) -> Access {
     }
 }
 
+/// Extract the `ARGV` slice of an `EVAL` command; non-`EVAL` commands have none.
+pub(super) fn eval_args(cmd: &[Bytes]) -> Result<&[Bytes]> {
+    match cmd {
+        [op, _script, rest @ ..] if op == b"EVAL" => Ok(transaction(rest)?.1),
+        _ => Ok(&[]),
+    }
+}
+
 /// Declare the complete read/write set before the store starts the transaction.
 pub(super) fn keys(
     cmd: &[Bytes],

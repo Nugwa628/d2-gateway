@@ -1,6 +1,6 @@
 //! Shared context, session checks and request types for the `T-*` transactions.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use super::{journal::JournalOp, model::*, store::LinkStore};
 use crate::native::sha256::sha256;
@@ -63,10 +63,17 @@ pub(crate) struct Ctx<'a> {
     pub startup_active: bool,
     /// Authorization time until which expiries get a persisted `hold_until`.
     pub startup_auth_end: Ts,
+    /// Currently connected node sessions (`node_id -> live link_epoch`) on this hub process.
+    pub live_sessions: &'a BTreeMap<String, i64>,
     pub intents: &'a mut dyn Intents,
 }
 
 impl Ctx<'_> {
+    /// True iff `node_id` currently has an active, welcomed link session at `generation`.
+    pub(crate) fn is_connected(&self, node_id: &str, generation: i64) -> bool {
+        self.live_sessions.get(node_id) == Some(&generation)
+    }
+
     /// The `hold_until` a scope gets when its lease ends inside the startup window.
     pub(crate) fn hold_for(&self, end: EndState) -> Ts {
         if end.needs_hold() && self.now < self.startup_auth_end {
@@ -230,12 +237,14 @@ mod tests {
     #[test]
     fn hold_is_set_only_for_non_clean_ends_inside_the_startup_window() {
         let policy = Policy::REMOTE;
+        let live_sessions = BTreeMap::new();
         let mut intents = NoIntents;
         let mut ctx = Ctx {
             now: Ts(1_000),
             policy: &policy,
             startup_active: true,
             startup_auth_end: Ts(2_000),
+            live_sessions: &live_sessions,
             intents: &mut intents,
         };
         assert_eq!(ctx.hold_for(EndState::Released), Ts::MIN);

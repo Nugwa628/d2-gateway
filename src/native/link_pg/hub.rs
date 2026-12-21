@@ -1,6 +1,6 @@
 //! The hub runtime: one transaction runner, the journal protocol, ceilings, startup and restore recovery.
 
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
 use super::{
     clock::{AuthClock, CeilingFile, Clock, StartupHold},
@@ -42,6 +42,8 @@ pub(crate) struct Hub {
     hold: StartupHold,
     startup_auth_end: Ts,
     journal: Journal,
+    /// Nodes with an active, welcomed link connection on this hub process (`node_id -> generation`).
+    live_sessions: BTreeMap<String, i64>,
     /// Operator-visible conditions: clock regression, mirror catch-up, recovered intents.
     pub(crate) alerts: Vec<String>,
     #[cfg(test)]
@@ -90,6 +92,28 @@ impl Hub {
         &self.journal
     }
 
+    /// Record a node's active link generation after its `Hello` commits a `Welcome`.
+    pub(crate) fn mark_connected(&mut self, node_id: &str, generation: i64) {
+        self.live_sessions.insert(node_id.to_owned(), generation);
+    }
+
+    /// Clear a node's live connection guard when its link closes, ignoring obsolete generations.
+    pub(crate) fn mark_disconnected(&mut self, node_id: &str, generation: i64) {
+        if self.live_sessions.get(node_id) == Some(&generation) {
+            self.live_sessions.remove(node_id);
+        }
+    }
+
+    /// Drop any live connection guard for `node_id` (e.g. after revocation or rekey-finish).
+    pub(crate) fn clear_connected(&mut self, node_id: &str) {
+        self.live_sessions.remove(node_id);
+    }
+
+    #[allow(dead_code)] // queried by the link hub lane
+    pub(crate) fn is_connected(&self, node_id: &str, generation: i64) -> bool {
+        self.live_sessions.get(node_id) == Some(&generation)
+    }
+
     /// Run one transaction body under the full protocol, including the automatic ceiling extension.
     pub(crate) fn run<T>(
         &mut self,
@@ -106,6 +130,7 @@ impl Hub {
                     hold,
                     startup_auth_end,
                     journal,
+                    live_sessions,
                     #[cfg(test)]
                     fault,
                     ..
@@ -124,6 +149,7 @@ impl Hub {
                         policy,
                         startup_active: hold.active(auth.mono()),
                         startup_auth_end: *startup_auth_end,
+                        live_sessions: &*live_sessions,
                         intents: &mut intents,
                     };
                     let produced = body(store, &mut ctx)?;
@@ -281,6 +307,7 @@ impl Hub {
             hold,
             startup_auth_end,
             journal,
+            live_sessions: BTreeMap::new(),
             alerts,
             #[cfg(test)]
             fault: None,
