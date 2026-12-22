@@ -40,6 +40,7 @@ struct Lobby {
     store: SocketAddr,
     addr: SocketAddr,
     fingerprint: [u8; 32],
+    reach_echo_key: [u8; 32],
     stop: StopHandle,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
@@ -50,13 +51,17 @@ impl Lobby {
     }
 
     fn with_advertise(advertise: Vec<IpAddr>) -> Self {
+        Self::with_bind("127.0.0.1:0".parse().unwrap(), advertise)
+    }
+
+    fn with_bind(bind: SocketAddr, advertise: Vec<IpAddr>) -> Self {
         let service = crate::native::test_service();
         let store = service.address();
         let config = Config {
             characters: None,
             rotw_enabled: true,
             policy: TransportPolicy::QuicOnly,
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind,
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
             store_addr: store,
             claims: service.claims(),
@@ -76,11 +81,13 @@ impl Lobby {
             let quic = serving.quic();
             (quic.local_addr().unwrap(), quic.fingerprint())
         };
+        let reach_echo_key = serving.reach_echo_key();
         Self {
             _service: Box::new(service),
             store,
             addr,
             fingerprint,
+            reach_echo_key,
             stop,
             thread: Some(thread::spawn(move || serving.run())),
         }
@@ -422,4 +429,71 @@ fn an_operator_listed_address_is_offered() {
         ["203.0.113.9:4000".parse::<SocketAddr>().unwrap()]
     );
     worker.join().unwrap();
+}
+
+#[test]
+fn gateway_quic_endpoint_answers_dual_stack_d2rc_echo_probes() {
+    use d2_transport::quic::{
+        ClientEndpointConfig, ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+        QuicEndpoint, verify_echo_attestation,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let lobby = Lobby::with_bind("[::]:0".parse().unwrap(), Vec::new());
+    let port = lobby.addr.port();
+
+    let v6_client = QuicEndpoint::client(ClientEndpointConfig {
+        bind_addr: Some("[::1]:0".parse().unwrap()),
+        ..ClientEndpointConfig::default()
+    })
+    .unwrap();
+    let v4_client = QuicEndpoint::client(ClientEndpointConfig {
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        ..ClientEndpointConfig::default()
+    })
+    .unwrap();
+
+    let att_v6 = v6_client
+        .probe_reach_echo(
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    let att_v4 = v4_client
+        .probe_reach_echo(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(att_v6.observed_addr, v6_client.local_addr().unwrap());
+    assert_eq!(att_v4.observed_addr, v4_client.local_addr().unwrap());
+    assert!(verify_echo_attestation(
+        &lobby.reach_echo_key,
+        &att_v6,
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+    assert!(verify_echo_attestation(
+        &lobby.reach_echo_key,
+        &att_v4,
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+    let mut wrong_key = lobby.reach_echo_key;
+    wrong_key[0] ^= 0xff;
+    assert!(!verify_echo_attestation(
+        &wrong_key,
+        &att_v4,
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
 }

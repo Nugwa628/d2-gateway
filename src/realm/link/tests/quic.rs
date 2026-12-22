@@ -39,6 +39,10 @@ impl Net {
     }
 
     fn with_deadline(hello_deadline: Duration) -> Self {
+        Self::with_bind("127.0.0.1:0".parse().unwrap(), hello_deadline)
+    }
+
+    fn with_bind(bind: SocketAddr, hello_deadline: Duration) -> Self {
         let rig = Rig::with(HubConfig {
             hello_deadline,
             ..HubConfig::default()
@@ -47,9 +51,7 @@ impl Net {
         let trust = ServerTrust::Pinned {
             fingerprint: identity.fingerprint(),
         };
-        let endpoint = Arc::new(
-            Endpoint::bind("127.0.0.1:0".parse().unwrap(), identity, 1, &rig.hub).unwrap(),
-        );
+        let endpoint = Arc::new(Endpoint::bind(bind, identity, 1, &rig.hub).unwrap());
         let addr = endpoint.local_addr().unwrap();
         let stop = StopHandle::default();
         let server = {
@@ -67,8 +69,13 @@ impl Net {
     }
 
     fn client(&self) -> Arc<QuicEndpoint> {
+        let bind_addr = if self.addr.is_ipv6() {
+            "[::1]:0".parse().unwrap()
+        } else {
+            "127.0.0.1:0".parse().unwrap()
+        };
         QuicEndpoint::client(ClientEndpointConfig {
-            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bind_addr: Some(bind_addr),
             connect_timeout: WAIT,
             ..ClientEndpointConfig::default()
         })
@@ -422,7 +429,10 @@ fn welcome_and_heartbeat_ack_echo_observed_peer_address() {
         panic!("expected Welcome, got {answer:?}");
     };
     let observed = welcome.observed_addr.expect("Welcome echoes observed_addr");
-    assert_eq!(observed.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    assert_eq!(
+        observed.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
     assert_ne!(observed.port(), 0);
     assert_eq!(
         net.rig.hub.online_node("node-a").unwrap().observed_addr,
@@ -474,6 +484,66 @@ fn send_punch_hint_delivers_frame_over_live_quic() {
 }
 
 #[test]
+fn ipv6_official_node_receives_observed_addr_and_ipv6_punch_hint_over_live_quic() {
+    let net = Net::with_bind("[::1]:0".parse().unwrap(), Duration::from_millis(600));
+    let peer = Peer::new(&net, "node-v6", 1);
+    net.enroll("node-v6", 4, &peer.identity);
+    let (_conn, mut stream, answer) = peer.greet(&net, 1);
+    let ControlFrame::Welcome(welcome) = answer else {
+        panic!("expected Welcome, got {answer:?}");
+    };
+    let observed = welcome
+        .observed_addr
+        .expect("Welcome echoes IPv6 observed_addr");
+    assert_eq!(
+        observed.ip(),
+        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    );
+    assert_ne!(observed.port(), 0);
+    assert_eq!(
+        net.rig.hub.online_node("node-v6").unwrap().observed_addr,
+        Some(observed)
+    );
+
+    let mut ep = endpoint(0);
+    ep.candidates = vec!["[2001:db8::10]:4000".parse().unwrap()];
+    ep.node_cert_sha256 = peer.identity.fingerprint();
+    send(
+        &mut stream,
+        &ControlFrame::Heartbeat(d2_link::control::Heartbeat {
+            hb_seq: 1,
+            flags: 0,
+            games: Vec::new(),
+            seats: Vec::new(),
+            endpoint: ep,
+        }),
+    )
+    .unwrap();
+    let ack = until(&mut stream, |frame| match frame {
+        ControlFrame::HeartbeatAck(ack) => Some(ack),
+        _ => None,
+    })
+    .expect("HeartbeatAck on IPv6 control stream");
+    assert_eq!(ack.observed_addr, Some(observed));
+
+    let hint = d2_link::PunchHint {
+        lease_id: 99,
+        lease_epoch: 2,
+        game_uid: 123,
+        ticket_nonce_hash: [0xa5; 32],
+        punch_peer: "[2001:db8::42]:51820".parse().unwrap(),
+        punch_start_hub_ms: 1_700_000_000_900,
+    };
+    assert!(net.rig.hub.send_punch_hint("node-v6", hint));
+    let got = until(&mut stream, |frame| match frame {
+        ControlFrame::PunchHint(h) => Some(h),
+        _ => None,
+    })
+    .expect("IPv6 PunchHint delivered over live QUIC");
+    assert_eq!(got, hint);
+}
+
+#[test]
 fn reload_certs_disconnects_active_revoked_quic_session() {
     let net = Net::new();
     let mut peer = Peer::new(&net, "node-a", 1);
@@ -484,4 +554,97 @@ fn reload_certs_disconnects_active_revoked_quic_session() {
     net.rig.hub.reload_certs().unwrap();
     assert_eq!(closed_with(&conn, &mut stream), Some(Close::Lrev.code()));
     assert!(net.rig.hub.online_nodes().is_empty());
+}
+
+#[test]
+fn link_endpoint_answers_dual_stack_d2rc_echo_probes_and_shares_key_with_gateway() {
+    use crate::realm::gateway::{Config as GwConfig, IdentityPolicy, QuicConfig, Serving};
+    use d2_transport::TransportPolicy;
+    use d2_transport::quic::{
+        CongestionControl, ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+        verify_echo_attestation,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::num::NonZeroU16;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let net = Net::with_bind("[::]:0".parse().unwrap(), Duration::from_millis(600));
+    let port = net.addr.port();
+
+    let v6_client = QuicEndpoint::client(ClientEndpointConfig {
+        bind_addr: Some("[::1]:0".parse().unwrap()),
+        ..ClientEndpointConfig::default()
+    })
+    .unwrap();
+    let v4_client = QuicEndpoint::client(ClientEndpointConfig {
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        ..ClientEndpointConfig::default()
+    })
+    .unwrap();
+
+    let att_v6 = v6_client
+        .probe_reach_echo(
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    let att_v4 = v4_client
+        .probe_reach_echo(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hub_key = net.rig.hub.reach_echo_key();
+    assert_eq!(att_v6.observed_addr, v6_client.local_addr().unwrap());
+    assert_eq!(att_v4.observed_addr, v4_client.local_addr().unwrap());
+    assert!(verify_echo_attestation(
+        &hub_key,
+        &att_v6,
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+    assert!(verify_echo_attestation(
+        &hub_key,
+        &att_v4,
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+
+    // A gateway attached to the same LinkHub reuses its reach_echo_key so :6112 and :6114 verify each other's attestations.
+    let service = crate::native::test_service();
+    let gw_config = GwConfig {
+        characters: None,
+        rotw_enabled: true,
+        policy: TransportPolicy::QuicOnly,
+        bind: "[::]:0".parse().unwrap(),
+        mcp_bind: "127.0.0.1:0".parse().unwrap(),
+        store_addr: service.address(),
+        claims: service.claims(),
+        link_hub: Some(net.rig.hub.clone()),
+        game_port: NonZeroU16::new(4000).unwrap(),
+        realm: "SharedEcho".into(),
+        advertise: Vec::new(),
+        quic: Some(QuicConfig {
+            identity: Identity::generate_self_signed(&["gw.test".into()]).unwrap(),
+            threads: 1,
+            congestion: CongestionControl::Cubic,
+        }),
+    };
+    let gw_stop = StopHandle::default();
+    let serving = Serving::bind_with(gw_config, gw_stop, IdentityPolicy::default()).unwrap();
+    assert_eq!(serving.reach_echo_key(), hub_key);
+    assert!(verify_echo_attestation(
+        &serving.reach_echo_key(),
+        &att_v4,
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
 }

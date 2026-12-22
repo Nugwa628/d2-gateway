@@ -155,6 +155,31 @@ pub(super) fn usable_candidates(
     .then(|| endpoint.candidates.clone())
 }
 
+fn prioritize_observed_candidate(candidates: &mut Vec<SocketAddr>, obs: SocketAddr) {
+    let obs_v6 = obs.is_ipv6();
+    let first_same = candidates
+        .iter()
+        .position(|&c| canonical_addr(c).is_ipv6() == obs_v6);
+    if let Some(existing) = candidates.iter().position(|&c| canonical_addr(c) == obs) {
+        let target = first_same.unwrap_or(existing);
+        candidates.remove(existing);
+        candidates.insert(target, obs);
+        return;
+    }
+    if candidates.len() >= MAX_ENDPOINT_CANDIDATES {
+        let evict = candidates
+            .iter()
+            .rposition(|&c| canonical_addr(c).is_ipv6() == obs_v6)
+            .unwrap_or(candidates.len() - 1);
+        candidates.remove(evict);
+    }
+    let target = candidates
+        .iter()
+        .position(|&c| canonical_addr(c).is_ipv6() == obs_v6)
+        .unwrap_or(0);
+    candidates.insert(target, obs);
+}
+
 /// What the lobby remembers of a link-mode game besides its settings.
 pub(super) struct LinkGame {
     game_uid: i64,
@@ -957,7 +982,11 @@ impl Games {
     }
 
     /// The reserved game is in the lobby once the node confirmed it; the in-flight name and owner are released either way.
-    fn create_commit(&mut self, plan: &CreatePlan, ran: Decision<(i64, OnlineNode)>) -> Decision<u16> {
+    fn create_commit(
+        &mut self,
+        plan: &CreatePlan,
+        ran: Decision<(i64, OnlineNode)>,
+    ) -> Decision<u16> {
         if let Some(link) = self.link.as_mut() {
             link.creating.retain(|c| c.name != plan.name_key);
         }
@@ -1043,19 +1072,56 @@ impl Games {
         if !node.acked_key_ids.contains(&key_id) {
             return Err(DOWN);
         }
-        let candidates =
+        let mut candidates =
             usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
                 .ok_or(DOWN)?;
-        let valid_client = seat.peer_addr.map(canonical_addr).filter(|addr| {
-            addr.port() != 0 && !addr.ip().is_unspecified() && validate_endpoint_ip(addr.ip()).is_ok()
-        });
-        let node_needs_punch = node.tier == ms::REGION_TIER_COMMUNITY
-            || node.observed_addr.map(canonical_addr).is_some_and(|obs| {
-                obs.is_ipv4()
-                    && candidates.iter().any(|&c| canonical_addr(c) == obs)
-                    && !self.advertised.contains(&obs.ip())
+        let valid_peer = |addr: Option<SocketAddr>| {
+            addr.map(canonical_addr).filter(|addr| {
+                addr.port() != 0
+                    && !addr.ip().is_unspecified()
+                    && validate_endpoint_ip(addr.ip()).is_ok()
+            })
+        };
+        let valid_primary = valid_peer(seat.peer_addr);
+        let valid_alt = valid_peer(seat.alt_peer_addr);
+        let node_observed = node
+            .observed_addr
+            .map(canonical_addr)
+            .filter(|addr| {
+                addr.port() != 0
+                    && candidate_ip_allowed(addr.ip(), &self.advertised, self.allow_local_nodes)
+            })
+            .filter(|addr| {
+                !is_local_or_private(addr.ip())
+                    || candidates.iter().all(|c| is_local_or_private(c.ip()))
             });
-        let punch_peer = if node_needs_punch { valid_client } else { None };
+        let is_direct_family = |is_v6: bool, cands: &[SocketAddr]| {
+            node.tier != ms::REGION_TIER_COMMUNITY
+                && cands.iter().any(|&c| {
+                    let c = canonical_addr(c);
+                    c.is_ipv6() == is_v6 && self.advertised.contains(&c.ip())
+                })
+        };
+        if let Some(obs) = node_observed
+            && !is_direct_family(obs.is_ipv6(), &candidates)
+        {
+            prioritize_observed_candidate(&mut candidates, obs);
+        }
+        let has_family = |is_v6: bool| {
+            candidates
+                .iter()
+                .any(|&c| canonical_addr(c).is_ipv6() == is_v6)
+        };
+        let chosen_client = valid_primary
+            .filter(|addr| has_family(addr.is_ipv6()))
+            .or_else(|| valid_alt.filter(|addr| has_family(addr.is_ipv6())));
+        let punch_peer = if let Some(client_addr) = chosen_client {
+            let want_v6 = client_addr.is_ipv6();
+            candidates.sort_by_key(|c| canonical_addr(*c).is_ipv6() != want_v6);
+            (!is_direct_family(want_v6, &candidates)).then_some(client_addr)
+        } else {
+            None
+        };
         let game_uid = link.game_uid;
         let local_id = link.local_id;
         let (edition, character_flags) = (game.edition, game.flags);
@@ -1284,6 +1350,8 @@ pub(in crate::realm::gateway) struct Seat {
     pub conn: Option<u64>,
     /// Client's observed QUIC UDP socket address when known, for D7 hole-punch coordination.
     pub peer_addr: Option<SocketAddr>,
+    /// Client's HMAC-attested alternate-family UDP socket address from `0xE5 kind 2`, if any.
+    pub alt_peer_addr: Option<SocketAddr>,
 }
 
 struct JoinPlan {

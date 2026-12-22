@@ -18,9 +18,13 @@ use super::{
     lock_games, roster,
 };
 use crate::realm::store::Store;
+#[cfg(feature = "quic")]
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 const CREATE_PREF_TTL: Duration = Duration::from_secs(30);
+#[cfg(feature = "quic")]
+const ALT_PEER_ADDR_TTL: Duration = Duration::from_secs(300);
 
 /// Entitlement bit matching `bnet_crypt_vm::ROTW_DLC`.
 const ROTW_DLC_ENTITLEMENT: u32 = 4;
@@ -30,6 +34,10 @@ pub(super) struct Session<'a> {
     rotw_enabled: bool,
     lobby: Option<Lobby>,
     origin: Option<Origin>,
+    #[cfg(feature = "quic")]
+    reach_echo_key: Option<[u8; 32]>,
+    #[cfg(feature = "quic")]
+    alt_peer_addr: Option<(SocketAddr, Instant)>,
     create_pref: CreatePrefSlot,
 }
 
@@ -202,6 +210,10 @@ impl<'a> Session<'a> {
             rotw_enabled,
             lobby: None,
             origin: None,
+            #[cfg(feature = "quic")]
+            reach_echo_key: None,
+            #[cfg(feature = "quic")]
+            alt_peer_addr: None,
             create_pref: CreatePrefSlot::default(),
         }
     }
@@ -212,6 +224,12 @@ impl<'a> Session<'a> {
             origin: Some(origin),
             ..Self::with_rotw_enabled(profile, rotw_enabled)
         }
+    }
+
+    #[cfg(feature = "quic")]
+    pub(super) fn with_reach_echo_key(mut self, key: [u8; 32]) -> Self {
+        self.reach_echo_key = Some(key);
+        self
     }
 
     fn account_rotw_allowed(
@@ -249,6 +267,10 @@ impl<'a> Session<'a> {
             // A second startup cannot switch the connection to another account
             // or leave a previous selection usable after a failed handoff.
             self.create_pref.clear();
+            #[cfg(feature = "quic")]
+            {
+                self.alt_peer_addr = None;
+            }
             let conn = self.origin.as_ref().map(|origin| origin.conn);
             let result = if self.lobby.take().is_none()
                 && let Some(ticket) = tickets.consume(&request, conn)
@@ -280,11 +302,19 @@ impl<'a> Session<'a> {
             return Ok(replies);
         }
 
+        #[cfg(feature = "quic")]
+        let alt_peer_addr = self
+            .alt_peer_addr
+            .filter(|(_, recorded_at)| recorded_at.elapsed() <= ALT_PEER_ADDR_TTL)
+            .map(|(addr, _)| addr);
+        #[cfg(not(feature = "quic"))]
+        let alt_peer_addr = None;
         let lobby = self.lobby.as_mut().ok_or_else(invalid_request)?;
         let seat = games::Seat {
             identity: lobby.identity(),
             conn: self.origin.as_ref().map(|origin| origin.conn.0),
             peer_addr: self.origin.as_ref().and_then(Origin::peer_addr),
+            alt_peer_addr,
         };
         let profile = self.profile;
         let rotw_enabled = self.rotw_enabled;
@@ -437,6 +467,50 @@ impl<'a> Session<'a> {
                         client_rtts,
                         created_at: Instant::now(),
                     });
+                    return Ok(Vec::new());
+                }
+                mc::RealmRegions::AltReachAddr {
+                    observed_addr,
+                    issued_unix_secs,
+                    hmac,
+                } => {
+                    #[cfg(feature = "quic")]
+                    if let Some(key) = self.reach_echo_key {
+                        let addr =
+                            d2_transport::udp::canonical_addr(SocketAddr::from(observed_addr));
+                        let primary = self
+                            .origin
+                            .as_ref()
+                            .and_then(Origin::peer_addr)
+                            .map(d2_transport::udp::canonical_addr);
+                        let alt_family = primary.is_none_or(|p| p.is_ipv6() != addr.is_ipv6());
+                        let valid_addr = addr.port() != 0
+                            && !addr.ip().is_unspecified()
+                            && d2_transport::udp::validate_endpoint_ip(addr.ip()).is_ok();
+                        let now_unix_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let att = d2_transport::quic::ReachEchoAttestation {
+                            observed_addr: addr,
+                            issued_unix_secs,
+                            hmac,
+                        };
+                        if alt_family
+                            && valid_addr
+                            && d2_transport::quic::verify_echo_attestation(
+                                &key,
+                                &att,
+                                now_unix_secs,
+                                d2_transport::quic::ECHO_DEFAULT_MAX_AGE_SECS,
+                                d2_transport::quic::ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+                            )
+                        {
+                            self.alt_peer_addr = Some((addr, Instant::now()));
+                        }
+                    }
+                    #[cfg(not(feature = "quic"))]
+                    let _ = (observed_addr, issued_unix_secs, hmac);
                     return Ok(Vec::new());
                 }
             },

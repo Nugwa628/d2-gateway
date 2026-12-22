@@ -524,6 +524,7 @@ pub(crate) fn seat(
 pub(crate) struct Seen {
     pub(crate) creates: Vec<CreateGameRequest>,
     pub(crate) offers: Vec<(SeatOffer, SeatRecord)>,
+    pub(crate) punch_hints: Vec<d2_link::PunchHint>,
 }
 
 /// How the simulated node answers; the test flips these between calls.
@@ -625,6 +626,9 @@ impl Sim {
                                 ok,
                             });
                         }
+                        Outbound::Frame(ControlFrame::PunchHint(hint)) => {
+                            lock(&seen).punch_hints.push(hint);
+                        }
                         _ => {}
                     }
                 }
@@ -655,6 +659,12 @@ impl Sim {
     /// Stop answering and hand the connection back.
     pub(crate) fn finish(&mut self) -> Conn {
         self.stop.store(true, Ordering::Release);
-        self.thread.take().unwrap().join().unwrap()
+        let conn = self.thread.take().unwrap().join().unwrap();
+        for out in conn.inbox.drain() {
+            if let Outbound::Frame(ControlFrame::PunchHint(hint)) = out {
+                lock(&self.seen).punch_hints.push(hint);
+            }
+        }
+        conn
     }
 }

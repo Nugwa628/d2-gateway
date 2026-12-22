@@ -420,7 +420,7 @@ pub(crate) struct LiveSession {
     tier: u8,
     hello_max_seats: u16,
     meta: Mutex<NodeMeta>,
-    observed_addr: Option<SocketAddr>,
+    observed_addr: Mutex<Option<SocketAddr>>,
     cert_sha256: [u8; 32],
     endpoint: Mutex<GsEndpoint>,
     acked: Mutex<BTreeSet<u8>>,
@@ -464,6 +464,10 @@ impl LiveSession {
             .min(u16::try_from(node.max_seats).unwrap_or(u16::MAX));
     }
 
+    pub(crate) fn update_observed_addr(&self, addr: SocketAddr) {
+        *lock(&self.observed_addr) = Some(addr);
+    }
+
     pub(super) fn online(&self) -> OnlineNode {
         let meta = lock(&self.meta).clone();
         OnlineNode {
@@ -478,7 +482,7 @@ impl LiveSession {
             region: meta.region,
             label: meta.label,
             host_name: meta.host_name,
-            observed_addr: self.observed_addr,
+            observed_addr: *lock(&self.observed_addr),
         }
     }
 
@@ -611,7 +615,7 @@ impl LiveSession {
                         hub_unix_ms: self.hub.hub_unix_ms(),
                         granted_ttl_ms: u32::try_from(out.granted_ttl_ms).unwrap_or(0),
                         verdicts,
-                        observed_addr: self.observed_addr,
+                        observed_addr: *lock(&self.observed_addr),
                     }));
                 })
             }
@@ -1198,7 +1202,8 @@ pub(super) fn format_hello_refusal(
         )),
         "link version mismatch" => Some(format!(
             " expected={} got={}",
-            d2_link::LINK_PROTOCOL_VERSION, hello.version,
+            d2_link::LINK_PROTOCOL_VERSION,
+            hello.version,
         )),
         "no supported edition" => Some(format!(
             " supported=0x{:x} got=0x{:x}",
@@ -1265,11 +1270,24 @@ impl Handler {
         self.live.as_ref()
     }
 
+    pub(crate) fn refresh_observed_addr(&mut self, addr: Option<SocketAddr>) {
+        let Some(addr) = addr else {
+            return;
+        };
+        self.observed_addr = Some(addr);
+        if let Some(live) = &self.live {
+            live.update_observed_addr(addr);
+        }
+    }
+
     pub(crate) fn on_frame(&mut self, frame: ControlFrame) -> Flow {
         match (&self.live, frame) {
             (None, ControlFrame::Hello(hello)) => self.hello(&hello),
             (None, _) => {
-                eprintln!("{}", format_non_hello_refusal(Close::Lpro, self.fingerprint));
+                eprintln!(
+                    "{}",
+                    format_non_hello_refusal(Close::Lpro, self.fingerprint)
+                );
                 self.refuse_unwelcomed(Close::Lpro)
             }
             (Some(live), frame) => live.on_frame(frame),
@@ -1367,10 +1385,9 @@ impl Handler {
         }
         let tier = u8::try_from(node.tier).unwrap_or(1);
         let audit_verifier = match latest_audit {
-            Some(last) => AuditChainVerifier::from_checkpoint(
-                last.seq.saturating_add(1),
-                last.record_digest,
-            ),
+            Some(last) => {
+                AuditChainVerifier::from_checkpoint(last.seq.saturating_add(1), last.record_digest)
+            }
             None => AuditChainVerifier::new(),
         };
         let Admitted {
@@ -1394,7 +1411,7 @@ impl Handler {
                 host_name: node.host_name,
                 max_seats,
             }),
-            observed_addr: self.observed_addr,
+            observed_addr: Mutex::new(self.observed_addr),
             cert_sha256: fingerprint,
             endpoint: Mutex::new(normalize_endpoint(hello.endpoint.clone(), tier)),
             acked: Mutex::new(acked),

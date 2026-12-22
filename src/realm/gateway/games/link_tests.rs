@@ -87,6 +87,7 @@ fn seat(conn: u64) -> Seat {
         identity: Some(identity()),
         conn: Some(conn),
         peer_addr: None,
+        alt_peer_addr: None,
     }
 }
 
@@ -478,22 +479,23 @@ fn a_late_snapshot_of_a_revoked_node_does_not_keep_a_game_name() {
     assert!(games.find(&row.name).is_some());
     let revoked = rig.link(|l| l.node_revoke("node-a")).unwrap();
     rig.hub.enforce(&revoked).unwrap();
-    rig.hub.push_lobby(crate::realm::link::LobbyEvent::Snapshot {
-        node_id: "node-a".into(),
-        gsid: 3,
-        games: vec![crate::native::link_pg::tx::games::SnapshotEntry {
-            game_uid: uid,
-            local_id: 1,
-            mgen: 1,
-            name: row.name.clone(),
-            password_digest: None,
-            difficulty: row.difficulty,
-            game_flags: row.game_flags,
-            creator_level: row.creator_level,
-            level_difference: row.level_difference,
-            max_players: row.max_players,
-        }],
-    });
+    rig.hub
+        .push_lobby(crate::realm::link::LobbyEvent::Snapshot {
+            node_id: "node-a".into(),
+            gsid: 3,
+            games: vec![crate::native::link_pg::tx::games::SnapshotEntry {
+                game_uid: uid,
+                local_id: 1,
+                mgen: 1,
+                name: row.name.clone(),
+                password_digest: None,
+                difficulty: row.difficulty,
+                game_flags: row.game_flags,
+                creator_level: row.creator_level,
+                level_difference: row.level_difference,
+                max_players: row.max_players,
+            }],
+        });
     games.tick().unwrap();
     assert!(games.find(&row.name).is_none());
     assert!(games.games.is_empty());
@@ -576,6 +578,7 @@ fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_di
         }),
         conn: Some(8),
         peer_addr: None,
+        alt_peer_addr: None,
     };
     let empty_pw = Access::Shared(&w.games)
         .join(&rival, &join_req("Arena", ""), true, true, &rival_seat)
@@ -1184,6 +1187,7 @@ fn tickets_are_refused_without_an_identity_an_acknowledged_key_or_a_live_node() 
         identity: None,
         conn: Some(7),
         peer_addr: None,
+        alt_peer_addr: None,
     };
     let refused = w.join("Arena", "", &anonymous);
     assert_eq!(refused.reply.result, result::LOGON_FAILED);
@@ -1321,6 +1325,7 @@ fn a_failed_same_connection_retry_clears_its_superseded_predecessor_reservation(
         }),
         conn: Some(9),
         peer_addr: None,
+        alt_peer_addr: None,
     };
     let joined = Access::Shared(&w.games)
         .join(&rival, &join_req("Solo", ""), true, true, &rival_seat)
@@ -1804,6 +1809,7 @@ fn linked_gateway_offers_remote_public_dual_stack_node_and_excludes_unallowed_pr
         }),
         conn: Some(8),
         peer_addr: None,
+        alt_peer_addr: None,
     };
     let lan_created = Access::Shared(&games)
         .create(&bob, &create_req("LanGame", ""), None, true, true)
@@ -2190,7 +2196,14 @@ fn auto_scheduler_picks_lowest_rtt_official_region_and_strictly_excludes_communi
         ],
     };
     let created = Access::Shared(&games)
-        .create_with_preference(&hero(), &create_req("FastAuto", ""), None, true, true, &pref)
+        .create_with_preference(
+            &hero(),
+            &create_req("FastAuto", ""),
+            None,
+            true,
+            true,
+            &pref,
+        )
         .unwrap();
     assert_eq!(created.result, result::OK);
     assert_eq!(lock(&jp_sim.seen).creates.len(), 1);
@@ -2504,6 +2517,7 @@ fn join_emits_punch_hint_for_community_and_reflexive_ipv4_nodes_only() {
         }),
         conn: Some(conn),
         peer_addr,
+        alt_peer_addr: None,
     };
 
     // 1. Community tier-2 node emits 0x0093 PunchHint with SHA-256(ticket.nonce) and JoinReach::Punch.
@@ -2656,4 +2670,603 @@ fn join_emits_punch_hint_for_community_and_reflexive_ipv4_nodes_only() {
     assert_eq!(refl_hints[0].punch_peer, client_addr);
 
     assert!(lock(&direct_sim.seen).punch_hints.is_empty());
+}
+
+#[test]
+fn join_punch_and_candidate_priority_cover_official_ipv6_dual_stack_community_and_mismatch() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    let mk_player = |account: &str, name: &str, user_byte: u8| {
+        seed_character(&rig, account, name);
+        rig.link(|l| l.bind(account, [user_byte; 32])).unwrap();
+        let mut h = hero();
+        h.account = account.into();
+        h.name = name.into();
+        h
+    };
+    let alice = mk_player("alice", "Iris", 0x61);
+    let bob = mk_player("bob", "Nova", 0x62);
+    let carol = mk_player("carol", "Vex", 0x63);
+    let dave = mk_player("dave", "Tal", 0x64);
+    let erin = mk_player("erin", "Lyra", 0x65);
+    let frank = mk_player("frank", "Orin", 0x66);
+    let grace = mk_player("grace", "Nyx", 0x67);
+    let heidi = mk_player("heidi", "Kira", 0x68);
+    let ivan = mk_player("ivan", "Zed", 0x69);
+
+    let adv_v4: SocketAddr = format!("{ADVERTISED}:4000").parse().unwrap();
+    let adv_v6: SocketAddr = "[2001:db8:1::7]:4000".parse().unwrap();
+    let adv_v4_ephem: SocketAddr = format!("{ADVERTISED}:55555").parse().unwrap();
+
+    let v6_c1: SocketAddr = "[2001:db8:2::1]:4000".parse().unwrap();
+    let v6_c2: SocketAddr = "[2001:db8:2::2]:4000".parse().unwrap();
+    let v6_c3: SocketAddr = "[2001:db8:2::3]:4000".parse().unwrap();
+    let v6_c4: SocketAddr = "[2001:db8:2::4]:4000".parse().unwrap();
+    let v6_live: SocketAddr = "[2001:db8:2::99]:45678".parse().unwrap();
+
+    let dual_v4: SocketAddr = "198.51.100.70:4000".parse().unwrap();
+    let dual_v6_stable: SocketAddr = "[2001:db8:3::10]:4000".parse().unwrap();
+    let dual_v6_live: SocketAddr = "[2001:db8:3::88]:46789".parse().unwrap();
+
+    let v4_only: SocketAddr = "198.51.100.80:4000".parse().unwrap();
+    let comm_v4: SocketAddr = "198.51.100.90:4001".parse().unwrap();
+    let comm_v6: SocketAddr = "[2001:db8:4::90]:4001".parse().unwrap();
+
+    let client_v4: SocketAddr = "198.51.100.42:51820".parse().unwrap();
+    let client_v6: SocketAddr = "[2001:db8:9::42]:51820".parse().unwrap();
+
+    // Official directly-advertised dual-stack node (both v4 and v6 advertised).
+    let (_direct, direct_conn) = up_official(
+        &rig,
+        "fi-direct-ds",
+        20,
+        0x51,
+        "eu-fi",
+        "Finland Direct",
+        vec![adv_v4, adv_v6],
+        Some(adv_v4_ephem),
+        key,
+    );
+    // Official tier-1 IPv6-only residential node with 4 candidates and a distinct live observed_addr.
+    let (_v6_full, v6_full_conn) = up_official(
+        &rig,
+        "jp-v6-full",
+        21,
+        0x52,
+        "jp-v6",
+        "Tokyo IPv6",
+        vec![v6_c1, v6_c2, v6_c3, v6_c4],
+        Some(v6_live),
+        key,
+    );
+    // Official tier-1 dual-stack residential node ([v4, v6_stable]) with observed_addr = v6_live.
+    let (_dual, dual_conn) = up_official(
+        &rig,
+        "jp-dual",
+        22,
+        0x53,
+        "jp-ds",
+        "Okinawa Dual",
+        vec![dual_v4, dual_v6_stable],
+        Some(dual_v6_live),
+        key,
+    );
+    // Official tier-1 IPv4-only node (for IPv6 client family-mismatch check).
+    let (_v4_node, v4_conn) = up_official(
+        &rig,
+        "us-v4-only",
+        23,
+        0x54,
+        "us-v4",
+        "US IPv4",
+        vec![v4_only],
+        Some(v4_only),
+        key,
+    );
+    // Community tier-2 dual-stack node (both IPv4 and IPv6 clients must punch).
+    let (comm, comm_conn) = up_community(
+        &rig,
+        0xC5,
+        "DualComm",
+        0x55,
+        "eu-fi",
+        "Dual Comm",
+        8,
+        vec![comm_v4, comm_v6],
+        Some(comm_v6),
+        key,
+    );
+
+    let mut direct_sim = PunchSim::start(direct_conn);
+    let mut v6_full_sim = PunchSim::start(v6_full_conn);
+    let mut dual_sim = PunchSim::start(dual_conn);
+    let mut v4_sim = PunchSim::start(v4_conn);
+    let mut comm_sim = PunchSim::start(comm_conn);
+
+    let mut g = linked_games(&rig);
+    g.allow_advertised(adv_v6.ip());
+    let games = Arc::new(Mutex::new(g));
+
+    let mk_seat = |user_byte: u8, conn: u64, peer_addr: Option<SocketAddr>| Seat {
+        identity: Some(VerifiedIdentity {
+            user_hash: [user_byte; 32],
+            entitlements: 7,
+        }),
+        conn: Some(conn),
+        peer_addr,
+        alt_peer_addr: None,
+    };
+    let mk_game = |player: &Selected, name: &str, region: &str, allow_community: bool| {
+        let pref = CreatePreference {
+            preferred_region: Some(region.into()),
+            allow_community,
+            client_rtts: Vec::new(),
+        };
+        assert_eq!(
+            Access::Shared(&games)
+                .create_with_preference(player, &create_req(name, ""), None, true, true, &pref)
+                .unwrap()
+                .result,
+            result::OK
+        );
+    };
+
+    // 1. Official tier-1 IPv6 node with 4 candidates prioritizes observed_addr at index 0 and emits PunchHint.
+    mk_game(&alice, "V6Full", "jp-v6", false);
+    let j_v6 = Access::Shared(&games)
+        .join(
+            &alice,
+            &join_req("V6Full", ""),
+            true,
+            true,
+            &mk_seat(0x61, 101, Some(client_v6)),
+        )
+        .unwrap();
+    assert_eq!(j_v6.reply.result, result::OK);
+    let ep_v6 = j_v6.endpoint.unwrap();
+    assert_eq!(ep_v6.reach, JoinReach::Punch);
+    assert!(!ep_v6.player_hosted);
+    assert_eq!(ep_v6.candidates, vec![v6_live, v6_c1, v6_c2, v6_c3]);
+
+    // 2. Family mismatch: IPv4 client joining IPv6-only official node -> Direct, zero PunchHints.
+    let j_v4_on_v6 = Access::Shared(&games)
+        .join(
+            &bob,
+            &join_req("V6Full", ""),
+            true,
+            true,
+            &mk_seat(0x62, 102, Some(client_v4)),
+        )
+        .unwrap();
+    assert_eq!(j_v4_on_v6.reply.result, result::OK);
+    assert_eq!(j_v4_on_v6.endpoint.unwrap().reach, JoinReach::Direct);
+
+    // 3. Dual-stack official tier-1 node + IPv6 client puts v6_live first, preserves v4, emits PunchHint.
+    mk_game(&carol, "DualGame", "jp-ds", false);
+    let j_dual = Access::Shared(&games)
+        .join(
+            &carol,
+            &join_req("DualGame", ""),
+            true,
+            true,
+            &mk_seat(0x63, 103, Some(client_v6)),
+        )
+        .unwrap();
+    assert_eq!(j_dual.reply.result, result::OK);
+    let ep_dual = j_dual.endpoint.unwrap();
+    assert_eq!(ep_dual.reach, JoinReach::Punch);
+    assert!(!ep_dual.player_hosted);
+    assert_eq!(
+        ep_dual.candidates,
+        vec![dual_v6_live, dual_v6_stable, dual_v4]
+    );
+
+    // 4. Family mismatch: IPv6 client joining IPv4-only node -> Direct, zero PunchHints.
+    mk_game(&dave, "V4Only", "us-v4", false);
+    let j_v6_on_v4 = Access::Shared(&games)
+        .join(
+            &dave,
+            &join_req("V4Only", ""),
+            true,
+            true,
+            &mk_seat(0x64, 104, Some(client_v6)),
+        )
+        .unwrap();
+    assert_eq!(j_v6_on_v4.reply.result, result::OK);
+    assert_eq!(j_v6_on_v4.endpoint.unwrap().reach, JoinReach::Direct);
+
+    // 5. Directly-advertised dual-stack official node stays Direct with zero PunchHints for both IPv4 & IPv6.
+    mk_game(&erin, "DirectDS", "eu-fi", false);
+    let j_dir_v4 = Access::Shared(&games)
+        .join(
+            &erin,
+            &join_req("DirectDS", ""),
+            true,
+            true,
+            &mk_seat(0x65, 105, Some(client_v4)),
+        )
+        .unwrap();
+    assert_eq!(j_dir_v4.reply.result, result::OK);
+    let ep_dir_v4 = j_dir_v4.endpoint.unwrap();
+    assert_eq!(ep_dir_v4.reach, JoinReach::Direct);
+    assert_eq!(ep_dir_v4.candidates, vec![adv_v4, adv_v6]);
+
+    let j_dir_v6 = Access::Shared(&games)
+        .join(
+            &frank,
+            &join_req("DirectDS", ""),
+            true,
+            true,
+            &mk_seat(0x66, 106, Some(client_v6)),
+        )
+        .unwrap();
+    assert_eq!(j_dir_v6.reply.result, result::OK);
+    let ep_dir_v6 = j_dir_v6.endpoint.unwrap();
+    assert_eq!(ep_dir_v6.reach, JoinReach::Direct);
+    assert_eq!(ep_dir_v6.candidates, vec![adv_v6, adv_v4]);
+
+    // 6. Community tier-2 node punches for both IPv4 and IPv6 clients with matching family first.
+    mk_game(&grace, "CommDS", &comm.id, true);
+    let j_comm_v4 = Access::Shared(&games)
+        .join(
+            &grace,
+            &join_req("CommDS", ""),
+            true,
+            true,
+            &mk_seat(0x67, 107, Some(client_v4)),
+        )
+        .unwrap();
+    assert_eq!(j_comm_v4.reply.result, result::OK);
+    let ep_comm_v4 = j_comm_v4.endpoint.unwrap();
+    assert_eq!(ep_comm_v4.reach, JoinReach::Punch);
+    assert_eq!(ep_comm_v4.candidates, vec![comm_v4, comm_v6]);
+
+    let j_comm_v6 = Access::Shared(&games)
+        .join(
+            &heidi,
+            &join_req("CommDS", ""),
+            true,
+            true,
+            &mk_seat(0x68, 108, Some(client_v6)),
+        )
+        .unwrap();
+    assert_eq!(j_comm_v6.reply.result, result::OK);
+    let ep_comm_v6 = j_comm_v6.endpoint.unwrap();
+    assert_eq!(ep_comm_v6.reach, JoinReach::Punch);
+    assert_eq!(ep_comm_v6.candidates, vec![comm_v6, comm_v4]);
+
+    // 7. Unknown client port stays Direct on non-direct official node.
+    let j_no_port = Access::Shared(&games)
+        .join(
+            &ivan,
+            &join_req("DualGame", ""),
+            true,
+            true,
+            &mk_seat(0x69, 109, None),
+        )
+        .unwrap();
+    assert_eq!(j_no_port.reply.result, result::OK);
+    assert_eq!(j_no_port.endpoint.unwrap().reach, JoinReach::Direct);
+
+    let _ = direct_sim.finish();
+    let _ = v6_full_sim.finish();
+    let _ = dual_sim.finish();
+    let _ = v4_sim.finish();
+    let _ = comm_sim.finish();
+
+    assert!(lock(&direct_sim.seen).punch_hints.is_empty());
+    let v6_hints = lock(&v6_full_sim.seen).punch_hints.clone();
+    assert_eq!(v6_hints.len(), 1);
+    assert_eq!(v6_hints[0].punch_peer, client_v6);
+    let dual_hints = lock(&dual_sim.seen).punch_hints.clone();
+    assert_eq!(dual_hints.len(), 1);
+    assert_eq!(dual_hints[0].punch_peer, client_v6);
+    assert!(lock(&v4_sim.seen).punch_hints.is_empty());
+    let comm_hints = lock(&comm_sim.seen).punch_hints.clone();
+    assert_eq!(comm_hints.len(), 2);
+    assert_eq!(comm_hints[0].punch_peer, client_v4);
+    assert_eq!(comm_hints[1].punch_peer, client_v6);
+}
+
+#[test]
+fn refresh_observed_addr_updates_online_node_heartbeat_ack_and_join_candidate_priority() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    seed_character(&rig, "alice", "Iris");
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+
+    let stable_v6: SocketAddr = "[2001:db8:5::10]:4000".parse().unwrap();
+    let initial_obs: SocketAddr = "[2001:db8:5::11]:41000".parse().unwrap();
+    let migrated_obs: SocketAddr = "[2001:db8:5::22]:42000".parse().unwrap();
+    let client_v6: SocketAddr = "[2001:db8:9::55]:51820".parse().unwrap();
+
+    let (_node, mut conn) = up_official(
+        &rig,
+        "jp-mig",
+        25,
+        0x59,
+        "jp-mig",
+        "Migrate Test",
+        vec![stable_v6],
+        Some(initial_obs),
+        key,
+    );
+    assert_eq!(
+        rig.hub.online_node("jp-mig").unwrap().observed_addr,
+        Some(initial_obs)
+    );
+
+    conn.handler.refresh_observed_addr(Some(migrated_obs));
+    assert_eq!(
+        rig.hub.online_node("jp-mig").unwrap().observed_addr,
+        Some(migrated_obs)
+    );
+    let ep = GsEndpoint {
+        candidates: vec![stable_v6],
+        node_cert_sha256: [0x59; 32],
+        player_hosted: false,
+    };
+    let (flow, replies) = conn.send(ControlFrame::Heartbeat(ctl::Heartbeat {
+        hb_seq: 1,
+        flags: 0,
+        games: Vec::new(),
+        seats: Vec::new(),
+        endpoint: ep,
+    }));
+    assert_eq!(flow, Flow::Continue);
+    let ack = replies
+        .into_iter()
+        .find_map(|f| match f {
+            ControlFrame::HeartbeatAck(ack) => Some(ack),
+            _ => None,
+        })
+        .expect("HeartbeatAck after migration");
+    assert_eq!(ack.observed_addr, Some(migrated_obs));
+
+    let mut sim = PunchSim::start(conn);
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    let pref = CreatePreference {
+        preferred_region: Some("jp-mig".into()),
+        allow_community: false,
+        client_rtts: Vec::new(),
+    };
+    assert_eq!(
+        Access::Shared(&games)
+            .create_with_preference(&hero(), &create_req("MigGame", ""), None, true, true, &pref)
+            .unwrap()
+            .result,
+        result::OK
+    );
+    let joined = Access::Shared(&games)
+        .join(
+            &hero(),
+            &join_req("MigGame", ""),
+            true,
+            true,
+            &Seat {
+                identity: Some(identity()),
+                conn: Some(200),
+                peer_addr: Some(client_v6),
+                alt_peer_addr: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(joined.reply.result, result::OK);
+    let joined_ep = joined.endpoint.unwrap();
+    assert_eq!(joined_ep.reach, JoinReach::Punch);
+    assert_eq!(joined_ep.candidates, vec![migrated_obs, stable_v6]);
+
+    let _ = sim.finish();
+    let hints = lock(&sim.seen).punch_hints.clone();
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].punch_peer, client_v6);
+}
+
+#[test]
+fn cross_family_alt_peer_addr_matrix_selects_matching_family_and_preserves_direct() {
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    let mk_hero = |account: &str, name: &str, user_byte: u8| {
+        seed_character(&rig, account, name);
+        rig.link(|l| l.bind(account, [user_byte; 32])).unwrap();
+        let mut h = hero();
+        h.account = account.into();
+        h.name = name.into();
+        h
+    };
+    let alice = mk_hero("alice", "Alice", 0x71);
+    let bob = mk_hero("bob", "Bob", 0x72);
+    let carol = mk_hero("carol", "Carol", 0x73);
+    let dave = mk_hero("dave", "Dave", 0x74);
+    let erin = mk_hero("erin", "Erin", 0x75);
+
+    let comm_v4: SocketAddr = "198.51.100.91:4001".parse().unwrap();
+    let ds_v6: SocketAddr = "[2001:db8:6::10]:4000".parse().unwrap();
+    let ds_v4: SocketAddr = "198.51.100.92:4000".parse().unwrap();
+    let direct_v4: SocketAddr = format!("{ADVERTISED}:4000").parse().unwrap();
+    let v6_only: SocketAddr = "[2001:db8:6::20]:4000".parse().unwrap();
+
+    let client_v6: SocketAddr = "[2001:db8:9::61]:51820".parse().unwrap();
+    let client_v4: SocketAddr = "198.51.100.61:51821".parse().unwrap();
+    let v4_only_client: SocketAddr = "198.51.100.62:51822".parse().unwrap();
+
+    let (comm, comm_conn) = up_community(
+        &rig,
+        0xD1,
+        "OcHost",
+        0x61,
+        "oc-v4",
+        "Oceania V4",
+        8,
+        vec![comm_v4],
+        Some(comm_v4),
+        key,
+    );
+    let (_ds, ds_conn) = up_official(
+        &rig,
+        "official-ds",
+        30,
+        0x62,
+        "jp-ds",
+        "Dual Stack Official",
+        vec![ds_v6, ds_v4],
+        Some(ds_v6),
+        key,
+    );
+    let (_direct, direct_conn) = up_official(
+        &rig,
+        "fi-1",
+        31,
+        0x63,
+        "eu-fi",
+        "Finland Direct",
+        vec![direct_v4],
+        Some(direct_v4),
+        key,
+    );
+    let (_v6_node, v6_conn) = up_official(
+        &rig,
+        "official-v6",
+        32,
+        0x64,
+        "jp-v6",
+        "IPv6 Official",
+        vec![v6_only],
+        Some(v6_only),
+        key,
+    );
+
+    let mut comm_sim = PunchSim::start(comm_conn);
+    let mut ds_sim = PunchSim::start(ds_conn);
+    let mut direct_sim = PunchSim::start(direct_conn);
+    let mut v6_sim = PunchSim::start(v6_conn);
+
+    let games = Arc::new(Mutex::new(linked_games(&rig)));
+    let mk_seat = |user_byte: u8,
+                   conn: u64,
+                   peer_addr: Option<SocketAddr>,
+                   alt_peer_addr: Option<SocketAddr>| Seat {
+        identity: Some(VerifiedIdentity {
+            user_hash: [user_byte; 32],
+            entitlements: 7,
+        }),
+        conn: Some(conn),
+        peer_addr,
+        alt_peer_addr,
+    };
+    let mk_game = |player: &Selected, name: &str, region: &str, allow_community: bool| {
+        let pref = CreatePreference {
+            preferred_region: Some(region.into()),
+            allow_community,
+            client_rtts: Vec::new(),
+        };
+        assert_eq!(
+            Access::Shared(&games)
+                .create_with_preference(player, &create_req(name, ""), None, true, true, &pref)
+                .unwrap()
+                .result,
+            result::OK
+        );
+    };
+
+    // 1. Dual-stack IPv6-connected client (alt = V4) joining IPv4-only community node -> punches V4.
+    mk_game(&alice, "CommV4", &comm.id, true);
+    let j_comm = Access::Shared(&games)
+        .join(
+            &alice,
+            &join_req("CommV4", ""),
+            true,
+            true,
+            &mk_seat(0x71, 301, Some(client_v6), Some(client_v4)),
+        )
+        .unwrap();
+    assert_eq!(j_comm.reply.result, result::OK);
+    let ep_comm = j_comm.endpoint.unwrap();
+    assert_eq!(ep_comm.reach, JoinReach::Punch);
+    assert!(ep_comm.player_hosted);
+    assert_eq!(ep_comm.candidates, vec![comm_v4]);
+
+    // 2. Dual-stack IPv6-connected client (alt = V4) joining dual-stack official node -> prefers primary V6.
+    mk_game(&bob, "DualOff", "jp-ds", false);
+    let j_ds_v6 = Access::Shared(&games)
+        .join(
+            &bob,
+            &join_req("DualOff", ""),
+            true,
+            true,
+            &mk_seat(0x72, 302, Some(client_v6), Some(client_v4)),
+        )
+        .unwrap();
+    assert_eq!(j_ds_v6.reply.result, result::OK);
+    let ep_ds_v6 = j_ds_v6.endpoint.unwrap();
+    assert_eq!(ep_ds_v6.reach, JoinReach::Punch);
+    assert!(!ep_ds_v6.player_hosted);
+    assert_eq!(ep_ds_v6.candidates, vec![ds_v6, ds_v4]);
+
+    // 3. IPv4-only client (alt = None) joining dual-stack official node -> reorders [V4, V6] and punches V4.
+    let j_ds_v4 = Access::Shared(&games)
+        .join(
+            &carol,
+            &join_req("DualOff", ""),
+            true,
+            true,
+            &mk_seat(0x73, 303, Some(v4_only_client), None),
+        )
+        .unwrap();
+    assert_eq!(j_ds_v4.reply.result, result::OK);
+    let ep_ds_v4 = j_ds_v4.endpoint.unwrap();
+    assert_eq!(ep_ds_v4.reach, JoinReach::Punch);
+    assert_eq!(ep_ds_v4.candidates, vec![ds_v4, ds_v6]);
+
+    // 4. Directly-advertised official IPv4 node joined by IPv6-connected client (alt = V4) -> stays Direct.
+    mk_game(&dave, "DirectV4", "eu-fi", false);
+    let j_direct = Access::Shared(&games)
+        .join(
+            &dave,
+            &join_req("DirectV4", ""),
+            true,
+            true,
+            &mk_seat(0x74, 304, Some(client_v6), Some(client_v4)),
+        )
+        .unwrap();
+    assert_eq!(j_direct.reply.result, result::OK);
+    let ep_direct = j_direct.endpoint.unwrap();
+    assert_eq!(ep_direct.reach, JoinReach::Direct);
+    assert_eq!(ep_direct.candidates, vec![direct_v4]);
+
+    // 5. Dual-stack IPv4-connected client (alt = V6) joining IPv6-only official node -> punches V6.
+    mk_game(&erin, "OnlyV6", "jp-v6", false);
+    let j_v6 = Access::Shared(&games)
+        .join(
+            &erin,
+            &join_req("OnlyV6", ""),
+            true,
+            true,
+            &mk_seat(0x75, 305, Some(client_v4), Some(client_v6)),
+        )
+        .unwrap();
+    assert_eq!(j_v6.reply.result, result::OK);
+    let ep_v6 = j_v6.endpoint.unwrap();
+    assert_eq!(ep_v6.reach, JoinReach::Punch);
+    assert_eq!(ep_v6.candidates, vec![v6_only]);
+
+    let _ = comm_sim.finish();
+    let _ = ds_sim.finish();
+    let _ = direct_sim.finish();
+    let _ = v6_sim.finish();
+
+    let comm_hints = lock(&comm_sim.seen).punch_hints.clone();
+    assert_eq!(comm_hints.len(), 1);
+    assert_eq!(comm_hints[0].punch_peer, client_v4);
+
+    let ds_hints = lock(&ds_sim.seen).punch_hints.clone();
+    assert_eq!(ds_hints.len(), 2);
+    assert_eq!(ds_hints[0].punch_peer, client_v6);
+    assert_eq!(ds_hints[1].punch_peer, v4_only_client);
+
+    assert!(lock(&direct_sim.seen).punch_hints.is_empty());
+
+    let v6_hints = lock(&v6_sim.seen).punch_hints.clone();
+    assert_eq!(v6_hints.len(), 1);
+    assert_eq!(v6_hints[0].punch_peer, client_v6);
 }

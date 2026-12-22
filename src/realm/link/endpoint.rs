@@ -53,6 +53,7 @@ impl Endpoint {
         config.max_unwelcomed_per_fingerprint = UNWELCOMED_PER_FINGERPRINT;
         config.max_unwelcomed_total = UNWELCOMED_TOTAL;
         let (endpoint, listener) = QuicEndpoint::server(config)?;
+        endpoint.enable_reach_echo(hub.reach_echo_key());
         Ok(Self {
             endpoint,
             listener,
@@ -204,16 +205,17 @@ fn serve_connection(hub: &LinkHub, conn: &QuicConn) {
             return;
         }
         let _ = stream.set_read_timeout(None);
-        control_loop(&mut handler, &mut stream);
+        control_loop(conn, &mut handler, &mut stream);
         handler.end(Close::Lbye);
     });
 }
 
 /// Every control frame after `Welcome`; any wire violation closes with `LPRO`.
-fn control_loop(handler: &mut Handler, stream: &mut QuicStream) {
+fn control_loop(conn: &QuicConn, handler: &mut Handler, stream: &mut QuicStream) {
     loop {
         match read_control_frame(stream) {
             Ok(frame) => {
+                handler.refresh_observed_addr(sanitize_observed_addr(conn.remote_address()));
                 if handler.on_frame(frame) != Flow::Continue {
                     return;
                 }

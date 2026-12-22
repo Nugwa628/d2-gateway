@@ -175,6 +175,8 @@ struct Gateway {
     // The `d2link` store that holds the account bindings.
     link: LinkHandle,
     enroll: Option<bncs::EnrollContext>,
+    #[cfg(feature = "quic")]
+    reach_echo_key: [u8; 32],
     stop: StopHandle,
 }
 
@@ -289,7 +291,12 @@ impl Gateway {
             roster::Profile::Legacy
         };
         let mut mcp = match origin {
-            Some(origin) => mcp::Session::quic(profile, self.rotw_enabled, origin),
+            Some(origin) => {
+                let session = mcp::Session::quic(profile, self.rotw_enabled, origin);
+                #[cfg(feature = "quic")]
+                let session = session.with_reach_echo_key(self.reach_echo_key);
+                session
+            }
             None => mcp::Session::with_rotw_enabled(profile, self.rotw_enabled),
         };
         let mut pending = Vec::new();
@@ -494,8 +501,18 @@ impl Serving {
             None
         };
         #[cfg(feature = "quic")]
+        let reach_echo_key = match &config.link_hub {
+            Some(hub) => hub.reach_echo_key(),
+            None => {
+                let mut key = [0u8; 32];
+                getrandom::fill(&mut key)
+                    .map_err(|_| io::Error::other("reach echo randomness unavailable"))?;
+                key
+            }
+        };
+        #[cfg(feature = "quic")]
         let quic = match (config.policy.allows_quic(), &config.quic) {
-            (true, Some(quic)) => Some(quic::Server::bind(config.bind, quic)?),
+            (true, Some(quic)) => Some(quic::Server::bind(config.bind, quic, reach_echo_key)?),
             _ => None,
         };
         #[cfg(not(feature = "quic"))]
@@ -542,6 +559,8 @@ impl Serving {
             identity: identity.verifier,
             link: identity.link,
             enroll,
+            #[cfg(feature = "quic")]
+            reach_echo_key,
             stop,
         });
         Ok(Self { shared, tcp, quic })
@@ -550,6 +569,11 @@ impl Serving {
     #[cfg(all(test, feature = "quic"))]
     fn quic(&self) -> &QuicServer {
         self.quic.as_ref().expect("QUIC listener")
+    }
+
+    #[cfg(all(test, feature = "quic"))]
+    pub(crate) fn reach_echo_key(&self) -> [u8; 32] {
+        self.shared.reach_echo_key
     }
 
     pub(crate) fn run(self) -> io::Result<()> {

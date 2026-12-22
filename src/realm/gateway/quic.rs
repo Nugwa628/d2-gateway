@@ -35,7 +35,11 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub(super) fn bind(bind: SocketAddr, config: &QuicConfig) -> io::Result<Self> {
+    pub(super) fn bind(
+        bind: SocketAddr,
+        config: &QuicConfig,
+        reach_echo_key: [u8; 32],
+    ) -> io::Result<Self> {
         let alpns = vec![ALPN_GATEWAY.to_vec(), ALPN_PING.to_vec()];
         let mut server = ServerEndpointConfig::new(bind, config.identity.clone(), alpns);
         server.worker_threads = config.threads;
@@ -45,6 +49,7 @@ impl Server {
         server.retry_per_sec = ServerEndpointConfig::DEFAULT_RETRY_PER_SEC;
         server.watchdog_rebind = false;
         let (endpoint, listener) = QuicEndpoint::server(server)?;
+        endpoint.enable_reach_echo(reach_echo_key);
         Ok(Self {
             endpoint,
             listener,

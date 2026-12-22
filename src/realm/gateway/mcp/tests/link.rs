@@ -531,3 +531,249 @@ fn mcp_realm_regions_request_catalog_create_pref_stale_isolation_and_game_list_m
     let _ = jp_sim.finish();
     let _ = comm_sim.finish();
 }
+
+#[cfg(feature = "quic")]
+#[test]
+fn mcp_alt_reach_addr_verifies_hmac_rejects_spoof_and_triggers_cross_family_punch() {
+    use crate::native::link_pg::tx::admin::CommunityEnrollSpec;
+    use crate::realm::link::testkit::{Node, frames, welcome};
+    use d2_bnet::wire::SockAddr;
+    use d2_transport::quic::{
+        ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS, compute_echo_hmac,
+    };
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let rig = Rig::new();
+    let key = rig.rotate_key();
+    rig.link(|l| l.bind("alice", USER)).unwrap();
+
+    let comm_v4: SocketAddr = "198.51.100.88:4001".parse().unwrap();
+    let enrolled = rig
+        .link(|l| {
+            l.enroll_community_node(&CommunityEnrollSpec {
+                owner_identity_hash: [0xCA; 32],
+                host_name: "V4CommHost".into(),
+                node_fp: [0x45; 32],
+                region: "eu-fi".into(),
+                label: "V4 Comm".into(),
+                max_seats: 8,
+            })
+        })
+        .unwrap();
+    rig.hub.reload_certs().unwrap();
+    let mut comm_node = Node::new(&enrolled.node_id, 0x45, 1);
+    let (handler, inbox) = crate::realm::link::Handler::with_deadline(
+        rig.hub.clone(),
+        Some([0x45; 32]),
+        Some(comm_v4),
+        Instant::now() + Duration::from_secs(10),
+    );
+    let mut comm_conn = crate::realm::link::testkit::Conn { handler, inbox };
+    let ControlFrame::Hello(mut hello) = comm_node.hello(0, 2, 1, Vec::new()) else {
+        panic!("expected Hello");
+    };
+    hello.endpoint.candidates = vec![comm_v4];
+    comm_conn.handler.on_frame(ControlFrame::Hello(hello));
+    let w = welcome(&frames(comm_conn.inbox.drain()));
+    comm_node.generation = w.gen_;
+    comm_node.incarnation = w.incarnation;
+    comm_conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let mut comm_sim = Sim::start(comm_conn);
+
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    let mut games = games::Games::for_namespace(service.address(), 4000, Namespace::Native34);
+    games.set_policy(TransportPolicy::QuicOnly);
+    games.allow_advertised(ADVERTISED.parse().unwrap());
+    games.attach_link(rig.hub.clone()).unwrap();
+    peer.games = Mutex::new(games);
+
+    let echo_key = rig.hub.reach_echo_key();
+    peer.signed_in("alice");
+    peer.session.origin = Some(Origin {
+        conn: ConnId(CONN),
+        peer: "2001:db8:9::42".parse().unwrap(),
+        peer_port: 51820,
+        limits: Arc::new(Limits::default()),
+    });
+    peer.session.reach_echo_key = Some(echo_key);
+    let lobby = peer.session.lobby.as_mut().unwrap();
+    lobby.quic = Some(Arc::new(Limits::default()));
+    lobby.identity = Some(bncs::VerifiedIdentity {
+        user_hash: USER,
+        entitlements: 7,
+    });
+
+    let name = "Iris";
+    assert!(matches!(
+        peer.one(mc::CharCreate {
+            name: name.into(),
+            character_class: mc::class::AMAZON,
+            flags: mc::char_flags::EXPANSION,
+        }),
+        Server::CharCreate(r) if r.result == result::OK
+    ));
+    assert!(matches!(
+        peer.one(mc::CharLogon { name: name.into() }),
+        Server::CharLogon(r) if r.result == result::OK
+    ));
+    seed_character_as(
+        &rig,
+        "alice",
+        name,
+        "e2:sc",
+        image_as(name.as_bytes(), 1, game_version::EXPANSION, 0),
+    );
+    assert!(
+        peer.send(mc::RealmRegions::CreateGamePreference {
+            request_id: 100,
+            preferred_region: Some(enrolled.node_id.clone()),
+            allow_community: true,
+            client_rtts: Vec::new(),
+        })
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        peer.one(mc::CreateGame {
+            request_id: 100,
+            game_name: "CrossV4".into(),
+            max_players: 8,
+            difficulty: mc::difficulty::NORMAL,
+            ..Default::default()
+        }),
+        Server::CreateGame(r) if r.request_id == 100 && r.result == result::OK
+    ));
+    // Advance past the hub startup hold so same-connection retries supersede prior offers.
+    rig.secs(130);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let client_v4: SocketAddr = "198.51.100.42:51821".parse().unwrap();
+    let other_v6: SocketAddr = "[2001:db8:9::99]:51822".parse().unwrap();
+
+    // Tampered HMAC, wrong key, expired (>120s), future (>10s), and same-family IPv6 are all ignored.
+    let mut tampered = compute_echo_hmac(&echo_key, client_v4, now).unwrap();
+    tampered[0] ^= 0x01;
+    let wrong_key_hmac = compute_echo_hmac(&[0x55; 32], client_v4, now).unwrap();
+    let expired_ts = now.saturating_sub(ECHO_DEFAULT_MAX_AGE_SECS + 1);
+    let expired_hmac = compute_echo_hmac(&echo_key, client_v4, expired_ts).unwrap();
+    let future_ts = now.saturating_add(ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS + 1);
+    let future_hmac = compute_echo_hmac(&echo_key, client_v4, future_ts).unwrap();
+    let same_family_hmac = compute_echo_hmac(&echo_key, other_v6, now).unwrap();
+
+    for rejected in [
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from(client_v4),
+            issued_unix_secs: now,
+            hmac: tampered,
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from(client_v4),
+            issued_unix_secs: now,
+            hmac: wrong_key_hmac,
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from(client_v4),
+            issued_unix_secs: expired_ts,
+            hmac: expired_hmac,
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from(client_v4),
+            issued_unix_secs: future_ts,
+            hmac: future_hmac,
+        },
+        mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from(other_v6),
+            issued_unix_secs: now,
+            hmac: same_family_hmac,
+        },
+    ] {
+        assert!(peer.send(rejected).unwrap().is_empty());
+        assert!(peer.session.alt_peer_addr.is_none());
+    }
+
+    // Without a valid alternate IPv4 attestation, IPv6 client joining IPv4-only node stays Direct.
+    let replies: [Server; 2] = peer
+        .send(mc::JoinGame {
+            request_id: 101,
+            game_name: "CrossV4".into(),
+            password: String::new(),
+        })
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let [Server::JoinGameEndpoint(ep_before), Server::JoinGame(reply_before)] = replies else {
+        panic!("expected JoinGameEndpoint + JoinGame");
+    };
+    assert_eq!(reply_before.result, result::OK);
+    assert_eq!(ep_before.reach, JoinReach::Direct);
+
+    // Valid HMAC-attested IPv4 address registers alt_peer_addr and triggers IPv4 PunchHint.
+    let valid_hmac = compute_echo_hmac(&echo_key, client_v4, now).unwrap();
+    assert!(
+        peer.send(mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from(client_v4),
+            issued_unix_secs: now,
+            hmac: valid_hmac,
+        })
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(peer.session.alt_peer_addr.map(|(a, _)| a), Some(client_v4));
+
+    // A subsequent spoofed attestation does not overwrite the stored valid address.
+    assert!(
+        peer.send(mc::RealmRegions::AltReachAddr {
+            observed_addr: SockAddr::from("198.51.100.99:44444".parse::<SocketAddr>().unwrap()),
+            issued_unix_secs: now,
+            hmac: tampered,
+        })
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(peer.session.alt_peer_addr.map(|(a, _)| a), Some(client_v4));
+
+    let replies: [Server; 2] = peer
+        .send(mc::JoinGame {
+            request_id: 102,
+            game_name: "CrossV4".into(),
+            password: String::new(),
+        })
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let [Server::JoinGameEndpoint(ep_after), Server::JoinGame(reply_after)] = replies else {
+        panic!("expected JoinGameEndpoint + JoinGame");
+    };
+    assert_eq!(reply_after.result, result::OK);
+    assert_eq!(ep_after.reach, JoinReach::Punch);
+    assert_eq!(ep_after.candidates, vec![comm_v4]);
+
+    // Expired session alt_peer_addr (beyond ALT_PEER_ADDR_TTL) stops emitting PunchHint.
+    peer.session.alt_peer_addr = Some((
+        client_v4,
+        Instant::now() - ALT_PEER_ADDR_TTL - Duration::from_secs(1),
+    ));
+    let replies: [Server; 2] = peer
+        .send(mc::JoinGame {
+            request_id: 103,
+            game_name: "CrossV4".into(),
+            password: String::new(),
+        })
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let [Server::JoinGameEndpoint(ep_stale), Server::JoinGame(reply_stale)] = replies else {
+        panic!("expected JoinGameEndpoint + JoinGame");
+    };
+    assert_eq!(reply_stale.result, result::OK);
+    assert_eq!(ep_stale.reach, JoinReach::Direct);
+
+    let _ = comm_sim.finish();
+    let hints = lock(&comm_sim.seen).punch_hints.clone();
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].punch_peer, client_v4);
+}

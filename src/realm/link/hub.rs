@@ -343,6 +343,7 @@ struct Inner {
     permits: Arc<Permits>,
     /// Held from reading the certificates to installing them, so an older read never replaces a newer one.
     cert_sync: Mutex<()>,
+    reach_echo_key: [u8; 32],
     #[cfg(feature = "quic")]
     allowlist: d2_transport::quic::NodeCertAllowlist,
 }
@@ -357,6 +358,9 @@ impl LinkHub {
         key_dir: Option<PathBuf>,
         config: HubConfig,
     ) -> io::Result<Self> {
+        let mut reach_echo_key = [0u8; 32];
+        getrandom::fill(&mut reach_echo_key)
+            .map_err(|_| io::Error::other("reach echo randomness unavailable"))?;
         let hub = Self(Arc::new(Inner {
             permits: Permits::new(config.ingest_per_node, config.ingest_total),
             link,
@@ -368,12 +372,17 @@ impl LinkHub {
             lobby: Mutex::default(),
             waiters: Mutex::default(),
             cert_sync: Mutex::default(),
+            reach_echo_key,
             #[cfg(feature = "quic")]
             allowlist: d2_transport::quic::NodeCertAllowlist::new(),
         }));
         hub.reload_keys_quiet()?;
         hub.reload_certs().map_err(store_error)?;
         Ok(hub)
+    }
+
+    pub(crate) fn reach_echo_key(&self) -> [u8; 32] {
+        self.0.reach_echo_key
     }
 
     pub(crate) fn link(&self) -> &LinkHandle {
