@@ -5,7 +5,7 @@ use crate::native::link_pg::{
     model::*,
     tx::{
         Local,
-        admin::BindOutcome,
+        admin::{BindOutcome, UnbindOutcome},
         identity_ref,
         lease::{
             AbortOutcome, Busy, ClaimOutcome, EntOutcome, GrantOutcome, GrantReq, HbSeat,
@@ -346,8 +346,16 @@ fn identity_mismatch_revokes_and_accounts_may_share_an_identity<R: Rig>(rig: &mu
         .unwrap();
     assert_eq!(bindings.0.unwrap().user_hash, USER);
     assert_eq!(bindings.1.unwrap().user_hash, USER);
-    assert!(rig.link(|l| l.unbind("bob")).unwrap());
-    assert!(!rig.link(|l| l.unbind("bob")).unwrap());
+    assert_eq!(
+        rig.link(|l| l.unbind("bob")).unwrap(),
+        UnbindOutcome::Unbound {
+            named_hosting_block: false
+        }
+    );
+    assert_eq!(
+        rig.link(|l| l.unbind("bob")).unwrap(),
+        UnbindOutcome::NotBound
+    );
 }
 
 fn abort_ends_only_seats_that_never_attached<R: Rig>(rig: &mut R) {

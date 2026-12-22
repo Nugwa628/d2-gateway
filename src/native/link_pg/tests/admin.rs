@@ -6,7 +6,7 @@ use crate::native::link_pg::{
     tx::{
         admin::{
             BindOutcome, DevMenuGrant, HOSTING_REVOKED, HostTarget, HostingRestored, NODE_REVOKED,
-            Revoked,
+            Revoked, UnbindOutcome,
         },
         hello::HelloOutcome,
         lease::GrantOutcome,
@@ -214,9 +214,17 @@ fn bindings_are_journaled_once<R: Rig>(rig: &mut R) {
         );
     }
     // Support may unbind; the account can then bind to another identity.
-    assert!(rig.link(|l| l.unbind("alice")).unwrap());
+    assert_eq!(
+        rig.link(|l| l.unbind("alice")).unwrap(),
+        UnbindOutcome::Unbound {
+            named_hosting_block: false
+        }
+    );
     assert_eq!(journal_len(rig), start + 6);
-    assert!(!rig.link(|l| l.unbind("alice")).unwrap());
+    assert_eq!(
+        rig.link(|l| l.unbind("alice")).unwrap(),
+        UnbindOutcome::NotBound
+    );
     assert_eq!(
         rig.link(|l| l.bind("alice", [1; 32])).unwrap(),
         BindOutcome::Bound(Revoked::default())
@@ -657,7 +665,12 @@ fn an_alt_is_detached_by_an_unbind_but_the_named_account_is_not<R: Rig>(rig: &mu
         .unwrap();
     assert_eq!(out.accounts, names(&["alt", "hoster"]));
     refused_as(host(rig, "alt", 0x31, 0x42), HOSTING_REVOKED);
-    rig.link(|l| l.unbind("alt")).unwrap();
+    assert_eq!(
+        rig.link(|l| l.unbind("alt")).unwrap(),
+        UnbindOutcome::Unbound {
+            named_hosting_block: false
+        }
+    );
 
     // An innocent player gets the old name, and can host under it and under another account of theirs.
     let bob = host(rig, "alt", 0x33, 0x43).unwrap();
@@ -669,7 +682,12 @@ fn an_alt_is_detached_by_an_unbind_but_the_named_account_is_not<R: Rig>(rig: &mu
     assert_eq!(journal_len(rig), before);
     // The barred identity stays barred under any name, and the named account with any identity.
     refused_as(host(rig, "alt3", 0x31, 0x44), HOSTING_REVOKED);
-    rig.link(|l| l.unbind("hoster")).unwrap();
+    assert_eq!(
+        rig.link(|l| l.unbind("hoster")).unwrap(),
+        UnbindOutcome::Unbound {
+            named_hosting_block: true
+        }
+    );
     refused_as(host(rig, "hoster", 0x34, 0x45), HOSTING_REVOKED);
     refused_as(host(rig, "alt4", 0x34, 0x46), HOSTING_REVOKED);
 }

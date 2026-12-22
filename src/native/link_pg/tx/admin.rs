@@ -582,16 +582,23 @@ pub(crate) fn t_bind(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnbindOutcome {
+    NotBound,
+    Unbound { named_hosting_block: bool },
+}
+
 /// Journaled support command.
 pub(crate) fn t_unbind(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     account_key: &str,
-) -> TxResult<bool> {
+) -> TxResult<UnbindOutcome> {
     canonical_key(account_key)?;
     if s.binding(account_key)?.is_none() {
-        return Ok(false);
+        return Ok(UnbindOutcome::NotBound);
     }
+    let named_hosting_block = named_block(s, account_key)?.is_some();
     journaled(
         s,
         ctx,
@@ -599,7 +606,9 @@ pub(crate) fn t_unbind(
             account_key: account_key.to_owned(),
         },
     )?;
-    Ok(true)
+    Ok(UnbindOutcome::Unbound {
+        named_hosting_block,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

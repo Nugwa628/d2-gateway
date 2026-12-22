@@ -28,7 +28,7 @@ use crate::native::{
         model::{Ts, dev_menu_note_ok},
         tx::{
             Policy,
-            admin::{DevMenuGrant, HostTarget, HostingRestored, NodeSpec, Revoked},
+            admin::{DevMenuGrant, HostTarget, HostingRestored, NodeSpec, Revoked, UnbindOutcome},
         },
     },
     pg,
@@ -1245,13 +1245,20 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
             link.key_emergency(i16::from(*key_id))?;
             format!("ticket key {key_id} marked compromised, offered seats revoked")
         }
-        AdminCmd::AccountUnbind { account } => {
-            if link.unbind(account)? {
-                format!("account {account} unbound from its Battle.net identity")
-            } else {
-                format!("account {account} had no binding")
-            }
-        }
+        AdminCmd::AccountUnbind { account } => match link.unbind(account)? {
+            UnbindOutcome::Unbound {
+                named_hosting_block: false,
+            } => format!("account {account} unbound from its Battle.net identity"),
+            UnbindOutcome::Unbound {
+                named_hosting_block: true,
+            } => format!(
+                "account {account} unbound from its Battle.net identity\n\
+                 warning: account {account} still carries a named hosting block; any Battle.net identity it binds next will be barred from community hosting. \
+                 If transferring this account to a different player, run:\n  \
+                 d2-gateway hosting restore --account {account}"
+            ),
+            UnbindOutcome::NotBound => format!("account {account} had no binding"),
+        },
         AdminCmd::DevMenuGrant { account, note } => {
             let outcome = match link.dev_menu_grant(account, note.as_deref())? {
                 DevMenuGrant::Added => "added",

@@ -1676,6 +1676,90 @@ fn dev_menu_admin_execute_scopes_messages_to_database_and_warns_about_static_gra
 }
 
 #[test]
+fn account_unbind_warns_for_named_hosting_block_only() {
+    use crate::native::link_pg::tx::admin::{CommunityEnrollSpec, HostTarget};
+
+    let rig = Rig::new();
+    let unbind = |name: &str| {
+        rig.link(|link| {
+            cli::execute(
+                link,
+                &AdminCmd::AccountUnbind {
+                    account: name.into(),
+                },
+            )
+        })
+        .unwrap()
+    };
+
+    // Unblocked account: success output without warning.
+    rig.link(|l| l.bind("plain", [0x10; 32])).unwrap();
+    assert_eq!(
+        unbind("plain"),
+        "account plain unbound from its Battle.net identity"
+    );
+
+    // Account with an active named HostTarget::Account block vs a linked alt on the same identity.
+    rig.link(|l| l.bind("hoster", [0x20; 32])).unwrap();
+    rig.link(|l| l.bind("alt", [0x20; 32])).unwrap();
+    rig.link(|l| l.hosting_revoke(&HostTarget::Account("hoster".into()), None))
+        .unwrap();
+
+    // Linked alt has no named block of its own: no warning.
+    assert_eq!(
+        unbind("alt"),
+        "account alt unbound from its Battle.net identity"
+    );
+
+    // Named subject of the block: emits warning with the restore command.
+    let warned = unbind("hoster");
+    assert!(
+        warned.starts_with("account hoster unbound from its Battle.net identity\nwarning:"),
+        "expected warning on named-blocked account unbind: {warned}"
+    );
+    assert!(
+        warned.contains("named hosting block")
+            && warned.contains("d2-gateway hosting restore --account hoster"),
+        "missing restore guidance in warning: {warned}"
+    );
+
+    // Already-unbound account with a named block: reports no binding, no warning.
+    assert_eq!(unbind("hoster"), "account hoster had no binding");
+
+    // Account whose community node was blocked via HostTarget::Node has no named account block.
+    rig.link(|l| l.bind("nodehost", [0x30; 32])).unwrap();
+    let enrolled = rig
+        .link(|l| {
+            l.enroll_community_node(&CommunityEnrollSpec {
+                owner_identity_hash: [0x30; 32],
+                host_name: "nodehost".into(),
+                node_fp: [0x31; 32],
+                region: "eu".into(),
+                label: "NodeHost".into(),
+                max_seats: 8,
+            })
+        })
+        .unwrap();
+    rig.link(|l| l.hosting_revoke(&HostTarget::Node(enrolled.node_id), None))
+        .unwrap();
+    assert_eq!(
+        unbind("nodehost"),
+        "account nodehost unbound from its Battle.net identity"
+    );
+
+    // Once the named block is lifted, unbinding no longer warns.
+    rig.link(|l| l.bind("restored", [0x40; 32])).unwrap();
+    rig.link(|l| l.hosting_revoke(&HostTarget::Account("restored".into()), None))
+        .unwrap();
+    rig.link(|l| l.hosting_restore(&HostTarget::Account("restored".into())))
+        .unwrap();
+    assert_eq!(
+        unbind("restored"),
+        "account restored unbound from its Battle.net identity"
+    );
+}
+
+#[test]
 fn the_other_admin_subcommands_parse_and_bad_ones_are_refused() {
     let fp = "01".repeat(32);
     assert_eq!(

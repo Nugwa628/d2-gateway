@@ -7,8 +7,7 @@ use super::{
         Ctx, Session,
         admin::{
             self, BindOutcome, DevMenuGrant, HostTarget, HostingList, HostingRestored,
-            HostingRevoked,
-            NodeSpec, Revoked,
+            HostingRevoked, NodeSpec, Revoked, UnbindOutcome,
         },
         games::{
             self, CloseOutcome, OpenOutcome, ReserveOutcome, ReserveReq, SnapshotEntry,
@@ -216,7 +215,7 @@ impl Link<'_> {
         Ok(outcome)
     }
 
-    pub(crate) fn unbind(&mut self, account_key: &str) -> TxResult<bool> {
+    pub(crate) fn unbind(&mut self, account_key: &str) -> TxResult<UnbindOutcome> {
         self.run(|s, c| admin::t_unbind(s, c, account_key))
     }
 
