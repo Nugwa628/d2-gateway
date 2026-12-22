@@ -3,6 +3,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
 };
@@ -28,17 +29,40 @@ const UNSUPPORTED_CHARS_ERROR: &str = "Global chat message contains unsupported 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct SessionId(u64);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OutboxMessage {
+    pub channel_epoch: Option<u64>,
+    pub message: BncsServer,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChannelMember {
+    unique_name: String,
+    statstring: CBytes,
+    flags: u32,
+}
+
+struct Channel {
+    display_name: String,
+    members: Vec<SessionId>,
+}
+
 struct Subscriber {
     account: String,
     character: Option<String>,
+    character_blob: Option<Vec<u8>>,
+    channel: Option<String>,
+    member: Option<ChannelMember>,
+    channel_epoch: Arc<AtomicU64>,
     global_enabled: bool,
-    tx: SyncSender<BncsServer>,
+    tx: SyncSender<OutboxMessage>,
 }
 
 #[derive(Default)]
 struct ChatHubState {
     next_id: u64,
     subscribers: HashMap<SessionId, Subscriber>,
+    channels: HashMap<String, Channel>,
 }
 
 // Leaf lock only: never hold across socket I/O, store I/O, Tickets, or Games locks.
@@ -60,7 +84,80 @@ impl ChatSeat {
 
 impl Drop for ChatSeat {
     fn drop(&mut self) {
-        self.hub.lock().subscribers.remove(&self.id);
+        let mut state = self.hub.lock();
+        remove_from_channel(&mut state, self.id);
+        state.subscribers.remove(&self.id);
+    }
+}
+
+fn show_user_event(member: &ChannelMember) -> BncsServer {
+    bs::ChatEvent {
+        event_id: ev::SHOW_USER,
+        flags: member.flags,
+        username: member.unique_name.clone(),
+        text: member.statstring.clone(),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn join_event(member: &ChannelMember) -> BncsServer {
+    bs::ChatEvent {
+        event_id: ev::JOIN,
+        flags: member.flags,
+        username: member.unique_name.clone(),
+        text: member.statstring.clone(),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn leave_event(unique_name: String) -> BncsServer {
+    bs::ChatEvent {
+        event_id: ev::LEAVE,
+        username: unique_name,
+        text: CBytes::default(),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn broadcast_channel_to(state: &ChatHubState, peers: &[SessionId], event: &BncsServer) {
+    for peer_id in peers {
+        if let Some(peer) = state.subscribers.get(peer_id) {
+            let epoch = peer.channel_epoch.load(Ordering::Acquire);
+            let _ = peer.tx.try_send(OutboxMessage {
+                channel_epoch: Some(epoch),
+                message: event.clone(),
+            });
+        }
+    }
+}
+
+fn remove_from_channel(state: &mut ChatHubState, id: SessionId) {
+    let Some(sub) = state.subscribers.get_mut(&id) else {
+        return;
+    };
+    let Some(old_key) = sub.channel.take() else {
+        sub.member = None;
+        return;
+    };
+    let old_member = sub.member.take();
+    sub.channel_epoch.fetch_add(1, Ordering::AcqRel);
+    let mut peers = Vec::new();
+    if let Some(chan) = state.channels.get_mut(&old_key) {
+        chan.members.retain(|&member_id| member_id != id);
+        if chan.members.is_empty() {
+            state.channels.remove(&old_key);
+        } else {
+            peers = chan.members.clone();
+        }
+    }
+    if let Some(leaving) = old_member
+        && !peers.is_empty()
+    {
+        let event = leave_event(leaving.unique_name);
+        broadcast_channel_to(state, &peers, &event);
     }
 }
 
@@ -71,8 +168,12 @@ impl ChatHub {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(super) fn register(&self, account: &str) -> (ChatSeat, Receiver<BncsServer>) {
+    pub(super) fn register(
+        &self,
+        account: &str,
+    ) -> (ChatSeat, Receiver<OutboxMessage>, Arc<AtomicU64>) {
         let (tx, rx) = mpsc::sync_channel(OUTBOX_CAPACITY);
+        let channel_epoch = Arc::new(AtomicU64::new(0));
         let mut state = self.lock();
         state.next_id = state.next_id.wrapping_add(1);
         let id = SessionId(state.next_id);
@@ -81,6 +182,10 @@ impl ChatHub {
             Subscriber {
                 account: account.to_ascii_lowercase(),
                 character: None,
+                character_blob: None,
+                channel: None,
+                member: None,
+                channel_epoch: Arc::clone(&channel_epoch),
                 global_enabled: true,
                 tx,
             },
@@ -91,15 +196,22 @@ impl ChatHub {
                 hub: self.clone(),
             },
             rx,
+            channel_epoch,
         )
     }
 
-    pub(super) fn set_character(&self, account: &str, character: String) {
+    pub(super) fn set_character(
+        &self,
+        account: &str,
+        character: String,
+        statstring_blob: Option<Vec<u8>>,
+    ) {
         let key = account.to_ascii_lowercase();
         let mut state = self.lock();
         for sub in state.subscribers.values_mut() {
             if sub.account == key {
                 sub.character = Some(character.clone());
+                sub.character_blob = statstring_blob.clone();
             }
         }
     }
@@ -107,17 +219,26 @@ impl ChatHub {
     pub(super) fn clear_character(&self, account: &str) {
         let key = account.to_ascii_lowercase();
         let mut state = self.lock();
-        for sub in state.subscribers.values_mut() {
+        let mut to_leave = Vec::new();
+        for (&id, sub) in state.subscribers.iter_mut() {
             if sub.account == key {
-                sub.character = None;
+                let had_character = sub.character.take().is_some();
+                sub.character_blob = None;
+                if had_character && sub.channel.is_some() {
+                    to_leave.push(id);
+                }
             }
+        }
+        for id in to_leave {
+            remove_from_channel(&mut state, id);
         }
     }
 
     pub(super) fn clear_character_if_matches(&self, account: &str, character: &str) {
         let key = account.to_ascii_lowercase();
         let mut state = self.lock();
-        for sub in state.subscribers.values_mut() {
+        let mut to_leave = Vec::new();
+        for (&id, sub) in state.subscribers.iter_mut() {
             if sub.account == key
                 && sub
                     .character
@@ -125,8 +246,163 @@ impl ChatHub {
                     .is_some_and(|current| current.eq_ignore_ascii_case(character))
             {
                 sub.character = None;
+                sub.character_blob = None;
+                if sub.channel.is_some() {
+                    to_leave.push(id);
+                }
             }
         }
+        for id in to_leave {
+            remove_from_channel(&mut state, id);
+        }
+    }
+
+    pub(super) fn selected_character(&self, id: SessionId) -> Option<(String, Option<Vec<u8>>)> {
+        self.lock().subscribers.get(&id).and_then(|sub| {
+            sub.character
+                .as_ref()
+                .map(|name| (name.clone(), sub.character_blob.clone()))
+        })
+    }
+
+    pub(super) fn update_character_blob_if_matches(
+        &self,
+        id: SessionId,
+        character: &str,
+        blob: Vec<u8>,
+    ) -> bool {
+        let mut state = self.lock();
+        let Some(sub) = state.subscribers.get_mut(&id) else {
+            return false;
+        };
+        if sub
+            .character
+            .as_deref()
+            .is_some_and(|current| current.eq_ignore_ascii_case(character))
+        {
+            sub.character = Some(character.to_owned());
+            sub.character_blob = Some(blob);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn join_channel(
+        &self,
+        id: SessionId,
+        channel: &str,
+        entered: &bs::EnterChat,
+    ) -> Vec<BncsServer> {
+        let mut state = self.lock();
+        if !state.subscribers.contains_key(&id) {
+            return Vec::new();
+        }
+        let new_key = channel.to_ascii_lowercase();
+        let new_member = ChannelMember {
+            unique_name: entered.unique_name.clone(),
+            statstring: entered.statstring.clone(),
+            flags: 0,
+        };
+        let existing_channel = state.subscribers.get(&id).and_then(|s| s.channel.clone());
+        if existing_channel.as_deref() == Some(new_key.as_str()) {
+            let old_member = state.subscribers.get_mut(&id).and_then(|sub| {
+                sub.channel_epoch.fetch_add(1, Ordering::AcqRel);
+                sub.member.replace(new_member.clone())
+            });
+            let chan = state
+                .channels
+                .entry(new_key.clone())
+                .or_insert_with(|| Channel {
+                    display_name: channel.to_owned(),
+                    members: Vec::new(),
+                });
+            if !chan.members.contains(&id) {
+                chan.members.push(id);
+            }
+            let peers: Vec<SessionId> = chan
+                .members
+                .iter()
+                .copied()
+                .filter(|&peer_id| peer_id != id)
+                .collect();
+            if !peers.is_empty() {
+                match old_member {
+                    Some(old) if old.unique_name != new_member.unique_name => {
+                        broadcast_channel_to(&state, &peers, &leave_event(old.unique_name));
+                        broadcast_channel_to(&state, &peers, &join_event(&new_member));
+                    }
+                    Some(old)
+                        if old.statstring != new_member.statstring
+                            || old.flags != new_member.flags =>
+                    {
+                        broadcast_channel_to(&state, &peers, &join_event(&new_member));
+                    }
+                    Some(_) => {}
+                    None => {
+                        broadcast_channel_to(&state, &peers, &join_event(&new_member));
+                    }
+                }
+            }
+        } else {
+            if existing_channel.is_some() {
+                remove_from_channel(&mut state, id);
+            }
+            if let Some(sub) = state.subscribers.get_mut(&id) {
+                sub.channel = Some(new_key.clone());
+                sub.member = Some(new_member.clone());
+                sub.channel_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            let peers = {
+                let chan = state
+                    .channels
+                    .entry(new_key.clone())
+                    .or_insert_with(|| Channel {
+                        display_name: channel.to_owned(),
+                        members: Vec::new(),
+                    });
+                let existing: Vec<SessionId> = chan
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|&peer_id| peer_id != id)
+                    .collect();
+                chan.members.push(id);
+                existing
+            };
+            if !peers.is_empty() {
+                broadcast_channel_to(&state, &peers, &join_event(&new_member));
+            }
+        }
+
+        let chan = &state.channels[&new_key];
+        let channel_bytes = text_bytes(&chan.display_name, "channel")
+            .unwrap_or_else(|_| chan.display_name.as_bytes().to_vec());
+        let mut replies = Vec::with_capacity(1 + chan.members.len());
+        replies.push(
+            bs::ChatEvent {
+                event_id: ev::CHANNEL,
+                username: entered.unique_name.clone(),
+                text: CBytes(channel_bytes),
+                ..Default::default()
+            }
+            .into(),
+        );
+        for &member_id in &chan.members {
+            if let Some(member) = state
+                .subscribers
+                .get(&member_id)
+                .and_then(|sub| sub.member.as_ref())
+            {
+                replies.push(show_user_event(member));
+            }
+        }
+        replies
+    }
+
+    pub(super) fn leave_channel(&self, id: SessionId) {
+        let mut state = self.lock();
+        remove_from_channel(&mut state, id);
     }
 
     pub(super) fn set_global_enabled(&self, id: SessionId, enabled: bool) {
@@ -167,10 +443,14 @@ impl ChatHub {
             ..Default::default()
         }
         .into();
+        let outbox_msg = OutboxMessage {
+            channel_epoch: None,
+            message: event.clone(),
+        };
         let state = self.lock();
         for (&sub_id, sub) in &state.subscribers {
             if sub_id != sender_id && sub.global_enabled {
-                let _ = sub.tx.try_send(event.clone());
+                let _ = sub.tx.try_send(outbox_msg.clone());
             }
         }
         event
@@ -342,8 +622,8 @@ mod tests {
     #[test]
     fn trailing_color_prefixes_and_linear_worst_case_are_bounded() {
         let hub = ChatHub::default();
-        let (alice, _rx_a) = hub.register("alice");
-        let (_bob, rx_b) = hub.register("bob");
+        let (alice, _rx_a, _) = hub.register("alice");
+        let (_bob, rx_b, _) = hub.register("bob");
 
         for empty in ["/g \u{00ff}c", "/g   \u{00ff}c   ", "/g \u{00ff}|rc"] {
             let info = unwrap_event(handle_command(&hub, alice.id(), "alice", empty).unwrap());
@@ -371,7 +651,7 @@ mod tests {
     #[test]
     fn max_length_accepts_200_and_rejects_201() {
         let hub = ChatHub::default();
-        let (seat, _rx) = hub.register("alice");
+        let (seat, _rx, _) = hub.register("alice");
         let ok_msg = "a".repeat(MAX_GLOBAL_MESSAGE_LEN);
         let event = unwrap_event(
             handle_command(&hub, seat.id(), "alice", &format!("/g {ok_msg}")).unwrap(),
@@ -391,7 +671,7 @@ mod tests {
     #[test]
     fn unsupported_non_latin1_characters_are_rejected() {
         let hub = ChatHub::default();
-        let (seat, _rx) = hub.register("alice");
+        let (seat, _rx, _) = hub.register("alice");
         let err = unwrap_event(handle_command(&hub, seat.id(), "alice", "/g hi 😀").unwrap());
         assert_eq!(err.event_id, ev::ERROR);
         assert_eq!(err.text(), UNSUPPORTED_CHARS_ERROR);
@@ -400,9 +680,9 @@ mod tests {
     #[test]
     fn commands_aliases_toggles_help_and_empty_hints() {
         let hub = ChatHub::default();
-        let (alice, _rx_a) = hub.register("Alice");
-        let (bob, rx_b) = hub.register("Bob");
-        hub.set_character("alice", "PaladinA".into());
+        let (alice, _rx_a, _) = hub.register("Alice");
+        let (bob, rx_b, _) = hub.register("Bob");
+        hub.set_character("alice", "PaladinA".into(), None);
 
         for empty in ["/g", "/g   ", "/all", "/global", "/g |c00FF0000|r\t"] {
             let info = unwrap_event(handle_command(&hub, alice.id(), "Alice", empty).unwrap());
@@ -444,7 +724,7 @@ mod tests {
             assert_eq!(echo.flags, GLOBAL_CHAT_EVENT_FLAG);
             assert_eq!(echo.username, "PaladinA");
             assert_eq!(echo.text(), expected);
-            let BncsServer::ChatEvent(received) = rx_b.try_recv().unwrap() else {
+            let BncsServer::ChatEvent(received) = rx_b.try_recv().unwrap().message else {
                 panic!();
             };
             assert_eq!(received, echo);
@@ -468,7 +748,7 @@ mod tests {
         assert!(hub.is_global_enabled(bob.id()));
 
         let _ = handle_command(&hub, alice.id(), "Alice", "/g back").unwrap();
-        let BncsServer::ChatEvent(received) = rx_b.try_recv().unwrap() else {
+        let BncsServer::ChatEvent(received) = rx_b.try_recv().unwrap().message else {
             panic!();
         };
         assert_eq!(received.text(), "[Global] PaladinA: back");
@@ -478,11 +758,11 @@ mod tests {
     fn hub_character_tracking_clear_and_no_bleed_across_sessions() {
         let hub = ChatHub::default();
         // Setting a character with no active subscriber is a no-op and never bleeds.
-        hub.set_character("alice", "GhostHero".into());
+        hub.set_character("alice", "GhostHero".into(), None);
 
-        let (seat_a, rx_a) = hub.register("Alice");
+        let (seat_a, rx_a, _) = hub.register("Alice");
         assert_eq!(hub.display_name(seat_a.id(), "Alice"), "Alice");
-        hub.set_character("ALICE", "HeroA".into());
+        hub.set_character("ALICE", "HeroA".into(), None);
         assert_eq!(hub.display_name(seat_a.id(), "alice"), "HeroA");
 
         hub.clear_character_if_matches("alice", "OtherHero");
@@ -490,23 +770,23 @@ mod tests {
         hub.clear_character_if_matches("ALICE", "heroa");
         assert_eq!(hub.display_name(seat_a.id(), "alice"), "alice");
 
-        hub.set_character("alice", "HeroA".into());
+        hub.set_character("alice", "HeroA".into(), None);
         hub.clear_character("ALICE");
         assert_eq!(hub.display_name(seat_a.id(), "alice"), "alice");
 
-        hub.set_character("alice", "HeroA".into());
+        hub.set_character("alice", "HeroA".into(), None);
         drop(seat_a);
         drop(rx_a);
-        let (seat_next, _rx_next) = hub.register("alice");
+        let (seat_next, _rx_next, _) = hub.register("alice");
         assert_eq!(hub.display_name(seat_next.id(), "alice"), "alice");
     }
 
     #[test]
     fn slow_reader_bounded_outbox_never_blocks_sender_or_others() {
         let hub = ChatHub::default();
-        let (sender, _rx_sender) = hub.register("sender");
-        let (_slow, rx_slow) = hub.register("slow");
-        let (_fast, rx_fast) = hub.register("fast");
+        let (sender, _rx_sender, _) = hub.register("sender");
+        let (_slow, rx_slow, _) = hub.register("slow");
+        let (_fast, rx_fast, _) = hub.register("fast");
 
         for i in 0..(OUTBOX_CAPACITY + 32) {
             let msg = format!("msg {i}");
@@ -518,5 +798,217 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, OUTBOX_CAPACITY);
+    }
+
+    fn enter(unique_name: &str, statstring: &[u8]) -> bs::EnterChat {
+        bs::EnterChat {
+            unique_name: unique_name.into(),
+            statstring: CBytes(statstring.to_vec()),
+            account: "acc".into(),
+        }
+    }
+
+    fn unwrap_events(replies: Vec<BncsServer>) -> Vec<bs::ChatEvent> {
+        replies
+            .into_iter()
+            .map(|msg| match msg {
+                BncsServer::ChatEvent(event) => event,
+                other => panic!("expected ChatEvent, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn drain_events(rx: &Receiver<OutboxMessage>) -> Vec<bs::ChatEvent> {
+        let mut events = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let BncsServer::ChatEvent(event) = msg.message else {
+                panic!("expected ChatEvent");
+            };
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn selected_character_tracks_and_clears_statstring_blob() {
+        let hub = ChatHub::default();
+        let (seat, _rx, _) = hub.register("Alice");
+        assert_eq!(hub.selected_character(seat.id()), None);
+
+        hub.set_character("ALICE", "HeroA".into(), Some(vec![1; 33]));
+        assert_eq!(
+            hub.selected_character(seat.id()),
+            Some(("HeroA".into(), Some(vec![1; 33])))
+        );
+
+        assert!(hub.update_character_blob_if_matches(seat.id(), "HeroA", vec![2; 33]));
+        assert_eq!(
+            hub.selected_character(seat.id()),
+            Some(("HeroA".into(), Some(vec![2; 33])))
+        );
+
+        hub.clear_character_if_matches("alice", "OtherHero");
+        assert!(hub.selected_character(seat.id()).is_some());
+
+        hub.clear_character_if_matches("alice", "heroa");
+        assert_eq!(hub.selected_character(seat.id()), None);
+
+        hub.set_character("alice", "HeroA".into(), Some(vec![3; 33]));
+        hub.clear_character("ALICE");
+        assert_eq!(hub.selected_character(seat.id()), None);
+    }
+
+    #[test]
+    fn update_character_blob_if_matches_rejects_stale_refresh_after_clear_or_switch() {
+        let hub = ChatHub::default();
+        let (seat, _rx, _) = hub.register("Alice");
+
+        hub.set_character("alice", "HeroA".into(), Some(vec![1; 33]));
+        hub.clear_character("alice");
+        assert!(!hub.update_character_blob_if_matches(seat.id(), "HeroA", vec![9; 33]));
+        assert_eq!(hub.selected_character(seat.id()), None);
+
+        hub.set_character("alice", "HeroA".into(), Some(vec![1; 33]));
+        hub.set_character("alice", "HeroB".into(), Some(vec![2; 33]));
+        assert!(!hub.update_character_blob_if_matches(seat.id(), "HeroA", vec![9; 33]));
+        assert_eq!(
+            hub.selected_character(seat.id()),
+            Some(("HeroB".into(), Some(vec![2; 33])))
+        );
+    }
+
+    #[test]
+    fn clear_character_evicts_active_channel_member_and_bumps_epoch() {
+        let hub = ChatHub::default();
+        let (seat_a, _rx_a, epoch_a) = hub.register("alice");
+        let (seat_b, rx_b, _epoch_b) = hub.register("bob");
+        hub.set_character("alice", "HeroA".into(), Some(vec![1; 33]));
+        hub.set_character("bob", "HeroB".into(), Some(vec![2; 33]));
+
+        let alice_enter = enter("HeroA*alice", b"PX2DRealm,HeroA,statA");
+        let bob_enter = enter("HeroB*bob", b"PX2DRealm,HeroB,statB");
+        let _ = hub.join_channel(seat_a.id(), "Diablo II USA-1", &alice_enter);
+        let _ = hub.join_channel(seat_b.id(), "Diablo II USA-1", &bob_enter);
+        let before_epoch = epoch_a.load(Ordering::Acquire);
+
+        hub.clear_character_if_matches("alice", "HeroA");
+        assert!(epoch_a.load(Ordering::Acquire) > before_epoch);
+        let b_seen = drain_events(&rx_b);
+        assert_eq!(b_seen.len(), 1);
+        assert_eq!(b_seen[0].event_id, ev::LEAVE);
+        assert_eq!(b_seen[0].username, "HeroA*alice");
+
+        hub.set_character("alice", "HeroA".into(), Some(vec![1; 33]));
+        let _ = hub.join_channel(seat_a.id(), "Diablo II USA-1", &alice_enter);
+        let _ = drain_events(&rx_b);
+        let before_clear = epoch_a.load(Ordering::Acquire);
+        hub.clear_character("alice");
+        assert!(epoch_a.load(Ordering::Acquire) > before_clear);
+        let b_seen = drain_events(&rx_b);
+        assert_eq!(b_seen.len(), 1);
+        assert_eq!(b_seen[0].event_id, ev::LEAVE);
+        assert_eq!(b_seen[0].username, "HeroA*alice");
+
+        hub.clear_character("bob");
+        assert!(hub.lock().channels.is_empty());
+    }
+
+    #[test]
+    fn channel_presence_tracks_joins_switches_rejoins_leaves_and_drop() {
+        let hub = ChatHub::default();
+        let (seat_a, rx_a, _) = hub.register("alice");
+        let (seat_b, rx_b, _) = hub.register("bob");
+        let (seat_c, rx_c, _) = hub.register("carol");
+
+        let alice_enter = enter("HeroA*alice", b"PX2DRealm,HeroA,statA");
+        let bob_enter = enter("HeroB*bob", b"PX2DRealm,HeroB,statB");
+        let carol_enter = enter("HeroC*carol", b"PX2DRealm,HeroC,statC");
+
+        let a_join = unwrap_events(hub.join_channel(seat_a.id(), "Diablo II USA-1", &alice_enter));
+        assert_eq!(a_join.len(), 2);
+        assert_eq!(a_join[0].event_id, ev::CHANNEL);
+        assert_eq!(a_join[0].username, "HeroA*alice");
+        assert_eq!(a_join[0].text(), "Diablo II USA-1");
+        assert_eq!(a_join[1].event_id, ev::SHOW_USER);
+        assert_eq!(a_join[1].username, "HeroA*alice");
+        assert_eq!(a_join[1].text, alice_enter.statstring);
+        assert!(drain_events(&rx_a).is_empty());
+
+        let b_join = unwrap_events(hub.join_channel(seat_b.id(), "diablo ii usa-1", &bob_enter));
+        assert_eq!(b_join.len(), 3);
+        assert_eq!(b_join[0].event_id, ev::CHANNEL);
+        assert_eq!(b_join[0].text(), "Diablo II USA-1");
+        assert_eq!(b_join[1].event_id, ev::SHOW_USER);
+        assert_eq!(b_join[1].username, "HeroA*alice");
+        assert_eq!(b_join[1].text, alice_enter.statstring);
+        assert_eq!(b_join[2].event_id, ev::SHOW_USER);
+        assert_eq!(b_join[2].username, "HeroB*bob");
+        assert_eq!(b_join[2].text, bob_enter.statstring);
+
+        let a_seen = drain_events(&rx_a);
+        assert_eq!(a_seen.len(), 1);
+        assert_eq!(a_seen[0].event_id, ev::JOIN);
+        assert_eq!(a_seen[0].username, "HeroB*bob");
+        assert_eq!(a_seen[0].text, bob_enter.statstring);
+
+        let b_rejoin = unwrap_events(hub.join_channel(seat_b.id(), "Diablo II USA-1", &bob_enter));
+        assert_eq!(b_rejoin.len(), 3);
+        assert!(drain_events(&rx_a).is_empty());
+
+        let bob_updated = enter("HeroB*bob", b"PX2DRealm,HeroB,statB2");
+        let b_update = unwrap_events(hub.join_channel(seat_b.id(), "Diablo II USA-1", &bob_updated));
+        assert_eq!(b_update.len(), 3);
+        assert_eq!(b_update[2].text, bob_updated.statstring);
+        let a_seen = drain_events(&rx_a);
+        assert_eq!(a_seen.len(), 1);
+        assert_eq!(a_seen[0].event_id, ev::JOIN);
+        assert_eq!(a_seen[0].username, "HeroB*bob");
+        assert_eq!(a_seen[0].text, bob_updated.statstring);
+
+        let bob_renamed = enter("HeroB2*bob", b"PX2DRealm,HeroB2,statB3");
+        let _ = unwrap_events(hub.join_channel(seat_b.id(), "Diablo II USA-1", &bob_renamed));
+        let a_seen = drain_events(&rx_a);
+        assert_eq!(a_seen.len(), 2);
+        assert_eq!(a_seen[0].event_id, ev::LEAVE);
+        assert_eq!(a_seen[0].username, "HeroB*bob");
+        assert!(a_seen[0].text.0.is_empty());
+        assert_eq!(a_seen[1].event_id, ev::JOIN);
+        assert_eq!(a_seen[1].username, "HeroB2*bob");
+        assert_eq!(a_seen[1].text, bob_renamed.statstring);
+
+        let b_switch = unwrap_events(hub.join_channel(seat_b.id(), "Trade", &bob_renamed));
+        assert_eq!(b_switch.len(), 2);
+        assert_eq!(b_switch[0].event_id, ev::CHANNEL);
+        assert_eq!(b_switch[0].text(), "Trade");
+        assert_eq!(b_switch[1].event_id, ev::SHOW_USER);
+        assert_eq!(b_switch[1].username, "HeroB2*bob");
+        let a_seen = drain_events(&rx_a);
+        assert_eq!(a_seen.len(), 1);
+        assert_eq!(a_seen[0].event_id, ev::LEAVE);
+        assert_eq!(a_seen[0].username, "HeroB2*bob");
+
+        let c_join = unwrap_events(hub.join_channel(seat_c.id(), "Trade", &carol_enter));
+        assert_eq!(c_join.len(), 3);
+        assert_eq!(c_join[1].username, "HeroB2*bob");
+        assert_eq!(c_join[2].username, "HeroC*carol");
+        let b_seen = drain_events(&rx_b);
+        assert_eq!(b_seen.len(), 1);
+        assert_eq!(b_seen[0].event_id, ev::JOIN);
+        assert_eq!(b_seen[0].username, "HeroC*carol");
+
+        hub.leave_channel(seat_b.id());
+        let c_seen = drain_events(&rx_c);
+        assert_eq!(c_seen.len(), 1);
+        assert_eq!(c_seen[0].event_id, ev::LEAVE);
+        assert_eq!(c_seen[0].username, "HeroB2*bob");
+
+        drop(seat_c);
+        assert!(!hub.lock().channels.contains_key("trade"));
+
+        drop(seat_b);
+        drop(seat_a);
+        let state = hub.lock();
+        assert!(state.channels.is_empty());
+        assert!(state.subscribers.is_empty());
     }
 }

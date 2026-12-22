@@ -111,9 +111,10 @@ fn global_chat_broadcasts_across_ingame_private_and_lobby_sessions_and_supports_
 
     // Lobby session with a mismatched EnterChat username to verify MCP authority.
     let (mut player_c, mut mcp_c) = gateway.login_with_hero("carol", "HeroC");
-    player_c
+    let entered_c = player_c
         .enter_chat("SpoofName", b"Local,SpoofName")
         .unwrap();
+    assert_eq!(entered_c.unique_name, "HeroC*carol");
     let _ = player_c.join_channel(2, "Diablo II USA-1").unwrap();
 
     player_a.send_chat("/g hello realm").unwrap();
@@ -307,6 +308,310 @@ fn quic_global_chat_delivers_between_sessions_with_mcp_character_names() {
     q1.send_chat("/g quic hello").unwrap();
     assert_global(&recv_event(&mut q1, TIMEOUT), "QuicA", "quic hello");
     assert_global(&recv_event(&mut q2, TIMEOUT), "QuicA", "quic hello");
+
+    drop((q1, _m1, q2, _m2));
+    stop.request_stop();
+    let _ = worker.join();
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn quic_lobby_channel_presence_and_statstrings_end_to_end() {
+    use d2_bnet::statstring::parse_chat;
+    use d2_transport::{
+        ServerTrust,
+        quic::{CongestionControl, Identity},
+    };
+
+    let service = crate::native::test_service();
+    let config = Config {
+        characters: None,
+        rotw_enabled: true,
+        policy: TransportPolicy::QuicOnly,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        mcp_bind: "127.0.0.1:0".parse().unwrap(),
+        store_addr: service.address(),
+        claims: service.claims(),
+        link_hub: None,
+        game_port: NonZeroU16::new(4000).unwrap(),
+        realm: REALM.into(),
+        advertise: Vec::new(),
+        quic: Some(super::QuicConfig {
+            identity: Identity::generate_self_signed(&["gateway.test".into()]).unwrap(),
+            threads: 1,
+            congestion: CongestionControl::Cubic,
+        }),
+    };
+    let stop = StopHandle::default();
+    let serving = Serving::bind_with(config, stop.clone(), IdentityPolicy::default()).unwrap();
+    let (addr, fingerprint) = {
+        let quic = serving.quic.as_ref().unwrap();
+        (quic.local_addr().unwrap(), quic.fingerprint())
+    };
+    let worker = thread::spawn(move || serving.run());
+
+    let connect = |account: &str, hero: &str, char_class: u32, flags: u16| {
+        let mut cfg = ClientConfig::new(addr)
+            .with_policy(TransportPolicy::QuicOnly)
+            .with_trust(ServerTrust::Pinned { fingerprint });
+        cfg.timeout = TIMEOUT;
+        let mut bncs = BncsSession::connect(cfg).unwrap();
+        bncs.create_account(account, "fixture-secret").unwrap();
+        bncs.logon(account, "fixture-secret").unwrap();
+        let ticket = bncs.logon_realm(REALM).unwrap();
+        let mut mcp = McpSession::connect_via(&bncs, &ticket).unwrap();
+        mcp.char_create(char_class, flags, hero).unwrap();
+        mcp.char_logon(hero).unwrap();
+        (bncs, mcp)
+    };
+
+    let (mut q1, _m1) = connect(
+        "qlobby1",
+        "PaladinQ",
+        class::PALADIN,
+        char_flags::EXPANSION | char_flags::LADDER,
+    );
+    let (mut q2, _m2) = connect("qlobby2", "SorcQ", class::SORCERESS, char_flags::CLASSIC);
+
+    let enter1 = q1.enter_chat("PaladinQ", b"").unwrap();
+    assert_eq!(enter1.unique_name, "PaladinQ*qlobby1");
+    let parsed1 = parse_chat(&enter1.statstring.0).expect("valid P1 statstring");
+    assert_eq!(parsed1.product, *b"PX2D");
+    assert_eq!(parsed1.realm.as_deref(), Some(REALM));
+    assert_eq!(parsed1.character.as_deref(), Some("PaladinQ"));
+    let s1 = parsed1.summary.expect("P1 summary");
+    assert_eq!(u32::from(s1.class), class::PALADIN);
+    assert_eq!(s1.level, 1);
+    assert!(s1.expansion() && s1.ladder());
+
+    let p1_events = q1.join_channel(2, "Diablo II USA-1").unwrap();
+    assert_eq!(p1_events.len(), 2);
+    assert_eq!(p1_events[0].event_id, ev::CHANNEL);
+    assert_eq!(p1_events[0].text(), "Diablo II USA-1");
+    assert_eq!(p1_events[1].event_id, ev::SHOW_USER);
+    assert_eq!(p1_events[1].username, "PaladinQ*qlobby1");
+    assert_eq!(p1_events[1].text, enter1.statstring);
+
+    let enter2 = q2.enter_chat("SorcQ", b"").unwrap();
+    assert_eq!(enter2.unique_name, "SorcQ*qlobby2");
+    let p2_events = q2.join_channel(2, "Diablo II USA-1").unwrap();
+    assert_eq!(p2_events.len(), 3);
+    assert_eq!(p2_events[0].event_id, ev::CHANNEL);
+    assert_eq!(p2_events[1].event_id, ev::SHOW_USER);
+    assert_eq!(p2_events[1].username, "PaladinQ*qlobby1");
+    assert_eq!(p2_events[1].text, enter1.statstring);
+    assert_eq!(p2_events[2].event_id, ev::SHOW_USER);
+    assert_eq!(p2_events[2].username, "SorcQ*qlobby2");
+    assert_eq!(p2_events[2].text, enter2.statstring);
+    let s2 = parse_chat(&p2_events[2].text.0).unwrap().summary.unwrap();
+    assert_eq!(u32::from(s2.class), class::SORCERESS);
+    assert!(!s2.expansion());
+
+    let p1_saw_join = recv_event(&mut q1, TIMEOUT);
+    assert_eq!(p1_saw_join.event_id, ev::JOIN);
+    assert_eq!(p1_saw_join.username, "SorcQ*qlobby2");
+    assert_eq!(p1_saw_join.text, enter2.statstring);
+
+    q2.notify_join("GameOne", "").unwrap();
+    let p1_saw_leave = recv_event(&mut q1, TIMEOUT);
+    assert_eq!(p1_saw_leave.event_id, ev::LEAVE);
+    assert_eq!(p1_saw_leave.username, "SorcQ*qlobby2");
+
+    let _ = q2.enter_chat("SorcQ", b"").unwrap();
+    let _ = q2.join_channel(2, "Diablo II USA-1").unwrap();
+    let p1_saw_rejoin = recv_event(&mut q1, TIMEOUT);
+    assert_eq!(p1_saw_rejoin.event_id, ev::JOIN);
+    assert_eq!(p1_saw_rejoin.username, "SorcQ*qlobby2");
+
+    drop((q2, _m2));
+    let p1_saw_drop = recv_event(&mut q1, TIMEOUT);
+    assert_eq!(p1_saw_drop.event_id, ev::LEAVE);
+    assert_eq!(p1_saw_drop.username, "SorcQ*qlobby2");
+
+    let final_roster = q1.join_channel(2, "Diablo II USA-1").unwrap();
+    assert_eq!(final_roster.len(), 2);
+    assert_eq!(final_roster[1].event_id, ev::SHOW_USER);
+    assert_eq!(final_roster[1].username, "PaladinQ*qlobby1");
+
+    drop((q1, _m1));
+    stop.request_stop();
+    let _ = worker.join();
+}
+
+#[cfg(all(unix, feature = "quic"))]
+#[test]
+fn quic_native34_rotw_warlock_and_classic_channel_presence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use d2_bnet::statstring::parse_chat;
+    use d2_save::{
+        d2r::{DEFAULT_VERSION, game_version},
+        layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+        save_header::{MAGIC, checksum},
+    };
+    use d2_transport::{
+        ServerTrust,
+        quic::{CongestionControl, Identity},
+    };
+
+    fn sealed_native_head(edition: u8, name: &str, char_class: u8, status: u8) -> Vec<u8> {
+        let mut blank = vec![0; 403 + 298 + 80 + 52];
+        blank[..4].copy_from_slice(&MAGIC);
+        blank[4..8].copy_from_slice(&DEFAULT_VERSION.to_le_bytes());
+        blank[403..407].copy_from_slice(b"Woo!");
+        blank[701..703].copy_from_slice(b"WS");
+        blank[781..783].copy_from_slice(&[1, 119]);
+        let mut head = D2rHead::read(&mut Reader::new(&blank), &Params {}).unwrap();
+        let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
+            panic!()
+        };
+        ladder.game_version = edition;
+        head.header.preview_name[..name.len()].copy_from_slice(name.as_bytes());
+        head.header.class = char_class;
+        head.header.status = status;
+        head.header.level = 1;
+        head.header.town[0] = 0x80;
+        head.trailing = b"gf\0".to_vec();
+        head.header.size = head.encode().len() as u32;
+        head.header.checksum = checksum(&head.encode());
+        head.encode()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let warlock_path = dir.path().join("WarlockQ.d2s");
+    let classic_path = dir.path().join("ClassicQ.d2s");
+    std::fs::write(
+        &warlock_path,
+        sealed_native_head(game_version::WARLOCK, "WarlockQ", 7, char_flags::LADDER as u8),
+    )
+    .unwrap();
+    std::fs::write(
+        &classic_path,
+        sealed_native_head(game_version::CLASSIC, "ClassicQ", 1, 0),
+    )
+    .unwrap();
+
+    let helper = dir.path().join("mock-server.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         op=\"$1\"\n\
+         if [ \"$op\" = \"create-realm-character\" ]; then\n\
+           if LC_ALL=C grep -q '\"WarlockQ\"'; then\n\
+             cat \"{}\"\n\
+           else\n\
+             cat \"{}\"\n\
+           fi\n\
+         elif [ \"$op\" = \"inspect-realm-character\" ]; then\n\
+           if LC_ALL=C grep -aq \"WarlockQ\"; then\n\
+             printf '{{\"version\":{},\"edition\":3,\"name\":\"WarlockQ\",\"class\":7,\"level\":1,\"flags\":96,\"progression\":0,\"max_difficulty\":0,\"act\":0,\"appearance\":[1,2,3,4,5,6,7,8,9,10,11],\"colors\":[11,10,9,8,7,6,5,4,3,2,1]}}\\n'\n\
+           else\n\
+             printf '{{\"version\":{},\"edition\":1,\"name\":\"ClassicQ\",\"class\":1,\"level\":1,\"flags\":0,\"progression\":0,\"max_difficulty\":0,\"act\":0,\"appearance\":[2,2,2,2,2,2,2,2,2,2,2],\"colors\":[3,3,3,3,3,3,3,3,3,3,3]}}\\n'\n\
+           fi\n\
+         else\n\
+           exit 4\n\
+         fi\n",
+        warlock_path.display(),
+        classic_path.display(),
+        DEFAULT_VERSION,
+        DEFAULT_VERSION,
+    );
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let service = crate::native::test_service_for(crate::native::Namespace::Native34);
+    let provider = std::sync::Arc::new(super::characters::Provider::new(
+        helper,
+        dir.path().join("data"),
+    ));
+    let config = Config {
+        characters: Some(provider),
+        rotw_enabled: true,
+        policy: TransportPolicy::QuicOnly,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        mcp_bind: "127.0.0.1:0".parse().unwrap(),
+        store_addr: service.address(),
+        claims: service.claims(),
+        link_hub: None,
+        game_port: NonZeroU16::new(4000).unwrap(),
+        realm: REALM.into(),
+        advertise: Vec::new(),
+        quic: Some(super::QuicConfig {
+            identity: Identity::generate_self_signed(&["gateway.test".into()]).unwrap(),
+            threads: 1,
+            congestion: CongestionControl::Cubic,
+        }),
+    };
+    let stop = StopHandle::default();
+    let serving = Serving::bind_with(config, stop.clone(), IdentityPolicy::default()).unwrap();
+    let (addr, fingerprint) = {
+        let quic = serving.quic.as_ref().unwrap();
+        (quic.local_addr().unwrap(), quic.fingerprint())
+    };
+    let worker = thread::spawn(move || serving.run());
+
+    let connect = |account: &str, hero: &str, char_class: u32, flags: u16| {
+        let mut cfg = ClientConfig::new(addr)
+            .with_policy(TransportPolicy::QuicOnly)
+            .with_trust(ServerTrust::Pinned { fingerprint });
+        cfg.timeout = TIMEOUT;
+        let mut bncs = BncsSession::connect(cfg).unwrap();
+        bncs.create_account(account, "fixture-secret").unwrap();
+        bncs.logon(account, "fixture-secret").unwrap();
+        let ticket = bncs.logon_realm(REALM).unwrap();
+        let mut mcp = McpSession::connect_via(&bncs, &ticket).unwrap();
+        mcp.char_create(char_class, flags, hero).unwrap();
+        mcp.char_logon(hero).unwrap();
+        (bncs, mcp)
+    };
+
+    let (mut q1, _m1) = connect(
+        "nwarlock",
+        "WarlockQ",
+        7,
+        char_flags::EXPANSION | super::roster::FLAG_ROTW | char_flags::LADDER,
+    );
+    let (mut q2, _m2) = connect("nclassic", "ClassicQ", class::SORCERESS, char_flags::CLASSIC);
+
+    let enter1 = q1.enter_chat("WarlockQ", b"").unwrap();
+    let p1_events = q1.join_channel(2, "Diablo II USA-1").unwrap();
+    assert_eq!(p1_events.len(), 2);
+    let w_parsed = parse_chat(&p1_events[1].text.0).expect("Warlock SHOW_USER statstring");
+    assert_eq!(w_parsed.product, *b"PX2D");
+    assert_eq!(w_parsed.realm.as_deref(), Some(REALM));
+    assert_eq!(w_parsed.character.as_deref(), Some("WarlockQ"));
+    let w_sum = w_parsed.summary.expect("Warlock summary");
+    assert_eq!(w_sum.class, 7);
+    assert_eq!(w_sum.level, 1);
+    assert!(w_sum.expansion() && w_sum.ladder());
+    assert_ne!(w_sum.flags & super::roster::FLAG_ROTW, 0);
+    assert_eq!(w_sum.appearance, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(w_sum.colors, [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+
+    let enter2 = q2.enter_chat("ClassicQ", b"").unwrap();
+    let p2_events = q2.join_channel(2, "Diablo II USA-1").unwrap();
+    assert_eq!(p2_events.len(), 3);
+    assert_eq!(p2_events[1].username, "WarlockQ*nwarlock");
+    assert_eq!(p2_events[1].text, enter1.statstring);
+    assert_eq!(p2_events[2].username, "ClassicQ*nclassic");
+    assert_eq!(p2_events[2].text, enter2.statstring);
+    let c_parsed = parse_chat(&p2_events[2].text.0).expect("Classic SHOW_USER statstring");
+    let c_sum = c_parsed.summary.expect("Classic summary");
+    assert_eq!(u32::from(c_sum.class), class::SORCERESS);
+    assert!(!c_sum.expansion());
+    assert_eq!(c_sum.flags & super::roster::FLAG_ROTW, 0);
+    assert_eq!(c_sum.appearance, [2; 11]);
+    assert_eq!(c_sum.colors, [3; 11]);
+
+    let p1_join = recv_event(&mut q1, TIMEOUT);
+    assert_eq!(p1_join.event_id, ev::JOIN);
+    assert_eq!(p1_join.username, "ClassicQ*nclassic");
+    assert_eq!(p1_join.text, enter2.statstring);
+
+    q2.notify_join("RotwGame", "").unwrap();
+    let p1_leave = recv_event(&mut q1, TIMEOUT);
+    assert_eq!(p1_leave.event_id, ev::LEAVE);
+    assert_eq!(p1_leave.username, "ClassicQ*nclassic");
 
     drop((q1, _m1, q2, _m2));
     stop.request_stop();

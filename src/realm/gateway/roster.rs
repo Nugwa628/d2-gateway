@@ -79,7 +79,7 @@ pub(super) struct Character {
     pub(super) act: Option<u8>,
     pub(super) revision: u64,
     native_baal: Option<[bool; 3]>,
-    summary: CharacterSummary,
+    pub(super) summary: CharacterSummary,
 }
 
 impl Character {
@@ -433,6 +433,37 @@ impl Profile<'_> {
         Ok((ms::CharLogon { result: result::OK }, Some(character)))
     }
 
+    pub(super) fn character_statstring(
+        self,
+        summary: &CharacterSummary,
+        total: u16,
+    ) -> io::Result<CBytes> {
+        match self {
+            Self::Native34 { encode_d2r, .. } => native34::statstring(summary, total, encode_d2r),
+            Self::Legacy => encode_character(summary, total).map_err(io::Error::other),
+        }
+    }
+
+    pub(super) fn character_statstring_for(
+        self,
+        store: &mut Store,
+        account: &str,
+        name: &str,
+    ) -> io::Result<Option<(String, Vec<u8>)>> {
+        let Some((canonical, save)) = store
+            .roster(account, MAX_CHARACTER_ACTS)?
+            .into_iter()
+            .find(|(row_name, _)| row_name.eq_ignore_ascii_case(name))
+        else {
+            return Ok(None);
+        };
+        let Some(hero) = self.read_character(&canonical, &save) else {
+            return Ok(None);
+        };
+        let blob = self.character_statstring(&hero.summary, 1)?.0;
+        Ok(Some((hero.name, blob)))
+    }
+
     pub(super) fn list2(
         self,
         store: &mut Store,
@@ -447,12 +478,7 @@ impl Profile<'_> {
             characters.push(ms::Character2 {
                 expiration: u32::MAX,
                 name: character.name,
-                statstring: match self {
-                    Self::Native34 { encode_d2r, .. } => {
-                        native34::statstring(&character.summary, total, encode_d2r)?
-                    }
-                    _ => encode_character(&character.summary, total).map_err(io::Error::other)?,
-                },
+                statstring: self.character_statstring(&character.summary, total)?,
             });
         }
         Ok(ms::CharList2 {

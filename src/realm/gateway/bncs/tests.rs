@@ -62,7 +62,15 @@ impl Peer {
     }
 
     fn connect(&mut self) -> u32 {
-        let (server, check) = self.challenge(bc::AuthInfo::classic_lod());
+        self.connect_product(bc::PRODUCT_D2XP)
+    }
+
+    fn connect_product(&mut self, product: u32) -> u32 {
+        let info = bc::AuthInfo {
+            product,
+            ..bc::AuthInfo::classic_lod()
+        };
+        let (server, check) = self.challenge(info);
         let Server::AuthCheck(result) = self.one(check) else {
             panic!()
         };
@@ -298,7 +306,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
     let mut peer = Peer::new(service.address());
     let server = 0x1010;
     let account = peer.tickets.reserve("local".into()).unwrap().unwrap();
-    let (seat, outbox) = peer.session.chat.register(&account);
+    let (seat, outbox, channel_epoch) = peer.session.chat.register(&account);
     peer.session.phase = Phase::SignedIn {
         tokens: Tokens {
             client: CLIENT,
@@ -308,6 +316,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         chat: None,
         seat,
         outbox,
+        channel_epoch,
         identity: None,
     };
     let Server::NewsInfo(news) = peer.one(bc::NewsInfo::default()) else {
@@ -346,7 +355,8 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         }) else {
             panic!()
         };
-        assert_eq!(entered.unique_name, "Hero*local");
+        assert_eq!(entered.unique_name, "*local");
+        assert_eq!(entered.statstring, CBytes(b"PX2D".to_vec()));
         let Server::ChannelList(list) = peer.one(bc::GetChannelList::default()) else {
             panic!()
         };
@@ -388,7 +398,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         .startup(true)
         .unwrap();
     let lobby = peer.tickets.consume(&startup, None).unwrap();
-    let (seat, outbox) = peer.session.chat.register(&account);
+    let (seat, outbox, channel_epoch) = peer.session.chat.register(&account);
     peer.session.phase = Phase::SignedIn {
         tokens: Tokens {
             client: CLIENT,
@@ -398,6 +408,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         chat: None,
         seat,
         outbox,
+        channel_epoch,
         identity: None,
     };
     let host = GsRecord {
@@ -600,7 +611,7 @@ mod quic {
         let limits = Arc::new(Limits::default());
         let mut peer = Peer::quic(service.address(), &limits, "198.51.100.77");
         let account = peer.tickets.reserve("talker".into()).unwrap().unwrap();
-        let (seat, outbox) = peer.session.chat.register(&account);
+        let (seat, outbox, channel_epoch) = peer.session.chat.register(&account);
         peer.session.phase = Phase::SignedIn {
             tokens: Tokens {
                 client: CLIENT,
@@ -610,6 +621,7 @@ mod quic {
             chat: None,
             seat,
             outbox,
+            channel_epoch,
             identity: None,
         };
         let line = || bc::ChatCommand {
@@ -626,7 +638,7 @@ mod quic {
         // The same account on another connection shares the bucket.
         let mut other = Peer::quic(service.address(), &limits, "198.51.100.78");
         let account = other.tickets.reserve("Talker".into()).unwrap().unwrap();
-        let (seat, outbox) = other.session.chat.register(&account);
+        let (seat, outbox, channel_epoch) = other.session.chat.register(&account);
         other.session.phase = Phase::SignedIn {
             tokens: Tokens {
                 client: CLIENT,
@@ -636,6 +648,7 @@ mod quic {
             chat: None,
             seat,
             outbox,
+            channel_epoch,
             identity: None,
         };
         assert_eq!(other.send(line()).unwrap().len(), 1);
@@ -656,4 +669,918 @@ mod quic {
         let lobby = peer.tickets.consume(&startup, Some(conn)).unwrap();
         assert_eq!(&*lobby.account, "local");
     }
+}
+
+#[test]
+fn enter_chat_builds_authoritative_statstrings_for_classic_expansion_and_rotw_warlock() {
+    use crate::native::Namespace;
+    use crate::realm::gateway::mcp;
+    use d2_bnet::{
+        mcp_client::{self as mc, McpClient, char_flags, class},
+        mcp_server::{McpServer, result},
+        statstring::{encode_character_d2r, parse_chat},
+    };
+    use d2_save::{
+        char_stats::{BaseColumns, CharStat, SaveTables, StatColumns},
+        d2r::{DEFAULT_VERSION, D2rSave, game_version},
+        layout::{
+            d2r_head::{self as dh, HeaderLadder},
+            d2r_item_lists::{DemonSection, ExpansionTail},
+        },
+        save_header::MAGIC,
+    };
+
+    struct EmptyTables;
+    impl SaveTables for EmptyTables {
+        fn base(&self, _: [u8; 4]) -> Option<BaseColumns> {
+            None
+        }
+        fn stat(&self, _: u16) -> Option<StatColumns> {
+            None
+        }
+    }
+
+    let legacy_service = crate::native::test_service();
+    for (account, product, expected_tag, hero_name, char_class, flags) in [
+        (
+            "classic_dv",
+            bc::PRODUCT_D2DV,
+            *b"VD2D",
+            "ClassicDv",
+            class::AMAZON,
+            char_flags::CLASSIC,
+        ),
+        (
+            "classic_xp",
+            bc::PRODUCT_D2XP,
+            *b"PX2D",
+            "ClassicXp",
+            class::SORCERESS,
+            char_flags::CLASSIC,
+        ),
+        (
+            "exp_xp",
+            bc::PRODUCT_D2XP,
+            *b"PX2D",
+            "ExpHero",
+            class::PALADIN,
+            char_flags::EXPANSION | char_flags::LADDER,
+        ),
+    ] {
+        let chat = chat::ChatHub::default();
+        let mut peer = Peer::new(legacy_service.address());
+        peer.session = Session::new()
+            .with_chat(chat.clone())
+            .with_profile(roster::Profile::Legacy);
+        let server = peer.connect_product(product);
+        assert_eq!(peer.register(account, VERIFIER), bs::account_create::OK);
+        assert_eq!(peer.logon(account, server, &VERIFIER), bs::logon::OK);
+        let startup = peer.realm(server, REALM).startup(true).unwrap();
+
+        let mut lobby = mcp::Session::new(roster::Profile::Legacy);
+        let send_mcp = |lobby: &mut mcp::Session<'_>, peer: &mut Peer, req: McpClient| {
+            lobby
+                .handle(req, &mut peer.store, &peer.tickets, &peer.games, &chat)
+                .unwrap()
+        };
+        assert!(matches!(
+            send_mcp(&mut lobby, &mut peer, startup.into()).as_slice(),
+            [McpServer::Startup(r)] if r.result == result::OK
+        ));
+        assert!(matches!(
+            send_mcp(
+                &mut lobby,
+                &mut peer,
+                mc::CharCreate {
+                    name: hero_name.into(),
+                    character_class: char_class,
+                    flags,
+                }
+                .into()
+            )
+            .as_slice(),
+            [McpServer::CharCreate(r)] if r.result == result::OK
+        ));
+        assert!(matches!(
+            send_mcp(
+                &mut lobby,
+                &mut peer,
+                mc::CharLogon {
+                    name: hero_name.to_ascii_lowercase(),
+                }
+                .into()
+            )
+            .as_slice(),
+            [McpServer::CharLogon(r)] if r.result == result::OK
+        ));
+
+        let Server::EnterChat(entered) = peer.one(bc::EnterChat {
+            username: String::new(),
+            statstring: CBytes::default(),
+        }) else {
+            panic!("expected EnterChat")
+        };
+        assert_eq!(entered.unique_name, format!("{hero_name}*{account}"));
+        let parsed = parse_chat(&entered.statstring.0).expect("valid chat statstring");
+        assert_eq!(parsed.product, expected_tag);
+        assert_eq!(parsed.realm.as_deref(), Some(REALM));
+        assert_eq!(parsed.character.as_deref(), Some(hero_name));
+        let summary = parsed.summary.expect("character summary");
+        assert_eq!(u32::from(summary.class), char_class);
+        assert_eq!(summary.level, 1);
+        assert_eq!(summary.expansion(), flags & char_flags::EXPANSION != 0);
+        assert_eq!(summary.ladder(), flags & char_flags::LADDER != 0);
+        assert_eq!(summary.appearance, [0xff; 11]);
+        assert_eq!(summary.colors, [0xff; 11]);
+    }
+
+    fn build_native_save(req: &mc::CharCreate, edition: u8) -> Vec<u8> {
+        let mut save = D2rSave::default();
+        let mut blank = [0; 403];
+        blank[..4].copy_from_slice(&MAGIC);
+        blank[4..8].copy_from_slice(&DEFAULT_VERSION.to_le_bytes());
+        let h = &mut save.head.header;
+        *h = dh::Header::read(&mut dh::Reader::new(&blank), &dh::Params {}).unwrap();
+        let HeaderLadder::LadderV104(ladder) = &mut h.ladder else {
+            panic!()
+        };
+        ladder.game_version = edition;
+        h.class = req.character_class as u8;
+        h.status = (req.flags & !(char_flags::EXPANSION | roster::FLAG_ROTW)) as u8;
+        h.stats = 16;
+        h.skills = 30;
+        h.level = 1;
+        h.town[0] = 0x80;
+        h.component = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0];
+        h.comp_color = vec![11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0];
+        h.preview_name[..req.name.len()].copy_from_slice(req.name.as_bytes());
+        save.head.quests = dh::Quests {
+            version: 6,
+            size: 298,
+            records: vec![dh::QuestRecord { words: vec![0; 48] }; 3],
+        };
+        save.head.waypoints = dh::Waypoints {
+            unk_02: 1,
+            size: 80,
+            records: vec![
+                dh::WaypointRecord {
+                    history: vec![0; 8],
+                    ..Default::default()
+                };
+                3
+            ],
+        };
+        save.head.intro = dh::PlayerIntro {
+            size: 52,
+            quest_intro: vec![vec![0; 8]; 3],
+            npc_intro: vec![vec![0; 8]; 3],
+        };
+        save.stats.stats.push(CharStat {
+            id: 511,
+            ..Default::default()
+        });
+        save.skills.ranks = vec![0; 30];
+        if edition != game_version::CLASSIC {
+            save.items.tail = Some(ExpansionTail {
+                demon: (edition == game_version::WARLOCK).then(|| DemonSection {
+                    section_version: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        save.encode_native(&EmptyTables).unwrap()
+    }
+
+    fn inspect_native(bytes: &[u8]) -> Option<roster::Inspected> {
+        let save = D2rSave::parse_native(bytes, &EmptyTables).ok()?;
+        let h = &save.head.header;
+        let expansion = save.game_version() != game_version::CLASSIC;
+        let acts = if expansion { 5 } else { 4 };
+        Some(roster::Inspected {
+            version: save.version(),
+            edition: save.game_version(),
+            name: save.name(),
+            class: save.class(),
+            level: save.level(),
+            flags: u16::from(h.status) | if expansion { char_flags::EXPANSION } else { 0 },
+            progression: h.progression,
+            max_difficulty: (h.progression / acts).min(2),
+            act: Some(0),
+            appearance: *h.component.first_chunk()?,
+            colors: *h.comp_color.first_chunk()?,
+        })
+    }
+
+    let starter_fn = |req: &mc::CharCreate, edition: u8, _: u32| Some(build_native_save(req, edition));
+    let profile = roster::Profile::Native34 {
+        inspect: &inspect_native,
+        starter: Some(&starter_fn),
+        encode_d2r: Some(encode_character_d2r),
+        expected_save_version: DEFAULT_VERSION,
+    };
+
+    let native_service = crate::native::test_service_for(Namespace::Native34);
+    let chat = chat::ChatHub::default();
+    let mut store = Store::for_namespace(native_service.address(), Namespace::Native34);
+    let tickets = Arc::new(Tickets::default());
+    let games = Arc::new(Mutex::new(games::Games::for_namespace(
+        native_service.address(),
+        4000,
+        Namespace::Native34,
+    )));
+    let mut session = Session::new().with_chat(chat.clone()).with_profile(profile);
+
+    let send_bncs = |session: &mut Session<'_>, store: &mut Store, msg: Client| -> Server {
+        let step = session
+            .handle(msg, store, &tickets, &games, REALM, "127.0.0.1:6100".parse().unwrap())
+            .unwrap();
+        assert!(!step.close);
+        let [reply]: [Server; 1] = step.replies.try_into().unwrap();
+        reply
+    };
+    let Server::AuthInfo(challenge) = send_bncs(&mut session, &mut store, bc::AuthInfo::classic_lod().into()) else {
+        panic!()
+    };
+    let answer = hash::modern_check_revision(&challenge.value_string.0, hash::CLASSIC_VERSION).unwrap();
+    let Server::AuthCheck(check) = send_bncs(
+        &mut session,
+        &mut store,
+        bc::AuthCheck::modern(CLIENT, &answer, "local").unwrap().into(),
+    ) else {
+        panic!()
+    };
+    assert_eq!(check.result, 0);
+    let Server::CreateAccount2(created) = send_bncs(
+        &mut session,
+        &mut store,
+        bc::CreateAccount2 {
+            account: "warlockacc".into(),
+            password_hash: VERIFIER,
+        }
+        .into(),
+    ) else {
+        panic!()
+    };
+    assert_eq!(created.status, bs::account_create::OK);
+    let Server::LogonResponse2(logged) = send_bncs(
+        &mut session,
+        &mut store,
+        bc::LogonResponse2 {
+            account: "warlockacc".into(),
+            client_token: CLIENT,
+            server_token: challenge.server_token,
+            password_proof: hash::password_proof(CLIENT, challenge.server_token, &VERIFIER),
+        }
+        .into(),
+    ) else {
+        panic!()
+    };
+    assert_eq!(logged.status, bs::logon::OK);
+    let Server::LogonRealmEx(realm_reply) = send_bncs(
+        &mut session,
+        &mut store,
+        bc::LogonRealmEx {
+            client_token: CLIENT,
+            realm_password_hash: hash::realm_password_proof(CLIENT, challenge.server_token),
+            realm_title: REALM.into(),
+        }
+        .into(),
+    ) else {
+        panic!()
+    };
+    let startup = realm_reply.startup(true).unwrap();
+
+    let mut lobby = mcp::Session::new(profile);
+    assert!(matches!(
+        lobby.handle(startup.into(), &mut store, &tickets, &games, &chat).unwrap().as_slice(),
+        [McpServer::Startup(r)] if r.result == result::OK
+    ));
+    let warlock_req = mc::CharCreate {
+        name: "WarlockHero".into(),
+        character_class: 7,
+        flags: char_flags::EXPANSION | roster::FLAG_ROTW | char_flags::LADDER,
+    };
+    assert!(matches!(
+        lobby.handle(warlock_req.into(), &mut store, &tickets, &games, &chat).unwrap().as_slice(),
+        [McpServer::CharCreate(r)] if r.result == result::OK
+    ));
+    assert!(matches!(
+        lobby
+            .handle(
+                mc::CharLogon {
+                    name: "WarlockHero".into(),
+                }
+                .into(),
+                &mut store,
+                &tickets,
+                &games,
+                &chat,
+            )
+            .unwrap()
+            .as_slice(),
+        [McpServer::CharLogon(r)] if r.result == result::OK
+    ));
+
+    let Server::EnterChat(entered) = send_bncs(
+        &mut session,
+        &mut store,
+        bc::EnterChat {
+            username: "warlockhero".into(),
+            statstring: CBytes(b"ignored-client-blob".to_vec()),
+        }
+        .into(),
+    ) else {
+        panic!()
+    };
+    assert_eq!(entered.unique_name, "WarlockHero*warlockacc");
+    let parsed = parse_chat(&entered.statstring.0).expect("valid Warlock chat statstring");
+    assert_eq!(parsed.product, *b"PX2D");
+    assert_eq!(parsed.realm.as_deref(), Some(REALM));
+    assert_eq!(parsed.character.as_deref(), Some("WarlockHero"));
+    let summary = parsed.summary.expect("Warlock summary");
+    assert_eq!(summary.class, 7);
+    assert_eq!(summary.level, 1);
+    assert!(summary.expansion());
+    assert!(summary.ladder());
+    assert_ne!(summary.flags & roster::FLAG_ROTW, 0);
+    assert_eq!(summary.appearance, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(summary.colors, [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+}
+
+#[test]
+fn enter_chat_refreshes_statstring_after_store_save_update() {
+    use crate::realm::{gateway::mcp, store::SaveOutcome};
+    use d2_bnet::{
+        mcp_client::{self as mc, char_flags, class},
+        mcp_server::{McpServer, result},
+        statstring::parse_chat,
+    };
+    use d2_save::{
+        save_header::checksum,
+        save_sections::{SKILL_COUNT, initialize_empty_v96_save},
+    };
+
+    let service = crate::native::test_service();
+    let chat = chat::ChatHub::default();
+    let mut peer = Peer::new(service.address());
+    peer.session = Session::new()
+        .with_chat(chat.clone())
+        .with_profile(roster::Profile::Legacy);
+    let server = peer.connect();
+    assert_eq!(peer.register("refresher", VERIFIER), bs::account_create::OK);
+    assert_eq!(peer.logon("refresher", server, &VERIFIER), bs::logon::OK);
+    let startup = peer.realm(server, REALM).startup(true).unwrap();
+
+    let mut lobby = mcp::Session::new(roster::Profile::Legacy);
+    assert!(matches!(
+        lobby
+            .handle(startup.into(), &mut peer.store, &peer.tickets, &peer.games, &chat)
+            .unwrap()
+            .as_slice(),
+        [McpServer::Startup(r)] if r.result == result::OK
+    ));
+    assert!(matches!(
+        lobby
+            .handle(
+                mc::CharCreate {
+                    name: "River".into(),
+                    character_class: class::SORCERESS,
+                    flags: char_flags::EXPANSION | char_flags::LADDER,
+                }
+                .into(),
+                &mut peer.store,
+                &peer.tickets,
+                &peer.games,
+                &chat,
+            )
+            .unwrap()
+            .as_slice(),
+        [McpServer::CharCreate(r)] if r.result == result::OK
+    ));
+    assert!(matches!(
+        lobby
+            .handle(
+                mc::CharLogon {
+                    name: "River".into(),
+                }
+                .into(),
+                &mut peer.store,
+                &peer.tickets,
+                &peer.games,
+                &chat,
+            )
+            .unwrap()
+            .as_slice(),
+        [McpServer::CharLogon(r)] if r.result == result::OK
+    ));
+
+    let Server::EnterChat(before) = peer.one(bc::EnterChat {
+        username: "River".into(),
+        statstring: CBytes::default(),
+    }) else {
+        panic!()
+    };
+    let parsed_before = parse_chat(&before.statstring.0).unwrap();
+    assert_eq!(parsed_before.summary.as_ref().unwrap().level, 1);
+
+    let loaded = peer.store.load_character(b"refresher", b"River").unwrap().unwrap();
+    let mut updated =
+        initialize_empty_v96_save(&loaded.bytes, &[], &[0; SKILL_COUNT], |_| None).unwrap();
+    updated[0x25] = 10;
+    updated[0x2b] = 72;
+    updated[0x88] = 7;
+    updated[0x98] = 2;
+    let sum = checksum(&updated);
+    updated[12..16].copy_from_slice(&sum.to_le_bytes());
+    assert_eq!(
+        peer.store
+            .save_character(b"refresher", b"River", loaded.version, &loaded.bytes, &updated)
+            .unwrap(),
+        SaveOutcome::Stored(loaded.version + 1)
+    );
+
+    let Server::EnterChat(after) = peer.one(bc::EnterChat {
+        username: "River".into(),
+        statstring: CBytes::default(),
+    }) else {
+        panic!()
+    };
+    let parsed_after = parse_chat(&after.statstring.0).unwrap();
+    let summary = parsed_after.summary.unwrap();
+    assert_eq!(summary.level, 72);
+    assert_eq!(summary.title_progression(), 10);
+    assert_eq!(summary.appearance[0], 7);
+    assert_eq!(summary.colors[0], 2);
+}
+
+#[test]
+fn bncs_multi_user_channel_presence_join_leave_notify_join_and_drop() {
+    use crate::realm::gateway::mcp;
+    use d2_bnet::{
+        bncs_server::chat_event as ev,
+        mcp_client::{self as mc, char_flags, class},
+        mcp_server::{McpServer, result},
+        statstring::parse_chat,
+    };
+
+    let service = crate::native::test_service();
+    let chat = chat::ChatHub::default();
+    let tickets = Arc::new(Tickets::default());
+    let games = Arc::new(Mutex::new(games::Games::new(service.address(), 4000)));
+
+    let make_peer = |account: &str, hero: &str, char_class: u32, flags: u16| -> (Peer, mcp::Session<'static>) {
+        let mut peer = Peer {
+            session: Session::new()
+                .with_chat(chat.clone())
+                .with_profile(roster::Profile::Legacy),
+            store: Store::new(service.address()),
+            tickets: tickets.clone(),
+            games: games.clone(),
+        };
+        let server = peer.connect();
+        assert_eq!(peer.register(account, VERIFIER), bs::account_create::OK);
+        assert_eq!(peer.logon(account, server, &VERIFIER), bs::logon::OK);
+        let startup = peer.realm(server, REALM).startup(true).unwrap();
+        let mut lobby = mcp::Session::new(roster::Profile::Legacy);
+        assert!(matches!(
+            lobby.handle(startup.into(), &mut peer.store, &peer.tickets, &peer.games, &chat).unwrap().as_slice(),
+            [McpServer::Startup(r)] if r.result == result::OK
+        ));
+        assert!(matches!(
+            lobby
+                .handle(
+                    mc::CharCreate {
+                        name: hero.into(),
+                        character_class: char_class,
+                        flags,
+                    }
+                    .into(),
+                    &mut peer.store,
+                    &peer.tickets,
+                    &peer.games,
+                    &chat,
+                )
+                .unwrap()
+                .as_slice(),
+            [McpServer::CharCreate(r)] if r.result == result::OK
+        ));
+        assert!(matches!(
+            lobby
+                .handle(
+                    mc::CharLogon { name: hero.into() }.into(),
+                    &mut peer.store,
+                    &peer.tickets,
+                    &peer.games,
+                    &chat,
+                )
+                .unwrap()
+                .as_slice(),
+            [McpServer::CharLogon(r)] if r.result == result::OK
+        ));
+        (peer, lobby)
+    };
+
+    let (mut alice, _mcp_a) = make_peer("alice", "PaladinA", class::PALADIN, char_flags::EXPANSION);
+    let (mut bob, _mcp_b) = make_peer("bob", "SorcB", class::SORCERESS, char_flags::CLASSIC);
+
+    let Server::EnterChat(enter_a) = alice.one(bc::EnterChat::default()) else {
+        panic!()
+    };
+    let join_a = alice
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: CHANNEL.into(),
+        })
+        .unwrap();
+    let [Server::ChatEvent(ch_a), Server::ChatEvent(show_a)] = join_a.as_slice() else {
+        panic!("expected CHANNEL + SHOW_USER for Alice")
+    };
+    assert_eq!(ch_a.event_id, ev::CHANNEL);
+    assert_eq!(show_a.event_id, ev::SHOW_USER);
+    assert_eq!(show_a.username, enter_a.unique_name);
+
+    let Server::EnterChat(enter_b) = bob.one(bc::EnterChat::default()) else {
+        panic!()
+    };
+    let join_b = bob
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: CHANNEL.into(),
+        })
+        .unwrap();
+    let [Server::ChatEvent(ch_b), Server::ChatEvent(show_b1), Server::ChatEvent(show_b2)] =
+        join_b.as_slice()
+    else {
+        panic!("expected CHANNEL + 2 SHOW_USER events for Bob")
+    };
+    assert_eq!(ch_b.event_id, ev::CHANNEL);
+    assert_eq!(show_b1.username, enter_a.unique_name);
+    assert_eq!(show_b2.username, enter_b.unique_name);
+    let bob_summary = parse_chat(&show_b2.text.0).unwrap().summary.unwrap();
+    assert_eq!(u32::from(bob_summary.class), class::SORCERESS);
+    assert!(!bob_summary.expansion());
+
+    let out_a = alice.session.drain_outbox();
+    let [Server::ChatEvent(joined_b)] = out_a.as_slice() else {
+        panic!("expected EID_JOIN for Bob")
+    };
+    assert_eq!(joined_b.event_id, ev::JOIN);
+    assert_eq!(joined_b.username, enter_b.unique_name);
+    assert_eq!(joined_b.text, enter_b.statstring);
+
+    assert!(bob.send(bc::NotifyJoin::default()).unwrap().is_empty());
+    let out_a = alice.session.drain_outbox();
+    let [Server::ChatEvent(left_b)] = out_a.as_slice() else {
+        panic!("expected EID_LEAVE after NotifyJoin")
+    };
+    assert_eq!(left_b.event_id, ev::LEAVE);
+    assert_eq!(left_b.username, enter_b.unique_name);
+
+    let _ = bob.one(bc::EnterChat::default());
+    let _ = bob
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: CHANNEL.into(),
+        })
+        .unwrap();
+    let out_a = alice.session.drain_outbox();
+    assert_eq!(out_a.len(), 1);
+    assert!(matches!(&out_a[0], Server::ChatEvent(e) if e.event_id == ev::JOIN));
+
+    assert!(bob.send(bc::LeaveChat {}).unwrap().is_empty());
+    let out_a = alice.session.drain_outbox();
+    assert!(matches!(out_a.as_slice(), [Server::ChatEvent(e)] if e.event_id == ev::LEAVE));
+
+    let _ = bob.one(bc::EnterChat::default());
+    let _ = bob
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: CHANNEL.into(),
+        })
+        .unwrap();
+    let _ = alice.session.drain_outbox();
+    drop(bob);
+    let out_a = alice.session.drain_outbox();
+    let [Server::ChatEvent(drop_leave)] = out_a.as_slice() else {
+        panic!("expected EID_LEAVE on session drop")
+    };
+    assert_eq!(drop_leave.event_id, ev::LEAVE);
+    assert_eq!(drop_leave.username, enter_b.unique_name);
+
+    let rejoin_a = alice
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: CHANNEL.into(),
+        })
+        .unwrap();
+    assert_eq!(rejoin_a.len(), 2);
+}
+
+#[test]
+fn drain_outbox_drops_stale_channel_events_on_switch_leave_notify_and_reenter_while_keeping_global()
+{
+    use crate::realm::gateway::mcp;
+    use d2_bnet::{
+        bncs_server::chat_event as ev,
+        mcp_client::{self as mc, char_flags, class},
+        mcp_server::{McpServer, result},
+    };
+
+    let service = crate::native::test_service();
+    let chat = chat::ChatHub::default();
+    let tickets = Arc::new(Tickets::default());
+    let games = Arc::new(Mutex::new(games::Games::new(service.address(), 4000)));
+
+    let make_peer = |account: &str, hero: &str| -> (Peer, mcp::Session<'static>) {
+        let mut peer = Peer {
+            session: Session::new()
+                .with_chat(chat.clone())
+                .with_profile(roster::Profile::Legacy),
+            store: Store::new(service.address()),
+            tickets: tickets.clone(),
+            games: games.clone(),
+        };
+        let server = peer.connect();
+        assert_eq!(peer.register(account, VERIFIER), bs::account_create::OK);
+        assert_eq!(peer.logon(account, server, &VERIFIER), bs::logon::OK);
+        let startup = peer.realm(server, REALM).startup(true).unwrap();
+        let mut lobby = mcp::Session::new(roster::Profile::Legacy);
+        assert!(matches!(
+            lobby.handle(startup.into(), &mut peer.store, &peer.tickets, &peer.games, &chat).unwrap().as_slice(),
+            [McpServer::Startup(r)] if r.result == result::OK
+        ));
+        assert!(matches!(
+            lobby
+                .handle(
+                    mc::CharCreate {
+                        name: hero.into(),
+                        character_class: class::PALADIN,
+                        flags: char_flags::EXPANSION,
+                    }
+                    .into(),
+                    &mut peer.store,
+                    &peer.tickets,
+                    &peer.games,
+                    &chat,
+                )
+                .unwrap()
+                .as_slice(),
+            [McpServer::CharCreate(r)] if r.result == result::OK
+        ));
+        assert!(matches!(
+            lobby
+                .handle(
+                    mc::CharLogon { name: hero.into() }.into(),
+                    &mut peer.store,
+                    &peer.tickets,
+                    &peer.games,
+                    &chat,
+                )
+                .unwrap()
+                .as_slice(),
+            [McpServer::CharLogon(r)] if r.result == result::OK
+        ));
+        (peer, lobby)
+    };
+
+    let (mut alice, _mcp_a) = make_peer("alice_ep", "AliceEp");
+    let (mut bob, _mcp_b) = make_peer("bob_ep", "BobEp");
+
+    let _ = alice.one(bc::EnterChat::default());
+    let _ = bob.one(bc::EnterChat::default());
+    let _ = alice
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: "ChannelOne".into(),
+        })
+        .unwrap();
+
+    let _ = bob
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: "ChannelOne".into(),
+        })
+        .unwrap();
+    let _ = bob
+        .send(bc::ChatCommand {
+            text: "/g keep me".into(),
+        })
+        .unwrap();
+    let switched = alice
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: "ChannelTwo".into(),
+        })
+        .unwrap();
+    assert_eq!(switched.len(), 2);
+    let drained = alice.session.drain_outbox();
+    let [Server::ChatEvent(global)] = drained.as_slice() else {
+        panic!("expected only global broadcast after channel switch, got {drained:?}")
+    };
+    assert_eq!(global.event_id, ev::BROADCAST);
+    assert_eq!(global.text(), "[Global] BobEp: keep me");
+
+    for action in ["leave", "notify", "reenter"] {
+        let _ = alice.one(bc::EnterChat::default());
+        let _ = alice
+            .send(bc::JoinChannel {
+                flags: 2,
+                channel: "RoomX".into(),
+            })
+            .unwrap();
+        let _ = alice.session.drain_outbox();
+        let _ = bob
+            .send(bc::JoinChannel {
+                flags: 2,
+                channel: "RoomX".into(),
+            })
+            .unwrap();
+        match action {
+            "leave" => {
+                assert!(alice.send(bc::LeaveChat {}).unwrap().is_empty());
+            }
+            "notify" => {
+                assert!(alice.send(bc::NotifyJoin::default()).unwrap().is_empty());
+            }
+            "reenter" => {
+                let _ = alice.one(bc::EnterChat::default());
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            alice.session.drain_outbox().is_empty(),
+            "stale EID_JOIN must be dropped after {action}"
+        );
+        let _ = bob.send(bc::LeaveChat {}).unwrap();
+        let _ = bob.one(bc::EnterChat::default());
+    }
+}
+
+#[test]
+fn enter_chat_is_server_authoritative_and_clears_deleted_character() {
+    use crate::realm::gateway::mcp;
+    use d2_bnet::{
+        bncs_server::chat_event as ev,
+        mcp_client::{self as mc, char_flags, class},
+        mcp_server::{McpServer, result},
+        statstring::parse_chat,
+    };
+
+    let service = crate::native::test_service();
+    let chat = chat::ChatHub::default();
+    let mut peer = Peer::new(service.address());
+    peer.session = Session::new()
+        .with_chat(chat.clone())
+        .with_profile(roster::Profile::Legacy);
+    let server = peer.connect_product(bc::PRODUCT_D2DV);
+    assert_eq!(peer.register("authuser", VERIFIER), bs::account_create::OK);
+    assert_eq!(peer.logon("authuser", server, &VERIFIER), bs::logon::OK);
+
+    assert!(
+        peer.send(bc::EnterChat {
+            username: "bad/name".into(),
+            statstring: CBytes::default(),
+        })
+        .is_err()
+    );
+
+    let forged = b"PX2DFakeRealm,SpoofHero,\x81\x80\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x04\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x63\xa0\x80\x80\x80\xff\xff\xff".to_vec();
+    let Server::EnterChat(no_char) = peer.one(bc::EnterChat {
+        username: "SpoofHero".into(),
+        statstring: CBytes(forged.clone()),
+    }) else {
+        panic!()
+    };
+    assert_eq!(no_char.unique_name, "*authuser");
+    assert_eq!(no_char.statstring, CBytes(b"VD2D".to_vec()));
+
+    let startup = peer.realm(server, REALM).startup(true).unwrap();
+    let mut lobby = mcp::Session::new(roster::Profile::Legacy);
+    assert!(matches!(
+        lobby.handle(startup.into(), &mut peer.store, &peer.tickets, &peer.games, &chat).unwrap().as_slice(),
+        [McpServer::Startup(r)] if r.result == result::OK
+    ));
+    assert!(matches!(
+        lobby
+            .handle(
+                mc::CharCreate {
+                    name: "RealHero".into(),
+                    character_class: class::AMAZON,
+                    flags: char_flags::CLASSIC,
+                }
+                .into(),
+                &mut peer.store,
+                &peer.tickets,
+                &peer.games,
+                &chat,
+            )
+            .unwrap()
+            .as_slice(),
+        [McpServer::CharCreate(r)] if r.result == result::OK
+    ));
+    assert!(matches!(
+        lobby
+            .handle(
+                mc::CharLogon {
+                    name: "RealHero".into(),
+                }
+                .into(),
+                &mut peer.store,
+                &peer.tickets,
+                &peer.games,
+                &chat,
+            )
+            .unwrap()
+            .as_slice(),
+        [McpServer::CharLogon(r)] if r.result == result::OK
+    ));
+
+    let Server::EnterChat(with_char) = peer.one(bc::EnterChat {
+        username: "SpoofHero".into(),
+        statstring: CBytes(forged),
+    }) else {
+        panic!()
+    };
+    assert_eq!(with_char.unique_name, "RealHero*authuser");
+    let parsed = parse_chat(&with_char.statstring.0).unwrap();
+    assert_eq!(parsed.product, *b"VD2D");
+    assert_eq!(parsed.realm.as_deref(), Some(REALM));
+    assert_eq!(parsed.character.as_deref(), Some("RealHero"));
+    assert_eq!(u32::from(parsed.summary.unwrap().class), class::AMAZON);
+
+    let join = peer
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: CHANNEL.into(),
+        })
+        .unwrap();
+    let [Server::ChatEvent(_), Server::ChatEvent(show)] = join.as_slice() else {
+        panic!()
+    };
+    assert_eq!(show.event_id, ev::SHOW_USER);
+    assert_eq!(show.username, "RealHero*authuser");
+    assert_eq!(show.text, with_char.statstring);
+
+    assert_eq!(
+        roster::Profile::Legacy
+            .delete(
+                &mut peer.store,
+                "authuser",
+                &mc::CharDelete {
+                    request_id: 1,
+                    name: "RealHero".into(),
+                },
+            )
+            .unwrap()
+            .result,
+        result::OK
+    );
+
+    let Server::EnterChat(after_delete) = peer.one(bc::EnterChat {
+        username: "RealHero".into(),
+        statstring: CBytes::default(),
+    }) else {
+        panic!()
+    };
+    assert_eq!(after_delete.unique_name, "*authuser");
+    assert_eq!(after_delete.statstring, CBytes(b"VD2D".to_vec()));
+}
+
+#[test]
+fn join_channel_rejects_whitespace_only_names_while_empty_uses_default() {
+    use d2_bnet::bncs_server::chat_event as ev;
+
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    let server = peer.connect();
+    assert_eq!(peer.register("chuser", VERIFIER), bs::account_create::OK);
+    assert_eq!(peer.logon("chuser", server, &VERIFIER), bs::logon::OK);
+    let _ = peer.one(bc::EnterChat::default());
+
+    for blank in [" ", "   ", "\t"] {
+        let replies = peer
+            .send(bc::JoinChannel {
+                flags: 2,
+                channel: blank.into(),
+            })
+            .unwrap();
+        let [Server::ChatEvent(event)] = replies.as_slice() else {
+            panic!("expected single CHANNEL_DOES_NOT_EXIST for {blank:?}")
+        };
+        assert_eq!(event.event_id, ev::CHANNEL_DOES_NOT_EXIST);
+    }
+
+    let default_join = peer
+        .send(bc::JoinChannel {
+            flags: 2,
+            channel: String::new(),
+        })
+        .unwrap();
+    let [Server::ChatEvent(ch), Server::ChatEvent(show)] = default_join.as_slice() else {
+        panic!("expected CHANNEL + SHOW_USER for empty default channel")
+    };
+    assert_eq!(ch.event_id, ev::CHANNEL);
+    assert_eq!(ch.text(), CHANNEL);
+    assert_eq!(show.event_id, ev::SHOW_USER);
 }

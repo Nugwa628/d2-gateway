@@ -143,6 +143,7 @@ impl Config {
         }
         if !(1..=31).contains(&self.realm.len())
             || self.realm.trim().is_empty()
+            || self.realm.contains(',')
             || !self
                 .realm
                 .bytes()
@@ -150,7 +151,7 @@ impl Config {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "realm name must consist of 1 through 31 printable ASCII characters",
+                "realm name must consist of 1 through 31 printable ASCII characters without commas",
             ));
         }
         Ok(())
@@ -261,20 +262,6 @@ impl Gateway {
             Some(handle) => Store::in_process(handle.clone(), self.namespace),
             None => Store::for_namespace(self.store_addr, self.namespace),
         };
-        let mut bncs = match &origin {
-            Some(origin) => bncs::Session::quic(origin.clone()).with_chat(self.chat.clone()),
-            None => bncs::Session::with_runtime(self.limits.clone(), self.chat.clone()),
-        };
-        if let Some(verifier) = self.identity.as_deref() {
-            bncs = bncs.requiring_identity(bncs::IdentityGate {
-                exporter: stream.channel_binding(),
-                verifier,
-                link: &self.link,
-            });
-        }
-        if let Some(enroll) = self.enroll.as_ref() {
-            bncs = bncs.with_enroll(enroll);
-        }
         let (inspect, starter);
         let profile = if let Some(provider) = self.characters.as_deref() {
             inspect = move |bytes: &[u8]| provider.inspect(bytes);
@@ -290,6 +277,21 @@ impl Gateway {
         } else {
             roster::Profile::Legacy
         };
+        let mut bncs = match &origin {
+            Some(origin) => bncs::Session::quic(origin.clone()).with_chat(self.chat.clone()),
+            None => bncs::Session::with_runtime(self.limits.clone(), self.chat.clone()),
+        }
+        .with_profile(profile);
+        if let Some(verifier) = self.identity.as_deref() {
+            bncs = bncs.requiring_identity(bncs::IdentityGate {
+                exporter: stream.channel_binding(),
+                verifier,
+                link: &self.link,
+            });
+        }
+        if let Some(enroll) = self.enroll.as_ref() {
+            bncs = bncs.with_enroll(enroll);
+        }
         let mut mcp = match origin {
             Some(origin) => {
                 let session = mcp::Session::quic(profile, self.rotw_enabled, origin);
@@ -649,5 +651,35 @@ impl Serving {
             .join()
             .map_err(|_| io::Error::other("gateway event worker failed"))?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(realm: &str) -> Config {
+        Config {
+            characters: None,
+            rotw_enabled: true,
+            policy: TransportPolicy::Tcp,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mcp_bind: "127.0.0.1:0".parse().unwrap(),
+            store_addr: "127.0.0.1:6379".parse().unwrap(),
+            claims: crate::native::Claims::default(),
+            link_hub: None,
+            game_port: NonZeroU16::new(4000).unwrap(),
+            realm: realm.into(),
+            advertise: Vec::new(),
+            #[cfg(feature = "quic")]
+            quic: None,
+        }
+    }
+
+    #[test]
+    fn config_validate_rejects_commas_in_realm_name() {
+        assert!(test_config("Local Realm").validate().is_ok());
+        let err = test_config("Local,Realm").validate().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

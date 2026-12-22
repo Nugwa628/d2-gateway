@@ -434,7 +434,8 @@ impl<'a> Session<'a> {
                 let (reply, hero) = profile.logon(store, account, &request)?;
                 match hero {
                     Some(hero) => {
-                        chat.set_character(account, hero.name.clone());
+                        let blob = profile.character_statstring(&hero.summary, 1)?.0;
+                        chat.set_character(account, hero.name.clone(), Some(blob));
                         lobby.selection = Some(Selection {
                             name: hero.name,
                             revision: hero.revision,

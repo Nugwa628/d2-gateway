@@ -4,7 +4,11 @@
 use std::{
     io, mem,
     net::SocketAddrV4,
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::Receiver,
+    },
     time::Instant,
 };
 
@@ -18,7 +22,7 @@ use d2_bnet::{
 use super::{
     chat, games,
     limits::{Limits, Origin},
-    lock_games,
+    lock_games, roster,
 };
 use crate::{
     native::link_pg::tx::admin::BindOutcome,
@@ -72,7 +76,8 @@ enum Phase<'a> {
         seat: chat::ChatSeat,
         account: Arc<str>,
         chat: Option<bs::EnterChat>,
-        outbox: Receiver<Server>,
+        outbox: Receiver<chat::OutboxMessage>,
+        channel_epoch: Arc<AtomicU64>,
         identity: Option<VerifiedIdentity>,
     },
     /// The connection is closing; nothing more is accepted.
@@ -113,6 +118,8 @@ pub(super) struct Session<'a> {
     origin: Option<Origin>,
     limits: Arc<Limits>,
     chat: chat::ChatHub,
+    product: u32,
+    profile: Option<roster::Profile<'a>>,
     verdicts: AddrVerdicts,
     // Set when the realm requires a verified Battle.net identity after the password.
     identity: Option<IdentityGate<'a>>,
@@ -131,6 +138,8 @@ impl<'a> Session<'a> {
             origin: None,
             limits,
             chat,
+            product: bc::PRODUCT_D2XP,
+            profile: None,
             verdicts: AddrVerdicts::default(),
             identity: None,
             enroll: None,
@@ -164,13 +173,28 @@ impl<'a> Session<'a> {
         Self { chat, ..self }
     }
 
+    pub(super) fn with_profile(self, profile: roster::Profile<'a>) -> Self {
+        Self {
+            profile: Some(profile),
+            ..self
+        }
+    }
+
     pub(super) fn drain_outbox(&mut self) -> Vec<Server> {
-        let Phase::SignedIn { outbox, .. } = &self.phase else {
+        let Phase::SignedIn {
+            outbox,
+            channel_epoch,
+            ..
+        } = &self.phase
+        else {
             return Vec::new();
         };
         let mut messages = Vec::new();
-        while let Ok(message) = outbox.try_recv() {
-            messages.push(message);
+        while let Ok(msg) = outbox.try_recv() {
+            let current = channel_epoch.load(Ordering::Acquire);
+            if msg.channel_epoch.is_none_or(|ep| ep == current) {
+                messages.push(msg.message);
+            }
         }
         messages
     }
@@ -207,6 +231,7 @@ impl<'a> Session<'a> {
         // This local gateway negotiates the keyless modern revision check only.
         // The owner text is not part of the revision or the account identity.
         let expected = if supported {
+            self.product = info.product;
             let answer = hash::modern_check_revision(&challenge, hash::CLASSIC_VERSION)
                 .ok_or_else(|| io::Error::other("invalid gateway challenge"))?;
             Some(
@@ -278,13 +303,14 @@ impl<'a> Session<'a> {
     /// Admits a password logon: straight to the realm, or to the 0xE6 challenge when an identity is required.
     fn sign_in(&mut self, tokens: Tokens, account: Arc<str>) -> io::Result<Vec<Server>> {
         let Some(gate) = &self.identity else {
-            let (seat, outbox) = self.chat.register(&account);
+            let (seat, outbox, channel_epoch) = self.chat.register(&account);
             self.phase = Phase::SignedIn {
                 tokens,
                 account,
                 chat: None,
                 seat,
                 outbox,
+                channel_epoch,
                 identity: None,
             };
             return Ok(Vec::new());
@@ -346,13 +372,14 @@ impl<'a> Session<'a> {
             }
             BindOutcome::Bound(_) | BindOutcome::AlreadyBound => {}
         }
-        let (seat, outbox) = self.chat.register(&account);
+        let (seat, outbox, channel_epoch) = self.chat.register(&account);
         self.phase = Phase::SignedIn {
             tokens,
             account,
             chat: None,
             seat,
             outbox,
+            channel_epoch,
             identity: Some(verified),
         };
         Ok(Step::replies(vec![
@@ -511,8 +538,26 @@ impl<'a> Session<'a> {
             (_, Client::LogonRealmEx(request)) => {
                 refused(request.client_token, bs::realm_logon::FAILED)
             }
-            (SignedIn { account, chat, .. }, Client::EnterChat(request)) => {
-                let entered = enter_chat(account, request)?;
+            (
+                SignedIn {
+                    account,
+                    seat,
+                    chat,
+                    ..
+                },
+                Client::EnterChat(request),
+            ) => {
+                self.chat.leave_channel(seat.id());
+                let entered = build_enter_chat(
+                    &self.chat,
+                    self.profile,
+                    self.product,
+                    seat.id(),
+                    account,
+                    realm,
+                    store,
+                    request,
+                )?;
                 *chat = Some(entered.clone());
                 entered.into()
             }
@@ -523,11 +568,14 @@ impl<'a> Session<'a> {
             (SignedIn { .. }, Client::FriendsList(_)) => bs::FriendsList::default().into(),
             (
                 SignedIn {
-                    chat: Some(chat), ..
+                    seat,
+                    chat: Some(chat),
+                    ..
                 },
                 Client::JoinChannel(request),
-            ) => return join_channel(chat, &request.channel),
-            (SignedIn { chat, .. }, Client::LeaveChat(_) | Client::NotifyJoin(_)) => {
+            ) => return join_channel(&self.chat, seat.id(), chat, &request.channel),
+            (SignedIn { seat, chat, .. }, Client::LeaveChat(_) | Client::NotifyJoin(_)) => {
+                self.chat.leave_channel(seat.id());
                 *chat = None;
                 return Ok(Vec::new());
             }
@@ -581,29 +629,100 @@ fn admit(
     Ok(Some(lease))
 }
 
-// This display name is local to this connection. Only MCP selects a character
-// and establishes ownership for game operations.
-fn enter_chat(account: &str, request: bc::EnterChat) -> io::Result<bs::EnterChat> {
-    let unique_name = if valid_identity(account.as_bytes(), request.username.as_bytes()) {
-        format!("{}*{account}", request.username)
-    } else if request.username.is_empty() || request.username.eq_ignore_ascii_case(account) {
-        format!("*{account}")
-    } else {
-        return Err(invalid_request());
-    };
+fn build_chat_statstring(
+    product: u32,
+    realm: &str,
+    character: &str,
+    blob: &[u8],
+) -> Option<CBytes> {
+    if realm.contains(',') || character.contains(',') || blob.len() < 33 || blob.contains(&0) {
+        return None;
+    }
+    let realm_bytes = text_bytes(realm, "realm").ok()?;
+    let char_bytes = text_bytes(character, "character").ok()?;
+    let mut out = Vec::with_capacity(4 + realm_bytes.len() + 1 + char_bytes.len() + 1 + blob.len());
+    out.extend_from_slice(&product.to_le_bytes());
+    out.extend_from_slice(&realm_bytes);
+    out.push(b',');
+    out.extend_from_slice(&char_bytes);
+    out.push(b',');
+    out.extend_from_slice(blob);
+    Some(CBytes(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_enter_chat(
+    hub: &chat::ChatHub,
+    profile: Option<roster::Profile<'_>>,
+    product: u32,
+    seat_id: chat::SessionId,
+    account: &str,
+    realm: &str,
+    store: &mut Store,
+    request: bc::EnterChat,
+) -> io::Result<bs::EnterChat> {
     if request.statstring.0.len() > 1024 {
         return Err(invalid_request());
     }
+    let valid_username = request.username.is_empty()
+        || request.username.eq_ignore_ascii_case(account)
+        || valid_identity(account.as_bytes(), request.username.as_bytes());
+    if !valid_username {
+        return Err(invalid_request());
+    }
+    let resolved = match hub.selected_character(seat_id) {
+        Some((selected_name, cached_blob)) => match profile {
+            Some(profile) => match profile.character_statstring_for(store, account, &selected_name)? {
+                Some((canonical_name, fresh_blob)) => {
+                    if hub.update_character_blob_if_matches(
+                        seat_id,
+                        &canonical_name,
+                        fresh_blob.clone(),
+                    ) {
+                        Some((canonical_name, Some(fresh_blob)))
+                    } else {
+                        hub.selected_character(seat_id)
+                    }
+                }
+                None => {
+                    hub.clear_character_if_matches(account, &selected_name);
+                    None
+                }
+            },
+            None => Some((selected_name, cached_blob)),
+        },
+        None => None,
+    };
+    if let Some((char_name, Some(blob))) = resolved
+        && let Some(statstring) = build_chat_statstring(product, realm, &char_name, &blob)
+    {
+        return Ok(bs::EnterChat {
+            unique_name: format!("{char_name}*{account}"),
+            account: account.into(),
+            statstring,
+        });
+    }
     Ok(bs::EnterChat {
-        unique_name,
+        unique_name: format!("*{account}"),
         account: account.into(),
-        statstring: request.statstring,
+        statstring: CBytes(product.to_le_bytes().to_vec()),
     })
 }
 
-fn join_channel(chat: &bs::EnterChat, requested: &str) -> io::Result<Vec<Server>> {
+fn join_channel(
+    hub: &chat::ChatHub,
+    seat_id: chat::SessionId,
+    chat: &bs::EnterChat,
+    requested: &str,
+) -> io::Result<Vec<Server>> {
     let channel = if requested.is_empty() {
         CHANNEL
+    } else if requested.trim().is_empty() {
+        return Ok(vec![chat_event(
+            chat,
+            bs::chat_event::CHANNEL_DOES_NOT_EXIST,
+            CBytes::default(),
+        )]);
     } else {
         requested
     };
@@ -615,10 +734,7 @@ fn join_channel(chat: &bs::EnterChat, requested: &str) -> io::Result<Vec<Server>
             CBytes::default(),
         )]);
     }
-    Ok(vec![
-        chat_event(chat, bs::chat_event::CHANNEL, CBytes(bytes)),
-        chat_event(chat, bs::chat_event::SHOW_USER, chat.statstring.clone()),
-    ])
+    Ok(hub.join_channel(seat_id, channel, chat))
 }
 
 fn refused(cookie: u32, status: u32) -> Server {
