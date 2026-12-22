@@ -24,7 +24,7 @@ use host::StopHandle;
 use native::Backend;
 use realm::{
     gateway::{self, Config, IdentityPolicy},
-    link::cli::{self, AdminJob, DbArgs, LinkArgs, LinkServe},
+    link::cli::{self, AdminDispatch, DbArgs, LinkArgs, LinkServe},
 };
 
 const HELP: &str = "\
@@ -121,6 +121,12 @@ over admin.sock in --link-journal-dir and drops the affected node links at once.
         changes nothing and prints how to lift them. The host has to start hosting anew: the old link stays dead.
   d2-gateway hosting list
 
+Live-only admin commands (Linux; run as the gateway's user, no database options needed):
+  d2-gateway broadcast (--socket <path> | --link-journal-dir <dir>) [--message] <text>
+        Send a system broadcast to all connected lobby sessions (printable Latin-1, max 220 bytes).
+  d2-gateway maintenance pause|resume|status (--socket <path> | --link-journal-dir <dir>)
+        Pause or resume new game creation on the running gateway, or inspect its current state.
+
 Use a dedicated store and matching game hosts for each profile.
 Run the loopback store and game hosts on the same trusted machine. Use a private
 network for PostgreSQL (no TLS). Never pass passwords on the command line.
@@ -130,7 +136,7 @@ verifier require trusted transport and storage.";
 enum Command {
     Help,
     Version,
-    Admin(Box<AdminJob>),
+    Admin(Box<AdminDispatch>),
     Migrate(Box<native::migrate::MigrateOptions>),
     Serve {
         config: Box<Config>,
@@ -255,7 +261,10 @@ fn parse_migrate(mut args: impl Iterator<Item = OsString>) -> Result<Command, Bo
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>> {
     let mut args = args.peekable();
     if cli::is_admin(args.peek()) {
-        return Ok(Command::Admin(Box::new(cli::parse_admin(args)?)));
+        return match cli::parse_admin_dispatch(args)? {
+            cli::AdminDispatch::Help => Ok(Command::Help),
+            job => Ok(Command::Admin(Box::new(job))),
+        };
     }
     if args.peek().and_then(|s| s.to_str()) == Some("migrate-redb-to-pg") {
         args.next();
@@ -478,7 +487,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     match parse_args(env::args_os().skip(1))? {
         Command::Help => println!("{HELP}"),
         Command::Version => println!("d2-gateway {}", env!("CARGO_PKG_VERSION")),
-        Command::Admin(job) => cli::run_admin(*job)?,
+        Command::Admin(job) => cli::run_admin_dispatch(*job)?,
         Command::Migrate(options) => {
             let report = native::migrate::migrate_redb_to_pg(&options)?;
             println!("{}", report.format_summary());

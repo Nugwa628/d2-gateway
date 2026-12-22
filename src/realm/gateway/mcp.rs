@@ -4,7 +4,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use d2_bnet::{
@@ -39,6 +42,7 @@ pub(super) struct Session<'a> {
     #[cfg(feature = "quic")]
     alt_peer_addr: Option<(SocketAddr, Instant)>,
     create_pref: CreatePrefSlot,
+    maintenance_mode: Arc<AtomicBool>,
 }
 
 struct PendingCreatePref {
@@ -215,6 +219,7 @@ impl<'a> Session<'a> {
             #[cfg(feature = "quic")]
             alt_peer_addr: None,
             create_pref: CreatePrefSlot::default(),
+            maintenance_mode: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -229,6 +234,11 @@ impl<'a> Session<'a> {
     #[cfg(feature = "quic")]
     pub(super) fn with_reach_echo_key(mut self, key: [u8; 32]) -> Self {
         self.reach_echo_key = Some(key);
+        self
+    }
+
+    pub(super) fn with_maintenance_mode(mut self, maintenance_mode: Arc<AtomicBool>) -> Self {
+        self.maintenance_mode = maintenance_mode;
         self
     }
 
@@ -342,6 +352,19 @@ impl<'a> Session<'a> {
                     mc::TerrorZones::Create { game, .. } => self.create_pref.take(game.request_id),
                     mc::TerrorZones::Eligibility { .. } => games::CreatePreference::default(),
                 };
+                if let mc::TerrorZones::Create { nonce, game, .. } = &request
+                    && self.maintenance_mode.load(Ordering::Acquire)
+                {
+                    return Ok(vec![Server::TerrorZones(ms::TerrorZones::Create {
+                        nonce: *nonce,
+                        game: ms::CreateGame {
+                            request_id: game.request_id,
+                            game_token: 0,
+                            unknown: 0,
+                            result: result::GAME_SERVERS_DOWN,
+                        },
+                    })]);
+                }
                 let rotw_allowed =
                     Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
                 let mut held = lock_games(games)?;
@@ -523,6 +546,19 @@ impl<'a> Session<'a> {
                     Client::CreateGame(request) => self.create_pref.take(request.request_id),
                     _ => games::CreatePreference::default(),
                 };
+                if let Client::CreateGame(request) = &message
+                    && self.maintenance_mode.load(Ordering::Acquire)
+                {
+                    return Ok(vec![
+                        ms::CreateGame {
+                            request_id: request.request_id,
+                            game_token: 0,
+                            unknown: 0,
+                            result: result::GAME_SERVERS_DOWN,
+                        }
+                        .into(),
+                    ]);
+                }
                 // Serialize roster mutations with the ownership check and the
                 // backend request, including requests from other connections.
                 let rotw_allowed =
@@ -1577,5 +1613,327 @@ mod tests {
         assert!(matches!(peer.one(delete), Server::CharDelete(r) if r.result == result::OK));
         assert!(peer.session.lobby.as_ref().unwrap().selection.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn maintenance_mode_blocks_create_game_and_allows_after_resume() {
+        use crate::{
+            native::Namespace,
+            realm::link::testkit::{Rig, Sim, USER, image_as, lock, seed_character_as, up},
+        };
+        use d2_link::control::ControlFrame;
+        use d2_save::d2r::game_version;
+        use d2_transport::{ConnId, TransportPolicy};
+
+        let rig = Rig::new();
+        let (_node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+        let key = rig.rotate_key();
+        conn.send(ControlFrame::KeysAck { active_key_id: key });
+        let mut sim = Sim::start(conn);
+        rig.link(|l| l.bind("alice", USER)).unwrap();
+
+        let service = crate::native::test_service();
+        let mut peer = Peer::new(service.address());
+        peer.session = peer
+            .session
+            .with_maintenance_mode(rig.hub.maintenance_flag());
+        let mut games = games::Games::for_namespace(service.address(), 4000, Namespace::Native34);
+        games.set_policy(TransportPolicy::QuicOnly);
+        games.allow_advertised("203.0.113.7".parse().unwrap());
+        games.attach_link(rig.hub.clone()).unwrap();
+        peer.games = Mutex::new(games);
+        peer.signed_in("alice");
+        peer.session.origin = Some(Origin {
+            conn: ConnId(7),
+            peer: [127, 0, 0, 1].into(),
+            peer_port: 0,
+            limits: Arc::new(Limits::default()),
+        });
+        let lobby = peer.session.lobby.as_mut().unwrap();
+        lobby.quic = Some(Arc::new(Limits::default()));
+        lobby.identity = Some(bncs::VerifiedIdentity {
+            user_hash: USER,
+            entitlements: 7,
+        });
+
+        let name = "Hero";
+        assert!(matches!(
+            peer.one(mc::CharCreate {
+                name: name.into(),
+                character_class: mc::class::AMAZON,
+                flags: mc::char_flags::EXPANSION,
+            }),
+            Server::CharCreate(r) if r.result == result::OK
+        ));
+        assert!(matches!(
+            peer.one(mc::CharLogon { name: name.into() }),
+            Server::CharLogon(r) if r.result == result::OK
+        ));
+        seed_character_as(
+            &rig,
+            "alice",
+            name,
+            "e2:sc",
+            image_as(name.as_bytes(), 1, game_version::EXPANSION, 0),
+        );
+
+        assert!(matches!(
+            peer.one(mc::CreateGame {
+                request_id: 40,
+                game_name: "Existing".into(),
+                max_players: 8,
+                difficulty: mc::difficulty::NORMAL,
+                ..Default::default()
+            }),
+            Server::CreateGame(r) if r.request_id == 40 && r.result == result::OK
+        ));
+        assert_eq!(lock(&sim.seen).creates.len(), 1);
+
+        rig.hub.set_maintenance_mode(true);
+        assert_eq!(
+            peer.one(mc::CreateGame {
+                request_id: 41,
+                game_name: "Blocked".into(),
+                max_players: 8,
+                difficulty: mc::difficulty::NORMAL,
+                ..Default::default()
+            }),
+            Server::CreateGame(ms::CreateGame {
+                request_id: 41,
+                game_token: 0,
+                unknown: 0,
+                result: result::GAME_SERVERS_DOWN,
+            })
+        );
+        assert_eq!(lock(&sim.seen).creates.len(), 1);
+
+        let list_replies = peer
+            .send(mc::GameList {
+                request_id: 42,
+                filter: mc::difficulty::NORMAL,
+                search: String::new(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(list_replies.iter().any(|reply| {
+            matches!(
+                reply,
+                Server::GameList(g)
+                    if g.request_id == 42 && g.game_name.as_deref() == Some("Existing")
+            )
+        }));
+
+        rig.hub.set_maintenance_mode(false);
+        assert!(matches!(
+            peer.one(mc::CreateGame {
+                request_id: 43,
+                game_name: "AfterResume".into(),
+                max_players: 8,
+                difficulty: mc::difficulty::NORMAL,
+                ..Default::default()
+            }),
+            Server::CreateGame(r) if r.request_id == 43 && r.result == result::OK
+        ));
+        assert_eq!(lock(&sim.seen).creates.len(), 2);
+
+        rig.hub.set_maintenance_mode(true);
+        let join_replies = peer
+            .send(mc::JoinGame {
+                request_id: 44,
+                game_name: "Existing".into(),
+                password: String::new(),
+            })
+            .unwrap();
+        assert!(matches!(
+            join_replies.as_slice(),
+            [Server::JoinGameEndpoint(ep), Server::JoinGame(r)]
+                if ep.request_id == 44 && r.request_id == 44 && r.result == result::OK
+        ));
+
+        sim.finish();
+    }
+
+    #[test]
+    fn maintenance_mode_blocks_terror_zones_create_and_allows_after_resume() {
+        use crate::{
+            native::Namespace,
+            realm::link::testkit::{Rig, Sim, USER, image_as, lock, up},
+        };
+        use d2_link::control::ControlFrame;
+        use d2_save::{
+            d2r::{DEFAULT_VERSION, game_version},
+            layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+        };
+        use d2_transport::{ConnId, TransportPolicy};
+
+        fn tz_starter(req: &mc::CharCreate, edition: u8, _: u32) -> Option<Vec<u8>> {
+            let status = (req.flags & !(mc::char_flags::EXPANSION | roster::FLAG_ROTW)) as u8;
+            let raw = image_as(req.name.as_bytes(), 1, edition, status);
+            let mut head = D2rHead::read(&mut Reader::new(&raw), &Params {}).ok()?;
+            head.header.version = DEFAULT_VERSION;
+            head.header.class = req.character_class as u8;
+            head.quests.records[0].words[40] = 0x8001;
+            head.header.size = head.encode().len() as u32;
+            head.header.checksum = 0;
+            head.header.checksum = checksum(&head.encode());
+            Some(head.encode())
+        }
+
+        fn tz_inspect(bytes: &[u8]) -> Option<roster::Inspected> {
+            let head = D2rHead::read(&mut Reader::new(bytes), &Params {}).ok()?;
+            let HeaderLadder::LadderV104(ladder) = &head.header.ladder else {
+                return None;
+            };
+            let name_end = head
+                .header
+                .preview_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(head.header.preview_name.len());
+            let name = std::str::from_utf8(&head.header.preview_name[..name_end])
+                .ok()?
+                .to_owned();
+            let expansion = ladder.game_version != game_version::CLASSIC;
+            let flags = (if expansion {
+                mc::char_flags::EXPANSION
+            } else {
+                0
+            }) | (u16::from(head.header.status)
+                & (mc::char_flags::HARDCORE
+                    | mc::char_flags::EXPANSION
+                    | mc::char_flags::LADDER
+                    | mc::char_flags::DEAD));
+            Some(roster::Inspected {
+                version: head.header.version,
+                edition: ladder.game_version,
+                name,
+                class: head.header.class,
+                level: head.header.level,
+                flags,
+                progression: head.header.progression & 0x1f,
+                max_difficulty: 0,
+                act: Some(0),
+                appearance: [0xff; 11],
+                colors: [0xff; 11],
+            })
+        }
+
+        let rig = Rig::new();
+        let (_node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
+        let key = rig.rotate_key();
+        conn.send(ControlFrame::KeysAck { active_key_id: key });
+        let mut sim = Sim::start(conn);
+        rig.link(|l| l.bind("alice", USER)).unwrap();
+
+        let service = crate::native::test_service_for(Namespace::Native34);
+        let mut peer = Peer::new(service.address());
+        peer.store = Store::for_namespace(service.address(), Namespace::Native34);
+        peer.session = peer
+            .session
+            .with_maintenance_mode(rig.hub.maintenance_flag());
+        peer.session.profile = roster::Profile::Native34 {
+            inspect: &tz_inspect,
+            starter: Some(&tz_starter),
+            encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
+            expected_save_version: DEFAULT_VERSION,
+        };
+        let mut games = games::Games::for_namespace(service.address(), 4000, Namespace::Native34);
+        games.set_policy(TransportPolicy::QuicOnly);
+        games.allow_advertised("203.0.113.7".parse().unwrap());
+        games.attach_link(rig.hub.clone()).unwrap();
+        peer.games = Mutex::new(games);
+        peer.signed_in("alice");
+        peer.session.origin = Some(Origin {
+            conn: ConnId(8),
+            peer: [127, 0, 0, 1].into(),
+            peer_port: 0,
+            limits: Arc::new(Limits::default()),
+        });
+        let lobby = peer.session.lobby.as_mut().unwrap();
+        lobby.quic = Some(Arc::new(Limits::default()));
+        lobby.identity = Some(bncs::VerifiedIdentity {
+            user_hash: USER,
+            entitlements: 7,
+        });
+
+        let name = "TzHero";
+        assert!(matches!(
+            peer.one(mc::CharCreate {
+                name: name.into(),
+                character_class: mc::class::AMAZON,
+                flags: mc::char_flags::EXPANSION,
+            }),
+            Server::CharCreate(r) if r.result == result::OK
+        ));
+        assert!(matches!(
+            peer.one(mc::CharList2 { requested: 64 }),
+            Server::CharList2(list) if list.total == 1
+        ));
+        assert!(matches!(
+            peer.one(eligibility(1)),
+            Server::TerrorZones(ms::TerrorZones::Eligibility {
+                nonce: 1,
+                result,
+                characters,
+            }) if result == result::OK && characters.len() == 1 && characters[0].mask == 1
+        ));
+        assert!(matches!(
+            peer.one(mc::CharLogon { name: name.into() }),
+            Server::CharLogon(r) if r.result == result::OK
+        ));
+
+        rig.hub.set_maintenance_mode(true);
+        assert_eq!(
+            peer.one(Client::TerrorZones(mc::TerrorZones::Create {
+                nonce: 2,
+                enabled: true,
+                game: mc::CreateGame {
+                    request_id: 731,
+                    game_name: "TzBlocked".into(),
+                    max_players: 8,
+                    difficulty: mc::difficulty::NORMAL,
+                    ..Default::default()
+                },
+            })),
+            Server::TerrorZones(ms::TerrorZones::Create {
+                nonce: 2,
+                game: ms::CreateGame {
+                    request_id: 731,
+                    game_token: 0,
+                    unknown: 0,
+                    result: result::GAME_SERVERS_DOWN,
+                },
+            })
+        );
+        assert!(lock(&sim.seen).creates.is_empty());
+
+        assert!(matches!(
+            peer.one(eligibility(3)),
+            Server::TerrorZones(ms::TerrorZones::Eligibility {
+                nonce: 3,
+                result,
+                characters,
+            }) if result == result::OK && characters.len() == 1
+        ));
+
+        rig.hub.set_maintenance_mode(false);
+        assert!(matches!(
+            peer.one(Client::TerrorZones(mc::TerrorZones::Create {
+                nonce: 4,
+                enabled: true,
+                game: mc::CreateGame {
+                    request_id: 732,
+                    game_name: "TzAllowed".into(),
+                    max_players: 8,
+                    difficulty: mc::difficulty::NORMAL,
+                    ..Default::default()
+                },
+            })),
+            Server::TerrorZones(ms::TerrorZones::Create { nonce: 4, game })
+                if game.request_id == 732 && game.result == result::OK
+        ));
+        assert_eq!(lock(&sim.seen).creates.len(), 1);
+
+        sim.finish();
     }
 }

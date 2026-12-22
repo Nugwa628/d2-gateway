@@ -2,6 +2,10 @@ use std::{
     io,
     net::SocketAddr,
     num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -9,19 +13,34 @@ use std::{
 use d2_bnet::{
     bncs_server::{ChatEvent, chat_event as ev},
     mcp_client::{char_flags, class},
-    session::{BncsSession, Config as ClientConfig, McpSession},
+    mcp_server::result,
+    session::{BncsSession, Config as ClientConfig, McpSession, NewGame, RealmError},
 };
+use d2_realm::control::{GsRecord, encode_gs_record};
 use d2_transport::TransportPolicy;
 
-use super::{Config, IdentityPolicy, Serving, chat::GLOBAL_CHAT_EVENT_FLAG};
-use crate::host::StopHandle;
+use super::{
+    Config, IdentityPolicy, Serving,
+    chat::{ChatHub, GLOBAL_CHAT_EVENT_FLAG},
+};
+use crate::{
+    host::StopHandle,
+    realm::{
+        CONTROL_POLL,
+        store::Store,
+        wire::{self, DecodedRequest, RequestKind},
+    },
+};
 
 const REALM: &str = "Global Chat Realm";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 struct TestGateway {
     _service: Box<dyn std::any::Any>,
+    store_addr: SocketAddr,
     bncs_addr: SocketAddr,
+    chat: ChatHub,
+    maintenance: Arc<AtomicBool>,
     stop: StopHandle,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
@@ -29,13 +48,14 @@ struct TestGateway {
 impl TestGateway {
     fn start() -> Self {
         let service = crate::native::test_service();
+        let store_addr = service.address();
         let config = Config {
             characters: None,
             rotw_enabled: true,
             policy: TransportPolicy::Tcp,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
-            store_addr: service.address(),
+            store_addr,
             claims: service.claims(),
             link_hub: None,
             game_port: NonZeroU16::new(4000).unwrap(),
@@ -47,9 +67,14 @@ impl TestGateway {
         let stop = StopHandle::default();
         let serving = Serving::bind_with(config, stop.clone(), IdentityPolicy::default()).unwrap();
         let bncs_addr = serving.tcp.as_ref().unwrap().0.local_addr().unwrap();
+        let chat = serving.chat_hub();
+        let maintenance = serving.maintenance_flag();
         Self {
             _service: Box::new(service),
+            store_addr,
             bncs_addr,
+            chat,
+            maintenance,
             stop,
             thread: Some(thread::spawn(move || serving.run())),
         }
@@ -95,6 +120,92 @@ fn assert_global(event: &ChatEvent, sender: &str, msg: &str) {
     assert_eq!(event.flags, GLOBAL_CHAT_EVENT_FLAG);
     assert_eq!(event.username, sender);
     assert_eq!(event.text(), format!("[Global] {sender}: {msg}"));
+}
+
+fn assert_system_broadcast(event: &ChatEvent, expected: &str) {
+    assert_eq!(event.event_id, ev::BROADCAST);
+    assert_eq!(event.flags, 0);
+    assert_eq!(event.flags & GLOBAL_CHAT_EVENT_FLAG, 0);
+    assert_eq!(event.username, "");
+    assert_eq!(event.text.0, expected.as_bytes());
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExpectedHostOp {
+    Create(&'static str, u16),
+    Join(u16),
+}
+
+struct MockHost {
+    store: Store,
+    record: GsRecord,
+}
+
+impl MockHost {
+    const GSID: u32 = 0x31;
+
+    fn new(addr: SocketAddr) -> Self {
+        let mut host = Self {
+            store: Store::new(addr),
+            record: GsRecord {
+                ip: [127, 0, 0, 1],
+                game_port: 4000,
+                maxgame: 8,
+                live: 0,
+                full: 0,
+                labels: Vec::new(),
+            },
+        };
+        host.heartbeat();
+        host
+    }
+
+    fn heartbeat(&mut self) {
+        self.store
+            .put_heartbeat(Self::GSID, &encode_gs_record(&self.record))
+            .unwrap();
+    }
+
+    fn serve(mut self, expected: &'static [ExpectedHostOp], stop: StopHandle) -> JoinHandle<()> {
+        thread::spawn(move || {
+            for &op in expected {
+                let deadline = Instant::now() + TIMEOUT;
+                let frame = loop {
+                    if let Some(frame) = self.store.pop_request(Self::GSID).unwrap() {
+                        break frame;
+                    }
+                    assert!(
+                        !stop.is_requested() && Instant::now() < deadline,
+                        "timed out waiting for host request {op:?}"
+                    );
+                    thread::sleep(CONTROL_POLL);
+                };
+                let DecodedRequest::Request(request) = wire::decode_request(&frame).unwrap() else {
+                    panic!("unexpected host control frame");
+                };
+                match (&request.kind, op) {
+                    (RequestKind::Create(create), ExpectedHostOp::Create(name, game_id)) => {
+                        assert_eq!(create.game_name, name);
+                        // Publish live > 0 before replying so the post-create tick retains the game.
+                        self.record.live += 1;
+                        self.heartbeat();
+                        self.store
+                            .put_reply(request.seqno, &request.reply(0, game_id))
+                            .unwrap();
+                    }
+                    (RequestKind::Join(join), ExpectedHostOp::Join(game_id)) => {
+                        assert_eq!(join.game_id, game_id);
+                        self.store
+                            .put_reply(request.seqno, &request.reply(0, game_id))
+                            .unwrap();
+                    }
+                    (actual, expected) => {
+                        panic!("unexpected host request {actual:?}, expected {expected:?}");
+                    }
+                }
+            }
+        })
+    }
 }
 
 #[test]
@@ -250,6 +361,122 @@ fn tcp_global_chat_rate_limits_sixth_command_and_cleans_up_on_disconnect() {
     drop(sender);
     listener.send_chat("/g solo").unwrap();
     assert_global(&recv_event(&mut listener, TIMEOUT), "HeroL", "solo");
+}
+
+#[test]
+fn system_broadcast_reaches_lobby_public_ingame_private_ingame_and_muted_sessions() {
+    let gateway = TestGateway::start();
+
+    let (mut lobby, _mcp_lobby) = gateway.login_with_hero("syslobby", "LobbyHero");
+    lobby.enter_chat("LobbyHero", b"Local,LobbyHero").unwrap();
+    let _ = lobby.join_channel(2, "Diablo II USA-1").unwrap();
+
+    let (mut muted, _mcp_muted) = gateway.login_with_hero("sysmuted", "MutedHero");
+    muted.enter_chat("MutedHero", b"Local,MutedHero").unwrap();
+    let _ = muted.join_channel(2, "Diablo II USA-1").unwrap();
+    assert_eq!(recv_event(&mut lobby, TIMEOUT).event_id, ev::JOIN);
+    muted.send_chat("/global off").unwrap();
+    let muted_ack = recv_event(&mut muted, TIMEOUT);
+    assert_eq!(muted_ack.event_id, ev::INFO);
+    assert_eq!(muted_ack.text(), "Global chat muted.");
+
+    let (mut public_ingame, _mcp_public) = gateway.login_with_hero("syspublic", "PublicHero");
+    public_ingame
+        .enter_chat("PublicHero", b"Local,PublicHero")
+        .unwrap();
+    public_ingame.leave_chat().unwrap();
+    public_ingame.notify_join("PublicGame", "").unwrap();
+    public_ingame.ping().unwrap();
+
+    let (mut private_ingame, _mcp_private) = gateway.login_with_hero("sysprivate", "PrivateHero");
+    private_ingame.notify_join("PrivateGame", "").unwrap();
+    private_ingame.ping().unwrap();
+
+    lobby.send_chat("/g mute check").unwrap();
+    assert_global(&recv_event(&mut lobby, TIMEOUT), "LobbyHero", "mute check");
+    assert_global(
+        &recv_event(&mut public_ingame, TIMEOUT),
+        "LobbyHero",
+        "mute check",
+    );
+    assert_global(
+        &recv_event(&mut private_ingame, TIMEOUT),
+        "LobbyHero",
+        "mute check",
+    );
+    assert!(
+        muted
+            .poll_events(Duration::from_millis(180))
+            .unwrap()
+            .is_empty()
+    );
+
+    let notice = "[REALM] Server restarting for an update in 2 minutes. Please finish up and save your progress.";
+    assert_eq!(gateway.chat.broadcast_system(notice), 4);
+    assert_system_broadcast(&recv_event(&mut lobby, TIMEOUT), notice);
+    assert_system_broadcast(&recv_event(&mut muted, TIMEOUT), notice);
+    assert_system_broadcast(&recv_event(&mut public_ingame, TIMEOUT), notice);
+    assert_system_broadcast(&recv_event(&mut private_ingame, TIMEOUT), notice);
+}
+
+#[test]
+fn maintenance_mode_blocks_new_create_game_over_live_mcp_while_join_and_broadcast_work() {
+    let gateway = TestGateway::start();
+    let host = MockHost::new(gateway.store_addr).serve(
+        &[
+            ExpectedHostOp::Create("ExistingGame", 731),
+            ExpectedHostOp::Join(731),
+            ExpectedHostOp::Create("ResumedGame", 732),
+        ],
+        gateway.stop.clone(),
+    );
+
+    let (mut creator_bncs, mut creator_mcp) =
+        gateway.login_with_hero("maintcreator", "CreatorHero");
+    let (mut joiner_bncs, mut joiner_mcp) = gateway.login_with_hero("maintjoiner", "JoinerHero");
+
+    let created = creator_mcp
+        .create_game(&NewGame::normal("ExistingGame", ""))
+        .unwrap();
+    assert_eq!(created.result, result::OK);
+    assert_eq!(created.game_token, 731);
+
+    gateway.maintenance.store(true, Ordering::Release);
+
+    let blocked = creator_mcp
+        .create_game(&NewGame::normal("BlockedGame", ""))
+        .unwrap_err();
+    assert!(
+        matches!(&blocked, RealmError::Refused { code, .. } if *code == result::GAME_SERVERS_DOWN),
+        "{blocked:?}"
+    );
+
+    let listed = joiner_mcp.game_list("").unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|game| game.game_name.as_deref() == Some("ExistingGame")),
+        "{listed:?}"
+    );
+
+    let joined = joiner_mcp.join_game("ExistingGame", "").unwrap();
+    assert_eq!(joined.game_name, "ExistingGame");
+    assert_eq!(joined.game_token, 731);
+
+    let notice = "[REALM] New games are paused while the realm prepares to restart.";
+    assert_eq!(gateway.chat.broadcast_system(notice), 2);
+    assert_system_broadcast(&recv_event(&mut creator_bncs, TIMEOUT), notice);
+    assert_system_broadcast(&recv_event(&mut joiner_bncs, TIMEOUT), notice);
+
+    gateway.maintenance.store(false, Ordering::Release);
+
+    let resumed = creator_mcp
+        .create_game(&NewGame::normal("ResumedGame", ""))
+        .unwrap();
+    assert_eq!(resumed.result, result::OK);
+    assert_eq!(resumed.game_token, 732);
+
+    host.join().unwrap();
 }
 
 #[cfg(feature = "quic")]
@@ -482,7 +709,12 @@ fn quic_native34_rotw_warlock_and_classic_channel_presence() {
     let classic_path = dir.path().join("ClassicQ.d2s");
     std::fs::write(
         &warlock_path,
-        sealed_native_head(game_version::WARLOCK, "WarlockQ", 7, char_flags::LADDER as u8),
+        sealed_native_head(
+            game_version::WARLOCK,
+            "WarlockQ",
+            7,
+            char_flags::LADDER as u8,
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -571,7 +803,12 @@ fn quic_native34_rotw_warlock_and_classic_channel_presence() {
         7,
         char_flags::EXPANSION | super::roster::FLAG_ROTW | char_flags::LADDER,
     );
-    let (mut q2, _m2) = connect("nclassic", "ClassicQ", class::SORCERESS, char_flags::CLASSIC);
+    let (mut q2, _m2) = connect(
+        "nclassic",
+        "ClassicQ",
+        class::SORCERESS,
+        char_flags::CLASSIC,
+    );
 
     let enter1 = q1.enter_chat("WarlockQ", b"").unwrap();
     let p1_events = q1.join_channel(2, "Diablo II USA-1").unwrap();

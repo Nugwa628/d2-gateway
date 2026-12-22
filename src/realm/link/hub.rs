@@ -5,7 +5,10 @@ use std::{
     io,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -32,6 +35,7 @@ use crate::{
         },
         sha256::sha256,
     },
+    realm::gateway::chat::ChatHub,
 };
 
 /// Why a swept or revoked lease is announced to its owner node (`LeaseRevoked.reason`).
@@ -344,6 +348,8 @@ struct Inner {
     /// Held from reading the certificates to installing them, so an older read never replaces a newer one.
     cert_sync: Mutex<()>,
     reach_echo_key: [u8; 32],
+    chat: ChatHub,
+    maintenance_mode: Arc<AtomicBool>,
     #[cfg(feature = "quic")]
     allowlist: d2_transport::quic::NodeCertAllowlist,
 }
@@ -373,6 +379,8 @@ impl LinkHub {
             waiters: Mutex::default(),
             cert_sync: Mutex::default(),
             reach_echo_key,
+            chat: ChatHub::default(),
+            maintenance_mode: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "quic")]
             allowlist: d2_transport::quic::NodeCertAllowlist::new(),
         }));
@@ -395,6 +403,24 @@ impl LinkHub {
 
     pub(crate) fn permits(&self) -> &Arc<Permits> {
         &self.0.permits
+    }
+
+    pub(crate) fn chat(&self) -> &ChatHub {
+        &self.0.chat
+    }
+
+    pub(crate) fn maintenance_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.maintenance_mode)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn maintenance_mode(&self) -> bool {
+        self.0.maintenance_mode.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn set_maintenance_mode(&self, paused: bool) -> bool {
+        self.0.maintenance_mode.swap(paused, Ordering::AcqRel)
     }
 
     #[cfg(feature = "quic")]

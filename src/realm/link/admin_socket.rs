@@ -19,6 +19,7 @@ use std::{
 
 use serde_json::{Value, json};
 
+pub(crate) use super::cli::MaintenanceAction;
 use super::{LinkHub, cli::LiveCmd};
 use crate::{
     host::StopHandle,
@@ -139,6 +140,10 @@ pub(super) fn encode(cmd: &LiveCmd) -> Value {
             json!({"cmd": "hosting-restore", key: name})
         }
         LiveCmd::HostingList => json!({"cmd": "hosting-list"}),
+        LiveCmd::Broadcast { message } => json!({"cmd": "broadcast", "message": message}),
+        LiveCmd::Maintenance(MaintenanceAction::Pause) => json!({"cmd": "maintenance_pause"}),
+        LiveCmd::Maintenance(MaintenanceAction::Resume) => json!({"cmd": "maintenance_resume"}),
+        LiveCmd::Maintenance(MaintenanceAction::Status) => json!({"cmd": "maintenance_status"}),
     }
 }
 
@@ -162,12 +167,53 @@ pub(super) fn decode(request: &Value) -> Option<LiveCmd> {
         },
         "hosting-restore" => LiveCmd::HostingRestore { target: target()? },
         "hosting-list" => LiveCmd::HostingList,
+        "broadcast" => LiveCmd::Broadcast {
+            message: field("message")?.to_owned(),
+        },
+        "maintenance_pause" => LiveCmd::Maintenance(MaintenanceAction::Pause),
+        "maintenance_resume" => LiveCmd::Maintenance(MaintenanceAction::Resume),
+        "maintenance_status" => LiveCmd::Maintenance(MaintenanceAction::Status),
         _ => return None,
     })
 }
 
 /// Commit the command, then carry a revocation out on the live links.
 pub(super) fn execute(hub: &LinkHub, cmd: &LiveCmd) -> Result<String, String> {
+    match cmd {
+        LiveCmd::Broadcast { message } => {
+            let delivered = hub
+                .chat()
+                .try_broadcast_system(message)
+                .map_err(str::to_owned)?;
+            let reply = format!("delivered={delivered}");
+            eprintln!("link admin: broadcast {reply}");
+            return Ok(reply);
+        }
+        LiveCmd::Maintenance(MaintenanceAction::Pause) => {
+            hub.set_maintenance_mode(true);
+            let reply = "maintenance=paused new_games=blocked".to_owned();
+            eprintln!("link admin: {reply}");
+            return Ok(reply);
+        }
+        LiveCmd::Maintenance(MaintenanceAction::Resume) => {
+            hub.set_maintenance_mode(false);
+            let reply = "maintenance=off new_games=allowed".to_owned();
+            eprintln!("link admin: {reply}");
+            return Ok(reply);
+        }
+        LiveCmd::Maintenance(MaintenanceAction::Status) => {
+            let reply = if hub.maintenance_mode() {
+                "maintenance=paused new_games=blocked"
+            } else {
+                "maintenance=off new_games=allowed"
+            };
+            return Ok(reply.to_owned());
+        }
+        LiveCmd::NodeRevoke { .. }
+        | LiveCmd::HostingRevoke { .. }
+        | LiveCmd::HostingRestore { .. }
+        | LiveCmd::HostingList => {}
+    }
     let (mut message, revoked) = hub
         .link()
         .with(|link| cmd.run(link))
@@ -276,10 +322,25 @@ pub(super) fn serve_as(
         })
 }
 
-/// Have the running gateway execute `cmd`; `None` when no gateway is listening.
-pub(super) fn send(journal_dir: &Path, cmd: &LiveCmd) -> io::Result<Option<String>> {
-    let path = path(journal_dir);
-    let stream = match UnixStream::connect(&path) {
+fn unconfirmed_hint(cmd: &LiveCmd) -> &'static str {
+    match cmd {
+        LiveCmd::HostingRevoke { .. } | LiveCmd::HostingRestore { .. } | LiveCmd::HostingList => {
+            "check with `hosting list`"
+        }
+        LiveCmd::NodeRevoke { .. } | LiveCmd::Broadcast { .. } | LiveCmd::Maintenance(_) => {
+            "verify gateway state before retrying"
+        }
+    }
+}
+
+enum SocketOutcome {
+    NotListening(io::Error),
+    Transport(io::Error),
+    Reply(Result<String, String>),
+}
+
+fn exchange(path: &Path, cmd: &LiveCmd) -> SocketOutcome {
+    let stream = match UnixStream::connect(path) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -290,10 +351,10 @@ pub(super) fn send(journal_dir: &Path, cmd: &LiveCmd) -> io::Result<Option<Strin
                     | io::ErrorKind::InvalidInput
             ) =>
         {
-            return Ok(None);
+            return SocketOutcome::NotListening(error);
         }
         Err(error) => {
-            return Err(io::Error::new(
+            return SocketOutcome::Transport(io::Error::new(
                 error.kind(),
                 format!(
                     "cannot reach the running gateway at {}, use its user account: {error}",
@@ -302,24 +363,53 @@ pub(super) fn send(journal_dir: &Path, cmd: &LiveCmd) -> io::Result<Option<Strin
             ));
         }
     };
+    let hint = unconfirmed_hint(cmd);
     let unknown = |error: io::Error| {
-        io::Error::other(format!(
-            "the running gateway did not confirm the command ({error}): check with `hosting list`"
-        ))
+        SocketOutcome::Transport(io::Error::other(format!(
+            "the running gateway did not confirm the command ({error}): {hint}"
+        )))
     };
     let line = Line::new(&stream, ANSWER_TIMEOUT, None);
-    line.write(&encode(cmd)).map_err(unknown)?;
-    let line = line.read(MAX_ANSWER).map_err(unknown)?;
-    let reply: Value =
-        serde_json::from_str(&line).map_err(|_| unknown(io::Error::other("no answer")))?;
+    if let Err(error) = line.write(&encode(cmd)) {
+        return unknown(error);
+    }
+    let raw = match line.read(MAX_ANSWER) {
+        Ok(raw) => raw,
+        Err(error) => return unknown(error),
+    };
+    let reply: Value = match serde_json::from_str(&raw) {
+        Ok(reply) => reply,
+        Err(_) => return unknown(io::Error::other("no answer")),
+    };
     let message = reply
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("no message")
         .to_owned();
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(Some(message))
+        SocketOutcome::Reply(Ok(message))
     } else {
-        Err(io::Error::other(message))
+        SocketOutcome::Reply(Err(message))
+    }
+}
+
+pub(crate) fn send_to(path: &Path, cmd: &LiveCmd) -> Result<Result<String, String>, String> {
+    match exchange(path, cmd) {
+        SocketOutcome::Reply(reply) => Ok(reply),
+        SocketOutcome::NotListening(error) => Err(format!(
+            "no running gateway is listening at {}: {error}",
+            path.display()
+        )),
+        SocketOutcome::Transport(error) => Err(error.to_string()),
+    }
+}
+
+/// Have the running gateway execute `cmd`; `None` when no gateway is listening.
+pub(crate) fn send(journal_dir: &Path, cmd: &LiveCmd) -> io::Result<Option<String>> {
+    match exchange(&path(journal_dir), cmd) {
+        SocketOutcome::Reply(Ok(message)) => Ok(Some(message)),
+        SocketOutcome::Reply(Err(message)) => Err(io::Error::other(message)),
+        SocketOutcome::NotListening(_) => Ok(None),
+        SocketOutcome::Transport(error) => Err(error),
     }
 }

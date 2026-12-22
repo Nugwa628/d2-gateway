@@ -3,7 +3,7 @@
 
 mod bncs;
 pub(crate) mod characters;
-mod chat;
+pub(crate) mod chat;
 #[cfg(test)]
 mod chat_tests;
 mod games;
@@ -21,7 +21,7 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener},
     num::NonZeroU16,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -171,6 +171,7 @@ struct Gateway {
     games: Mutex<games::Games>,
     limits: Arc<limits::Limits>,
     chat: chat::ChatHub,
+    maintenance_mode: Arc<AtomicBool>,
     // Some under a required Battle.net identity: every logon then proves it on its own connection.
     identity: Option<Arc<bncs::IdentityVerifier>>,
     // The `d2link` store that holds the account bindings.
@@ -300,7 +301,8 @@ impl Gateway {
                 session
             }
             None => mcp::Session::with_rotw_enabled(profile, self.rotw_enabled),
-        };
+        }
+        .with_maintenance_mode(Arc::clone(&self.maintenance_mode));
         let mut pending = Vec::new();
         let mut block = [0; 4096];
         let mut selector = true;
@@ -542,6 +544,10 @@ impl Serving {
             .link_hub
             .as_ref()
             .map(|hub| bncs::EnrollContext::new(hub.clone()));
+        let (chat, maintenance_mode) = match config.link_hub.as_ref() {
+            Some(hub) => (hub.chat().clone(), hub.maintenance_flag()),
+            None => (chat::ChatHub::default(), Arc::new(AtomicBool::new(false))),
+        };
         if let Some(hub) = &config.link_hub {
             games.attach_link(hub.clone())?;
         }
@@ -557,7 +563,8 @@ impl Serving {
                 .requiring_identity(identity.verifier.is_some()),
             games: Mutex::new(games),
             limits: Arc::default(),
-            chat: chat::ChatHub::default(),
+            chat,
+            maintenance_mode,
             identity: identity.verifier,
             link: identity.link,
             enroll,
@@ -576,6 +583,16 @@ impl Serving {
     #[cfg(all(test, feature = "quic"))]
     pub(crate) fn reach_echo_key(&self) -> [u8; 32] {
         self.shared.reach_echo_key
+    }
+
+    #[cfg(test)]
+    pub(super) fn chat_hub(&self) -> chat::ChatHub {
+        self.shared.chat.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn maintenance_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.maintenance_mode)
     }
 
     pub(crate) fn run(self) -> io::Result<()> {
@@ -681,5 +698,44 @@ mod tests {
         assert!(test_config("Local Realm").validate().is_ok());
         let err = test_config("Local,Realm").validate().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn serving_shares_chat_and_maintenance_flag_with_link_hub() {
+        use std::sync::atomic::Ordering;
+
+        let standalone = Serving::bind_with(
+            test_config("Local Realm"),
+            StopHandle::default(),
+            IdentityPolicy::default(),
+        )
+        .unwrap();
+        assert!(!standalone.maintenance_flag().load(Ordering::Acquire));
+        let (_standalone_seat, standalone_rx, _) = standalone.chat_hub().register("solo");
+        assert_eq!(standalone.chat_hub().broadcast_system("Standalone test"), 1);
+        assert!(standalone_rx.try_recv().is_ok());
+
+        let rig = crate::realm::link::testkit::Rig::new();
+        let mut linked_config = test_config("Linked Realm");
+        linked_config.link_hub = Some(rig.hub.clone());
+        let linked = Serving::bind_with(
+            linked_config,
+            StopHandle::default(),
+            IdentityPolicy::default(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &linked.maintenance_flag(),
+            &rig.hub.maintenance_flag()
+        ));
+        assert!(!linked.maintenance_flag().load(Ordering::Acquire));
+        rig.hub.set_maintenance_mode(true);
+        assert!(linked.maintenance_flag().load(Ordering::Acquire));
+        rig.hub.set_maintenance_mode(false);
+        assert!(!linked.maintenance_flag().load(Ordering::Acquire));
+
+        let (_linked_seat, linked_rx, _) = linked.chat_hub().register("alice");
+        assert_eq!(rig.hub.chat().broadcast_system("Server restarting"), 1);
+        assert!(linked_rx.try_recv().is_ok());
     }
 }

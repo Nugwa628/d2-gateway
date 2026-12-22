@@ -3575,6 +3575,329 @@ fn hosting_subcommands_parse_and_refuse_bad_input() {
     }
 }
 
+fn parse_live_dispatch(args: &[&str]) -> Result<(std::path::PathBuf, LiveCmd), String> {
+    match cli::parse_admin_dispatch(args.iter().map(OsString::from)) {
+        Ok(cli::AdminDispatch::LiveOnly { socket, cmd }) => Ok((socket, cmd)),
+        Ok(cli::AdminDispatch::Db(_) | cli::AdminDispatch::Help) => {
+            panic!("expected LiveOnly dispatch for {args:?}")
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[test]
+fn broadcast_subcommand_parses_all_forms_and_rejects_invalid_input() {
+    use std::path::PathBuf;
+
+    assert!(cli::is_admin(Some(&OsString::from("broadcast"))));
+
+    assert_eq!(
+        parse_live_dispatch(&[
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "[REALM] Restarting in 2 minutes.",
+        ])
+        .unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "[REALM] Restarting in 2 minutes.".into(),
+            },
+        )
+    );
+    assert_eq!(
+        parse_live_dispatch(&[
+            "broadcast",
+            "--link-journal-dir",
+            "/tmp/journal",
+            "--message",
+            "-leading-dash",
+        ])
+        .unwrap(),
+        (
+            PathBuf::from("/tmp/journal/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "-leading-dash".into(),
+            },
+        )
+    );
+    assert_eq!(
+        parse_live_dispatch(&[
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "--",
+            "--double-dash-msg",
+        ])
+        .unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "--double-dash-msg".into(),
+            },
+        )
+    );
+    assert_eq!(
+        parse_live_dispatch(&["broadcast", "hello realm", "--socket", "/tmp/admin.sock"]).unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "hello realm".into(),
+            },
+        )
+    );
+
+    let exact_220 = "a".repeat(220);
+    assert_eq!(
+        parse_live_dispatch(&["broadcast", "--socket", "/tmp/admin.sock", &exact_220]).unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast { message: exact_220 },
+        )
+    );
+
+    // Oversized raw whitespace/control padding is sanitized before socket framing so MAX_REQUEST cannot be tripped.
+    let padded_controls = format!(
+        "{}hello\n\tworld{}",
+        "\x07 ".repeat(500),
+        "\x1b ".repeat(500)
+    );
+    assert_eq!(
+        parse_live_dispatch(&[
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            &padded_controls
+        ])
+        .unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "hello  world".into(),
+            },
+        )
+    );
+
+    // -h / --help returns Help, while -- --help and --message --help stay literal messages.
+    for help_args in [&["broadcast", "-h"][..], &["broadcast", "--help"][..]] {
+        assert!(matches!(
+            cli::parse_admin_dispatch(help_args.iter().map(OsString::from)),
+            Ok(cli::AdminDispatch::Help)
+        ));
+    }
+    assert_eq!(
+        parse_live_dispatch(&["broadcast", "--socket", "/tmp/admin.sock", "--", "--help"]).unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "--help".into(),
+            },
+        )
+    );
+    assert_eq!(
+        parse_live_dispatch(&[
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "--message",
+            "--help",
+        ])
+        .unwrap(),
+        (
+            PathBuf::from("/tmp/admin.sock"),
+            LiveCmd::Broadcast {
+                message: "--help".into(),
+            },
+        )
+    );
+
+    let over_220 = "a".repeat(221);
+    for bad in [
+        vec!["broadcast", "--socket", "/tmp/admin.sock", ""],
+        vec!["broadcast", "--socket", "/tmp/admin.sock", " \t\r\n "],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "\x00\x07\x1b\x7f",
+        ],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            over_220.as_str(),
+        ],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "Restart \u{2014} soon",
+        ],
+        vec!["broadcast", "hello"],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "--link-journal-dir",
+            "/tmp/journal",
+            "hello",
+        ],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "--message",
+            "one",
+            "two",
+        ],
+        vec!["broadcast", "--socket", "/tmp/admin.sock", "one", "two"],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "--bogus",
+            "hello",
+        ],
+        vec![
+            "broadcast",
+            "--bogus",
+            "1",
+            "--socket",
+            "/tmp/admin.sock",
+            "hello",
+        ],
+        vec!["broadcast", "--socket", "/tmp/admin.sock"],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/a.sock",
+            "--socket",
+            "/tmp/b.sock",
+            "hello",
+        ],
+        vec![
+            "broadcast",
+            "--socket",
+            "/tmp/admin.sock",
+            "--message",
+            "one",
+            "--message",
+            "two",
+        ],
+        vec!["broadcast", "--socket", "/tmp/admin.sock", "--message"],
+        vec!["broadcast", "--socket"],
+    ] {
+        assert!(parse_live_dispatch(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn maintenance_subcommand_parses_all_forms_and_rejects_invalid_input() {
+    use std::path::PathBuf;
+
+    use cli::MaintenanceAction;
+
+    assert!(cli::is_admin(Some(&OsString::from("maintenance"))));
+
+    for (verb, action) in [
+        ("pause", MaintenanceAction::Pause),
+        ("resume", MaintenanceAction::Resume),
+        ("status", MaintenanceAction::Status),
+    ] {
+        assert_eq!(
+            parse_live_dispatch(&["maintenance", verb, "--socket", "/tmp/admin.sock"]).unwrap(),
+            (
+                PathBuf::from("/tmp/admin.sock"),
+                LiveCmd::Maintenance(action),
+            )
+        );
+        assert_eq!(
+            parse_live_dispatch(&["maintenance", "--socket", "/tmp/admin.sock", verb]).unwrap(),
+            (
+                PathBuf::from("/tmp/admin.sock"),
+                LiveCmd::Maintenance(action),
+            )
+        );
+        assert_eq!(
+            parse_live_dispatch(&["maintenance", verb, "--link-journal-dir", "/tmp/journal"])
+                .unwrap(),
+            (
+                PathBuf::from("/tmp/journal/admin.sock"),
+                LiveCmd::Maintenance(action),
+            )
+        );
+        assert_eq!(
+            parse_live_dispatch(&["maintenance", "--link-journal-dir", "/tmp/journal", verb])
+                .unwrap(),
+            (
+                PathBuf::from("/tmp/journal/admin.sock"),
+                LiveCmd::Maintenance(action),
+            )
+        );
+    }
+
+    for help_args in [&["maintenance", "-h"][..], &["maintenance", "--help"][..]] {
+        assert!(matches!(
+            cli::parse_admin_dispatch(help_args.iter().map(OsString::from)),
+            Ok(cli::AdminDispatch::Help)
+        ));
+    }
+
+    for bad in [
+        vec!["maintenance", "--socket", "/tmp/admin.sock"],
+        vec!["maintenance", "drain", "--socket", "/tmp/admin.sock"],
+        vec![
+            "maintenance",
+            "pause",
+            "status",
+            "--socket",
+            "/tmp/admin.sock",
+        ],
+        vec!["maintenance", "status"],
+        vec![
+            "maintenance",
+            "pause",
+            "--socket",
+            "/tmp/admin.sock",
+            "--link-journal-dir",
+            "/tmp/journal",
+        ],
+        vec![
+            "maintenance",
+            "pause",
+            "--socket",
+            "/tmp/admin.sock",
+            "--bogus",
+        ],
+        vec![
+            "maintenance",
+            "--bogus",
+            "pause",
+            "--socket",
+            "/tmp/admin.sock",
+        ],
+        vec![
+            "maintenance",
+            "status",
+            "--socket",
+            "/tmp/a.sock",
+            "--socket",
+            "/tmp/b.sock",
+        ],
+        vec!["maintenance", "status", "--socket"],
+        vec![
+            "maintenance",
+            "--link-journal-dir",
+            "--socket",
+            "/tmp/admin.sock",
+            "status",
+        ],
+    ] {
+        assert!(parse_live_dispatch(&bad).is_err(), "{bad:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod admin_socket {
     use std::{
@@ -3586,11 +3909,15 @@ mod admin_socket {
     use crate::{
         host::StopHandle,
         native::link_pg::tx::admin::HostTarget,
-        realm::link::admin_socket::{decode, encode, may_command, path, send, serve, serve_as},
+        realm::link::admin_socket::{
+            decode, encode, may_command, path, send, send_to, serve, serve_as,
+        },
     };
 
     #[test]
     fn every_live_command_round_trips_and_bad_requests_are_refused() {
+        use cli::MaintenanceAction;
+
         let account = HostTarget::Account("alice".into());
         for cmd in [
             LiveCmd::NodeRevoke { id: "fi-1".into() },
@@ -3604,6 +3931,12 @@ mod admin_socket {
             },
             LiveCmd::HostingRestore { target: account },
             LiveCmd::HostingList,
+            LiveCmd::Broadcast {
+                message: "[REALM] Restarting in 2 minutes.".into(),
+            },
+            LiveCmd::Maintenance(MaintenanceAction::Pause),
+            LiveCmd::Maintenance(MaintenanceAction::Resume),
+            LiveCmd::Maintenance(MaintenanceAction::Status),
         ] {
             assert_eq!(decode(&encode(&cmd)), Some(cmd));
         }
@@ -3615,6 +3948,9 @@ mod admin_socket {
             r#"{"cmd":"hosting-revoke","account":"Al Ice"}"#,
             r#"{"cmd":"hosting-revoke","account":"a","id":"b"}"#,
             r#"{"cmd":"hosting-revoke","account":"a","note":"x\ny"}"#,
+            r#"{"cmd":"broadcast"}"#,
+            r#"{"cmd":"broadcast","message":123}"#,
+            r#"{"cmd":"maintenance_unknown"}"#,
         ] {
             assert_eq!(decode(&serde_json::from_str(bad).unwrap()), None, "{bad}");
         }
@@ -3878,6 +4214,343 @@ mod admin_socket {
         assert!(restore("alice").unwrap().unwrap().contains("lifted"));
         stop.request_stop();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn broadcast_and_maintenance_round_trip_over_admin_socket() {
+        use std::num::NonZeroU16;
+
+        use d2_bnet::{
+            bncs_server::{ChatEvent, chat_event as ev},
+            session::{BncsSession, Config as ClientConfig},
+        };
+        use d2_transport::TransportPolicy;
+
+        use crate::realm::{
+            gateway::{Config as GwConfig, IdentityPolicy, Serving},
+            link::cli::MaintenanceAction,
+        };
+
+        const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let recv_event = |bncs: &mut BncsSession| -> ChatEvent {
+            let deadline = Instant::now() + CLIENT_TIMEOUT;
+            loop {
+                let events = bncs.poll_events(Duration::from_millis(25)).unwrap();
+                if let Some(event) = events.into_iter().next() {
+                    return event;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for ChatEvent");
+            }
+        };
+
+        let assert_system_broadcast = |event: &ChatEvent, expected: &str| {
+            assert_eq!(event.event_id, ev::BROADCAST);
+            assert_eq!(event.flags, 0);
+            assert_eq!(event.username, "");
+            assert_eq!(event.text(), expected);
+        };
+
+        let rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = path(dir.path());
+        let stop = StopHandle::default();
+        let admin_server = serve(dir.path(), rig.hub.clone(), stop.clone()).unwrap();
+
+        let service = crate::native::test_service();
+        let mut bound = None;
+        for _ in 0..16 {
+            let candidate = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let config = GwConfig {
+                characters: None,
+                rotw_enabled: true,
+                policy: TransportPolicy::Tcp,
+                bind: candidate,
+                mcp_bind: "127.0.0.1:0".parse().unwrap(),
+                store_addr: service.address(),
+                claims: service.claims(),
+                link_hub: Some(rig.hub.clone()),
+                game_port: NonZeroU16::new(4000).unwrap(),
+                realm: "Admin Socket Realm".into(),
+                advertise: Vec::new(),
+                #[cfg(feature = "quic")]
+                quic: None,
+            };
+            match Serving::bind_with(config, stop.clone(), IdentityPolicy::default()) {
+                Ok(serving) => {
+                    bound = Some((candidate, serving));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("failed to bind test gateway: {error}"),
+            }
+        }
+        let (bncs_addr, serving) = bound.expect("bound test gateway on loopback");
+        let gateway_thread = thread::spawn(move || serving.run());
+
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Broadcast {
+                    message: "[REALM] Empty lobby check.".into(),
+                },
+            ),
+            Ok(Ok("delivered=0".into()))
+        );
+
+        let connect_client = |account: &str| -> BncsSession {
+            let mut config = ClientConfig::new(bncs_addr).with_policy(TransportPolicy::Tcp);
+            config.timeout = CLIENT_TIMEOUT;
+            let mut bncs = BncsSession::connect(config).unwrap();
+            bncs.create_account(account, "fixture-secret").unwrap();
+            bncs.logon(account, "fixture-secret").unwrap();
+            bncs
+        };
+
+        let mut alice = connect_client("alice");
+        alice.enter_chat("alice", b"Local,alice").unwrap();
+        let _ = alice.join_channel(2, "Diablo II USA-1").unwrap();
+
+        let mut bob = connect_client("bob");
+        bob.send_chat("/global off").unwrap();
+        let muted = recv_event(&mut bob);
+        assert_eq!(muted.event_id, ev::INFO);
+        assert_eq!(muted.text(), "Global chat muted.");
+
+        let notice = "[REALM] Server restarting in 2 minutes.";
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Broadcast {
+                    message: notice.into(),
+                },
+            ),
+            Ok(Ok("delivered=2".into()))
+        );
+        assert_system_broadcast(&recv_event(&mut alice), notice);
+        assert_system_broadcast(&recv_event(&mut bob), notice);
+
+        // System broadcasts carry no channel_epoch, so leaving chat still delivers them.
+        alice.leave_chat().unwrap();
+
+        let via_dispatch = "[REALM] Server restarting in 1 minute.";
+        let dispatch = cli::parse_admin_dispatch(
+            [
+                "broadcast",
+                "--socket",
+                socket_path.to_str().unwrap(),
+                via_dispatch,
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        cli::run_admin_dispatch(dispatch).unwrap();
+        assert_system_broadcast(&recv_event(&mut alice), via_dispatch);
+        assert_system_broadcast(&recv_event(&mut bob), via_dispatch);
+
+        let via_journal_dir = "[REALM] Server restarting in 30 seconds.";
+        let dispatch = cli::parse_admin_dispatch(
+            [
+                "broadcast",
+                "--link-journal-dir",
+                dir.path().to_str().unwrap(),
+                "--message",
+                via_journal_dir,
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        cli::run_admin_dispatch(dispatch).unwrap();
+        assert_system_broadcast(&recv_event(&mut alice), via_journal_dir);
+        assert_system_broadcast(&recv_event(&mut bob), via_journal_dir);
+
+        let over_220 = "x".repeat(221);
+        for invalid in [
+            "",
+            "   ",
+            "\x00\x07",
+            over_220.as_str(),
+            "bad \u{2014} dash",
+        ] {
+            let reply = send_to(
+                &socket_path,
+                &LiveCmd::Broadcast {
+                    message: invalid.into(),
+                },
+            )
+            .expect("transport succeeded");
+            assert!(reply.is_err(), "expected error for {invalid:?}: {reply:?}");
+        }
+        assert!(
+            alice
+                .poll_events(Duration::from_millis(120))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            bob.poll_events(Duration::from_millis(120))
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(!rig.hub.maintenance_mode());
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Maintenance(MaintenanceAction::Status),
+            ),
+            Ok(Ok("maintenance=off new_games=allowed".into()))
+        );
+        assert!(!rig.hub.maintenance_mode());
+
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Maintenance(MaintenanceAction::Pause),
+            ),
+            Ok(Ok("maintenance=paused new_games=blocked".into()))
+        );
+        assert!(rig.hub.maintenance_mode());
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Maintenance(MaintenanceAction::Status),
+            ),
+            Ok(Ok("maintenance=paused new_games=blocked".into()))
+        );
+
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Maintenance(MaintenanceAction::Resume),
+            ),
+            Ok(Ok("maintenance=off new_games=allowed".into()))
+        );
+        assert!(!rig.hub.maintenance_mode());
+        assert_eq!(
+            send_to(
+                &socket_path,
+                &LiveCmd::Maintenance(MaintenanceAction::Status),
+            ),
+            Ok(Ok("maintenance=off new_games=allowed".into()))
+        );
+
+        let pause_dispatch = cli::parse_admin_dispatch(
+            [
+                "maintenance",
+                "pause",
+                "--socket",
+                socket_path.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        cli::run_admin_dispatch(pause_dispatch).unwrap();
+        assert!(rig.hub.maintenance_mode());
+
+        let resume_dispatch = cli::parse_admin_dispatch(
+            [
+                "maintenance",
+                "--link-journal-dir",
+                dir.path().to_str().unwrap(),
+                "resume",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        cli::run_admin_dispatch(resume_dispatch).unwrap();
+        assert!(!rig.hub.maintenance_mode());
+
+        let final_notice = "[REALM] Back online.";
+        assert_eq!(
+            send(
+                dir.path(),
+                &LiveCmd::Broadcast {
+                    message: final_notice.into(),
+                },
+            )
+            .unwrap(),
+            Some("delivered=2".into())
+        );
+        assert_system_broadcast(&recv_event(&mut alice), final_notice);
+        assert_system_broadcast(&recv_event(&mut bob), final_notice);
+
+        drop(alice);
+        drop(bob);
+        stop.request_stop();
+        admin_server.join().unwrap();
+        gateway_thread.join().unwrap().unwrap();
+        drop(service);
+    }
+
+    #[test]
+    fn live_only_cli_dispatch_fails_cleanly_on_missing_socket_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_socket = dir.path().join("missing-dir").join("admin.sock");
+        let missing_journal = dir.path().join("missing-journal");
+        let expected_journal_socket = missing_journal.join("admin.sock");
+
+        let cases = [
+            (
+                vec![
+                    "broadcast",
+                    "--socket",
+                    missing_socket.to_str().unwrap(),
+                    "[REALM] Restarting soon.",
+                ],
+                &missing_socket,
+            ),
+            (
+                vec![
+                    "broadcast",
+                    "--link-journal-dir",
+                    missing_journal.to_str().unwrap(),
+                    "[REALM] Restarting soon.",
+                ],
+                &expected_journal_socket,
+            ),
+            (
+                vec![
+                    "maintenance",
+                    "status",
+                    "--socket",
+                    missing_socket.to_str().unwrap(),
+                ],
+                &missing_socket,
+            ),
+            (
+                vec![
+                    "maintenance",
+                    "status",
+                    "--link-journal-dir",
+                    missing_journal.to_str().unwrap(),
+                ],
+                &expected_journal_socket,
+            ),
+        ];
+
+        for (args, expected_path) in cases {
+            let dispatch = cli::parse_admin_dispatch(args.iter().map(OsString::from)).unwrap();
+            let error = cli::run_admin_dispatch(dispatch).unwrap_err();
+            let message = error.to_string();
+            let expected = expected_path.display().to_string();
+            assert!(
+                message.contains(&expected),
+                "expected missing socket error to mention {expected}, got: {message}"
+            );
+        }
+
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "missing socket dispatch must not create any files or directories"
+        );
     }
 }
 

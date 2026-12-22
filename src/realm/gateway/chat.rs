@@ -16,6 +16,7 @@ use d2_bnet::{
 // Bit 31 is unused by BNETDocs flags (0x0001..0x0040) and marks gateway global broadcasts.
 pub(super) const GLOBAL_CHAT_EVENT_FLAG: u32 = 0x8000_0000;
 pub(super) const MAX_GLOBAL_MESSAGE_LEN: usize = 200;
+pub(crate) const MAX_SYSTEM_BROADCAST_BYTES: usize = 220;
 const MAX_RAW_GLOBAL_MESSAGE_BYTES: usize = 1024;
 const OUTBOX_CAPACITY: usize = 256;
 
@@ -67,7 +68,7 @@ struct ChatHubState {
 
 // Leaf lock only: never hold across socket I/O, store I/O, Tickets, or Games locks.
 #[derive(Clone, Default)]
-pub(super) struct ChatHub {
+pub(crate) struct ChatHub {
     inner: Arc<Mutex<ChatHubState>>,
 }
 
@@ -455,6 +456,63 @@ impl ChatHub {
         }
         event
     }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn try_broadcast_system(&self, message: &str) -> Result<usize, &'static str> {
+        let bytes = sanitize_system_broadcast(message)?;
+        Ok(self.broadcast_system_bytes(bytes))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn broadcast_system(&self, message: &str) -> usize {
+        let Ok(bytes) = sanitize_system_broadcast(message) else {
+            return 0;
+        };
+        self.broadcast_system_bytes(bytes)
+    }
+
+    fn broadcast_system_bytes(&self, bytes: Vec<u8>) -> usize {
+        let event = OutboxMessage {
+            channel_epoch: None,
+            message: BncsServer::ChatEvent(bs::ChatEvent {
+                event_id: ev::BROADCAST,
+                // Bit 31 must stay clear so clients render this as a system broadcast rather than [Global].
+                flags: 0,
+                username: String::new(),
+                text: CBytes(bytes),
+                ..Default::default()
+            }),
+        };
+        let state = self.lock();
+        let mut delivered = 0;
+        for sub in state.subscribers.values() {
+            if sub.tx.try_send(event.clone()).is_ok() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+}
+
+pub(crate) fn sanitize_system_broadcast(message: &str) -> Result<Vec<u8>, &'static str> {
+    let cleaned: String = message
+        .chars()
+        .filter_map(|ch| match ch {
+            '\t' | '\r' | '\n' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("broadcast message must not be empty");
+    }
+    let bytes = text_bytes(trimmed, "broadcast")
+        .map_err(|_| "broadcast message must contain only printable Latin-1 characters")?;
+    if bytes.len() > MAX_SYSTEM_BROADCAST_BYTES {
+        return Err("broadcast message exceeds 220 bytes");
+    }
+    Ok(bytes)
 }
 
 pub(super) fn error_event(text: &str) -> BncsServer {
@@ -1010,5 +1068,127 @@ mod tests {
         let state = hub.lock();
         assert!(state.channels.is_empty());
         assert!(state.subscribers.is_empty());
+    }
+
+    #[test]
+    fn system_broadcast_delivers_to_all_subscribers_including_muted_and_out_of_channel() {
+        let hub = ChatHub::default();
+        let (in_channel, rx_channel, _) = hub.register("alice");
+        let (_out_of_channel, rx_lobby, _) = hub.register("bob");
+        let (muted, rx_muted, _) = hub.register("carol");
+
+        let alice_enter = enter("HeroA*alice", b"PX2DRealm,HeroA,statA");
+        let _ = hub.join_channel(in_channel.id(), "Diablo II USA-1", &alice_enter);
+        hub.set_global_enabled(muted.id(), false);
+
+        let delivered = hub
+            .try_broadcast_system("Realm restart in 5 minutes.")
+            .unwrap();
+        assert_eq!(delivered, 3);
+
+        for rx in [&rx_channel, &rx_lobby, &rx_muted] {
+            let msg = rx.try_recv().unwrap();
+            assert_eq!(msg.channel_epoch, None);
+            let BncsServer::ChatEvent(event) = msg.message else {
+                panic!("expected ChatEvent");
+            };
+            assert_eq!(event.event_id, ev::BROADCAST);
+            assert_eq!(event.flags, 0);
+            assert!(event.username.is_empty());
+            assert_eq!(event.text(), "Realm restart in 5 minutes.");
+            assert!(rx.try_recv().is_err());
+        }
+
+        assert_eq!(hub.broadcast_system("Maintenance starting now."), 3);
+        for rx in [&rx_channel, &rx_lobby, &rx_muted] {
+            let BncsServer::ChatEvent(event) = rx.try_recv().unwrap().message else {
+                panic!("expected ChatEvent");
+            };
+            assert_eq!(event.event_id, ev::BROADCAST);
+            assert_eq!(event.flags, 0);
+            assert_eq!(event.text(), "Maintenance starting now.");
+        }
+    }
+
+    #[test]
+    fn sanitize_system_broadcast_normalizes_whitespace_and_drops_controls() {
+        let sanitized = sanitize_system_broadcast(
+            "  \tRealm\trestart\r\nsoon\x00\x07\x1b\x7f\u{0085}\u{009b}!\n ",
+        )
+        .unwrap();
+        assert_eq!(sanitized, b"Realm restart  soon!");
+
+        let latin1 = sanitize_system_broadcast("Caf\u{00e9} maintenance").unwrap();
+        let mut expected = vec![b'C', b'a', b'f', 0xe9];
+        expected.extend_from_slice(b" maintenance");
+        assert_eq!(latin1, expected);
+    }
+
+    #[test]
+    fn system_broadcast_validates_empty_length_and_latin1() {
+        let hub = ChatHub::default();
+        let (_seat, rx, _) = hub.register("alice");
+
+        for empty in ["", "   ", "\t\r\n", "\x00\x07\x1b\x7f\u{0085}\u{009b}"] {
+            assert_eq!(
+                hub.try_broadcast_system(empty),
+                Err("broadcast message must not be empty"),
+                "{empty:?}"
+            );
+            assert_eq!(hub.broadcast_system(empty), 0, "{empty:?}");
+            assert!(rx.try_recv().is_err(), "{empty:?}");
+        }
+
+        let exact_max = "a".repeat(MAX_SYSTEM_BROADCAST_BYTES);
+        assert_eq!(hub.try_broadcast_system(&exact_max), Ok(1));
+        let BncsServer::ChatEvent(event) = rx.try_recv().unwrap().message else {
+            panic!("expected ChatEvent");
+        };
+        assert_eq!(event.text.0.len(), MAX_SYSTEM_BROADCAST_BYTES);
+
+        let too_long = "a".repeat(MAX_SYSTEM_BROADCAST_BYTES + 1);
+        assert_eq!(
+            hub.try_broadcast_system(&too_long),
+            Err("broadcast message exceeds 220 bytes")
+        );
+        assert_eq!(hub.broadcast_system(&too_long), 0);
+        assert!(rx.try_recv().is_err());
+
+        for non_latin1 in ["hi 😀", "restart — soon"] {
+            assert_eq!(
+                hub.try_broadcast_system(non_latin1),
+                Err("broadcast message must contain only printable Latin-1 characters"),
+                "{non_latin1:?}"
+            );
+            assert_eq!(hub.broadcast_system(non_latin1), 0, "{non_latin1:?}");
+            assert!(rx.try_recv().is_err(), "{non_latin1:?}");
+        }
+    }
+
+    #[test]
+    fn system_broadcast_skips_full_outbox_without_panicking() {
+        let hub = ChatHub::default();
+        let (_slow, rx_slow, _) = hub.register("slow");
+        let (_fast, rx_fast, _) = hub.register("fast");
+
+        for i in 0..OUTBOX_CAPACITY {
+            assert_eq!(hub.try_broadcast_system(&format!("notice {i}")), Ok(2));
+            assert!(rx_fast.try_recv().is_ok());
+        }
+
+        assert_eq!(hub.try_broadcast_system("final notice"), Ok(1));
+        let msg = rx_fast.try_recv().unwrap();
+        assert_eq!(msg.channel_epoch, None);
+        let BncsServer::ChatEvent(event) = msg.message else {
+            panic!("expected ChatEvent");
+        };
+        assert_eq!(event.event_id, ev::BROADCAST);
+        assert_eq!(event.flags, 0);
+        assert!(event.username.is_empty());
+        assert_eq!(event.text(), "final notice");
+
+        let slow_events = drain_events(&rx_slow);
+        assert_eq!(slow_events.len(), OUTBOX_CAPACITY);
+        assert!(slow_events.iter().all(|e| e.text() != "final notice"));
     }
 }

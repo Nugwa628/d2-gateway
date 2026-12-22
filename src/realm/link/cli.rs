@@ -641,11 +641,26 @@ impl LinkRuntime {
 
 // ---- admin subcommands ---------------------------------------------------------------------------------------------
 
+const ADMIN_SOCKET_FILE: &str = "admin.sock";
+
 pub(crate) struct AdminJob {
     pub db: pg::Config,
     pub journal_dir: PathBuf,
     pub journal_mirror: PathBuf,
     pub cmd: AdminCmd,
+}
+
+pub(crate) enum AdminDispatch {
+    Help,
+    Db(Box<AdminJob>),
+    LiveOnly { socket: PathBuf, cmd: LiveCmd },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaintenanceAction {
+    Pause,
+    Resume,
+    Status,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -715,6 +730,10 @@ pub(crate) enum LiveCmd {
         target: HostTarget,
     },
     HostingList,
+    Broadcast {
+        message: String,
+    },
+    Maintenance(MaintenanceAction),
 }
 
 /// What a [`LiveCmd`] did. `Err` tells the operator why it changed nothing.
@@ -880,6 +899,11 @@ impl LiveCmd {
                 }
                 (lines.join("\n"), Revoked::default())
             }
+            Self::Broadcast { .. } | Self::Maintenance(_) => {
+                return Ok(Err(
+                    "broadcast and maintenance commands require a running gateway".to_owned(),
+                ));
+            }
         }))
     }
 }
@@ -900,9 +924,17 @@ fn or_dash<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
 /// Whether `first` starts an admin subcommand rather than a `serve-gateway` option.
 pub(crate) fn is_admin(first: Option<&OsString>) -> bool {
     first.is_some_and(|arg| {
-        ["node", "key", "account", "hosting", "dev-menu"]
-            .iter()
-            .any(|group| arg == *group)
+        [
+            "node",
+            "key",
+            "account",
+            "hosting",
+            "dev-menu",
+            "broadcast",
+            "maintenance",
+        ]
+        .iter()
+        .any(|group| arg == *group)
     })
 }
 
@@ -1067,6 +1099,122 @@ fn host_target(opts: &mut Opts) -> Result<HostTarget> {
         (Some(name), None) => Ok(HostTarget::Account(canonical_account(&name)?)),
         (None, Some(id)) => Ok(HostTarget::Node(id)),
         _ => Err("one of --account and --id is required".into()),
+    }
+}
+
+fn next_path_flag(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<PathBuf> {
+    let value = args
+        .next()
+        .filter(|v| !v.is_empty() && v != "-h" && !v.as_encoded_bytes().starts_with(b"--"))
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    Ok(PathBuf::from(value))
+}
+
+fn resolve_live_socket(socket: Option<PathBuf>, journal_dir: Option<PathBuf>) -> Result<PathBuf> {
+    match (socket, journal_dir) {
+        (Some(path), None) => Ok(path),
+        (None, Some(dir)) => Ok(dir.join(ADMIN_SOCKET_FILE)),
+        (Some(_), Some(_)) => Err("specify only one of --socket or --link-journal-dir".into()),
+        (None, None) => Err("one of --socket or --link-journal-dir is required".into()),
+    }
+}
+
+fn parse_broadcast(mut args: impl Iterator<Item = OsString>) -> Result<AdminDispatch> {
+    let mut socket = None;
+    let mut journal_dir = None;
+    let mut message_flag = None;
+    let mut positional = None;
+    let mut end_of_flags = false;
+    while let Some(arg) = args.next() {
+        if !end_of_flags && arg.as_encoded_bytes().starts_with(b"-") {
+            let flag = arg.to_str().ok_or("expected a UTF-8 option name")?;
+            match flag {
+                "-h" | "--help" => return Ok(AdminDispatch::Help),
+                "--" => end_of_flags = true,
+                "--socket" => set_once(&mut socket, next_path_flag(&mut args, flag)?, flag)?,
+                "--link-journal-dir" => {
+                    set_once(&mut journal_dir, next_path_flag(&mut args, flag)?, flag)?;
+                }
+                "--message" => {
+                    let raw = args.next().ok_or("missing value for --message")?;
+                    set_once(&mut message_flag, text(raw, flag)?, flag)?;
+                }
+                _ => return Err("invalid d2-gateway option (see --help)".into()),
+            }
+            continue;
+        }
+        let msg = text(arg, "broadcast message")?;
+        if positional.replace(msg).is_some() {
+            return Err("unexpected extra positional argument for broadcast".into());
+        }
+    }
+    let socket = resolve_live_socket(socket, journal_dir)?;
+    let message = match (message_flag, positional) {
+        (Some(msg), None) | (None, Some(msg)) => msg,
+        (Some(_), Some(_)) => {
+            return Err("specify only one of --message or a positional message".into());
+        }
+        (None, None) => return Err("broadcast message is required".into()),
+    };
+    let bytes = crate::realm::gateway::chat::sanitize_system_broadcast(&message)?;
+    Ok(AdminDispatch::LiveOnly {
+        socket,
+        cmd: LiveCmd::Broadcast {
+            message: d2_bnet::wire::bytes_text(&bytes),
+        },
+    })
+}
+
+fn parse_maintenance(mut args: impl Iterator<Item = OsString>) -> Result<AdminDispatch> {
+    let mut socket = None;
+    let mut journal_dir = None;
+    let mut action = None;
+    while let Some(arg) = args.next() {
+        if arg.as_encoded_bytes().starts_with(b"-") {
+            let flag = arg.to_str().ok_or("expected a UTF-8 option name")?;
+            match flag {
+                "-h" | "--help" => return Ok(AdminDispatch::Help),
+                "--socket" => set_once(&mut socket, next_path_flag(&mut args, flag)?, flag)?,
+                "--link-journal-dir" => {
+                    set_once(&mut journal_dir, next_path_flag(&mut args, flag)?, flag)?;
+                }
+                _ => return Err("invalid d2-gateway option (see --help)".into()),
+            }
+            continue;
+        }
+        let verb = text(arg, "maintenance subcommand")?;
+        let parsed = match verb.as_str() {
+            "pause" => MaintenanceAction::Pause,
+            "resume" => MaintenanceAction::Resume,
+            "status" => MaintenanceAction::Status,
+            _ => {
+                return Err(
+                    "unknown maintenance subcommand: expected pause, resume, or status".into(),
+                );
+            }
+        };
+        if action.replace(parsed).is_some() {
+            return Err("unexpected extra argument for maintenance".into());
+        }
+    }
+    let action =
+        action.ok_or("missing maintenance subcommand: expected pause, resume, or status")?;
+    let socket = resolve_live_socket(socket, journal_dir)?;
+    Ok(AdminDispatch::LiveOnly {
+        socket,
+        cmd: LiveCmd::Maintenance(action),
+    })
+}
+
+pub(crate) fn parse_admin_dispatch(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<AdminDispatch> {
+    let group = args.next().ok_or("missing command")?;
+    match group.to_str() {
+        Some("broadcast") => parse_broadcast(args),
+        Some("maintenance") => parse_maintenance(args),
+        _ => parse_admin(std::iter::once(group).chain(args))
+            .map(|job| AdminDispatch::Db(Box::new(job))),
     }
 }
 
@@ -1298,6 +1446,33 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
             }
         }
     })
+}
+
+pub(crate) fn run_admin_dispatch(job: AdminDispatch) -> Result<()> {
+    match job {
+        AdminDispatch::Help => Ok(()),
+        AdminDispatch::Db(job) => run_admin(*job),
+        AdminDispatch::LiveOnly { socket, cmd } => run_live_only(&socket, &cmd),
+    }
+}
+
+fn run_live_only(socket: &Path, cmd: &LiveCmd) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        match super::admin_socket::send_to(socket, cmd) {
+            Ok(Ok(message)) => {
+                println!("{message}");
+                Ok(())
+            }
+            Ok(Err(message)) => Err(message.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, cmd);
+        Err("live admin socket commands are only supported on Linux".into())
+    }
 }
 
 /// Run one admin command: a [`LiveCmd`] in the running gateway, if there is one, over its admin socket.
