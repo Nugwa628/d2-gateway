@@ -126,9 +126,12 @@ With `--link-bind`, players can host game nodes from the launcher. A node is tie
 and realm account that enrolled it and stays enrolled until an operator revokes it. There is no expiry. Its
 heartbeat and the 30-second seat leases still detect a node that is gone.
 
-These commands work while the gateway is running. The gateway executes them itself over the owner-only
-`admin.sock` in `--link-journal-dir`, so run them as the gateway's user with the options it was started with
-(`--postgres`, `--db-*`, `--link-journal-dir`, `--link-journal-mirror`). Without a running gateway they work offline.
+These commands work while the gateway is running. The gateway executes them itself over `admin.sock` in
+`--link-journal-dir`, so run them with the options it was started with (`--postgres`, `--db-*`,
+`--link-journal-dir`, `--link-journal-mirror`). It accepts its own user and root, which could become that user
+anyway, and refuses everyone else whatever the file's mode is. Prefer the gateway's user: without a running gateway
+the commands work offline and write the journal files themselves. The socket exists on Linux only. Elsewhere, stop
+the gateway first.
 
 ```sh
 d2-gateway hosting revoke --account NAME --note "why"   # or --id NODE
@@ -137,18 +140,27 @@ d2-gateway hosting list
 d2-gateway node revoke --id NODE
 ```
 
-* `hosting revoke` is about the **player**. It blocks the realm account, its Battle.net identity and every account
-  linked to either, whether or not they ever hosted, and revokes the node they run.
+* `hosting revoke --account` is about the **player**. The named account stays barred whatever happens to its
+  Battle.net binding, and so does the identity it is bound to and any identity it binds later. Every other account is
+  barred while it is bound to a barred identity. The nodes of those identities are revoked, also when the link only
+  shows at a later logon. An account that support unbinds from a barred identity is free for its next owner.
+* `hosting revoke --id` bars the identity that enrolled the node, and no account by name. A node's account name
+  alone never links two players. The command reports a node that another identity enrolled under the named account.
 * `node revoke` is about **one node**, official or community. The identity that enrolled a community node cannot
-  enroll again either, but its realm account is not blocked.
-* `hosting restore` undoes both for a community host. The old link, session and certificate stay dead until the
-  host enrolls again by starting to host.
+  enroll again either, but its realm account is not barred.
+* `hosting restore` lifts exactly one block, the one made for the same `--account` or `--id` (`hosting list` shows
+  them). If only other blocks bar that host, it changes nothing, fails and prints the commands that lift them. With no
+  block at all it lifts a plain `node revoke`. The old link, session and certificate stay dead until the host enrolls
+  again by starting to host.
 
 Both revocations close the node's link at once, end its seats and take its games off the lobby. Players on it are
 disconnected and keep their last committed save. Nothing the node sends later is accepted. The seats are free for
 another node immediately, or after the startup window (at most two minutes) if the gateway has only just started.
-Every command is recorded in the authority journal and survives a restore. A gateway from before these commands
-cannot read a journal that contains one.
+Every command is recorded in the authority journal and survives a restore.
+
+**Rolling back** to a gateway from before this change: it replays enrollments made since, with an expiry at the end
+of the year 9999. It cannot read a journal that contains a `hosting` command, and it knows no blocks, so after the
+first `hosting revoke` or `hosting restore` do not roll back without a database and journal backup from before it.
 
 ## Scope and trust
 

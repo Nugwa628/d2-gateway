@@ -10,7 +10,7 @@ use std::{
 
 use super::{
     clock::sync_parent,
-    model::{Bytes, CEILING_BLOCK, Seq, Ts, dev_menu_note_ok},
+    model::{Bytes, CEILING_BLOCK, HostTarget, Seq, Ts, dev_menu_note_ok},
     tx::lease::account_key_ok,
 };
 use crate::native::sha256::{Digest, sha256};
@@ -59,8 +59,9 @@ fn unlist<T>(text: &str, item: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
 }
 
 /// What a `community-enroll` entry carries where older ones have an expiry (Unix microseconds): a gateway
-/// from before enrollments stopped expiring still reads it, as a date in the year 294247.
-const NO_EXPIRY_US: i64 = i64::MAX;
+/// from before enrollments stopped expiring still replays it, as the end of the year 9999. It has to stay in the
+/// range of `d2link.from_us`, which such a gateway passes it to.
+pub(crate) const NO_EXPIRY_US: i64 = 253_402_300_799_000_000;
 
 /// Every authority change the journal records. Each carries what a replay needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,17 +118,16 @@ pub(crate) enum JournalOp {
     AccountUnbind {
         account_key: String,
     },
-    /// `accounts` and `identities` may not host any more, and `nodes` (theirs) are revoked with them.
+    /// `subject` and `identities` may not host any more, and `nodes` (theirs) are revoked with them.
     HostingRevoke {
-        subject: String,
-        accounts: Vec<String>,
+        subject: HostTarget,
         identities: Vec<[u8; 32]>,
         nodes: Vec<String>,
         note: Option<String>,
     },
-    /// The hosting blocks named by `subjects` are lifted, and the revocation of `nodes` with them.
+    /// The block on `subject` is lifted, if there is one, and the revocation of `nodes`.
     HostingRestore {
-        subjects: Vec<String>,
+        subject: HostTarget,
         nodes: Vec<String>,
     },
     DevMenuGrant {
@@ -231,20 +231,18 @@ impl JournalOp {
             Self::AccountUnbind { account_key } => format!("unbind;{}", text(account_key)),
             Self::HostingRevoke {
                 subject,
-                accounts,
                 identities,
                 nodes,
                 note,
             } => format!(
-                "hosting-revoke;{};{};{};{};{}",
-                text(subject),
-                list(accounts),
+                "hosting-revoke;{};{};{};{}",
+                text(&subject.key()),
                 list(identities),
                 list(nodes),
                 note.as_deref().map_or_else(|| "-".to_owned(), text)
             ),
-            Self::HostingRestore { subjects, nodes } => {
-                format!("hosting-restore;{};{}", list(subjects), list(nodes))
+            Self::HostingRestore { subject, nodes } => {
+                format!("hosting-restore;{};{}", text(&subject.key()), list(nodes))
             }
             Self::DevMenuGrant { account_key, note } => format!(
                 "dev-menu-grant;{};{}",
@@ -364,9 +362,8 @@ impl JournalOp {
             ["unbind", account] => Self::AccountUnbind {
                 account_key: string(account)?,
             },
-            ["hosting-revoke", subject, accounts, identities, nodes, note] => Self::HostingRevoke {
-                subject: string(subject).filter(|a| account_key_ok(a))?,
-                accounts: strings(accounts)?,
+            ["hosting-revoke", subject, identities, nodes, note] => Self::HostingRevoke {
+                subject: HostTarget::parse(&string(subject)?)?,
                 identities: unlist(identities, digest)?,
                 nodes: strings(nodes)?,
                 note: match *note {
@@ -374,8 +371,8 @@ impl JournalOp {
                     note => Some(string(note).filter(|n| dev_menu_note_ok(n))?),
                 },
             },
-            ["hosting-restore", subjects, nodes] => Self::HostingRestore {
-                subjects: strings(subjects)?,
+            ["hosting-restore", subject, nodes] => Self::HostingRestore {
+                subject: HostTarget::parse(&string(subject)?)?,
                 nodes: strings(nodes)?,
             },
             ["dev-menu-grant", account, note] => Self::DevMenuGrant {
@@ -1080,7 +1077,7 @@ mod tests {
         };
         let old = JournalOp::decode(&entry("1700086400000000")).unwrap();
         // What this gateway writes stays readable for the old one, whose parser wants a number there.
-        assert_eq!(old.encode(), entry("9223372036854775807"));
+        assert_eq!(old.encode(), entry("253402300799000000"));
         assert_eq!(JournalOp::decode(&old.encode()), Some(old));
         assert_eq!(JournalOp::decode(&entry("never")), None);
     }
@@ -1089,10 +1086,13 @@ mod tests {
     fn hosting_entries_with_bad_names_are_refused() {
         let bad = hex(b"Al Ice");
         for text in [
-            format!("hosting-revoke;{bad};;;;-"),
-            format!("hosting-revoke;{};{bad};;;-", hex(b"alice")),
-            format!("hosting-revoke;{};;abcd;;-", hex(b"alice")),
+            format!("hosting-revoke;{bad};;;-"),
+            format!("hosting-revoke;{};;;-", hex(b"node:")),
+            format!("hosting-revoke;{};;;-", hex(b"nodes:c-1")),
+            format!("hosting-revoke;{};;{bad};-", hex(b"alice")),
+            format!("hosting-revoke;{};abcd;;-", hex(b"alice")),
             format!("hosting-restore;{bad};"),
+            "hosting-restore;;".to_owned(),
         ] {
             assert_eq!(JournalOp::decode(&text), None, "{text}");
         }
@@ -1133,26 +1133,24 @@ mod tests {
                 owner_identity_hash: [0xAB; 32],
             },
             JournalOp::HostingRevoke {
-                subject: "alice".into(),
-                accounts: vec!["alice".into(), "alt_2".into()],
+                subject: HostTarget::Account("alice".into()),
                 identities: vec![[0xAB; 32], [0xCD; 32]],
                 nodes: vec!["c-01020304".into()],
                 note: Some("cheating; twice".into()),
             },
             JournalOp::HostingRevoke {
-                subject: "bob".into(),
-                accounts: vec!["bob".into()],
+                subject: HostTarget::Node("c-01020304".into()),
                 identities: Vec::new(),
                 nodes: Vec::new(),
                 note: None,
             },
             JournalOp::HostingRestore {
-                subjects: vec!["alice".into(), "bob".into()],
+                subject: HostTarget::Account("alice".into()),
                 nodes: vec!["c-01020304".into()],
             },
             JournalOp::HostingRestore {
-                subjects: Vec::new(),
-                nodes: vec!["c-01020304".into()],
+                subject: HostTarget::Node("c-01020304".into()),
+                nodes: Vec::new(),
             },
             JournalOp::NodeRekey {
                 node_id: "fi-1".into(),

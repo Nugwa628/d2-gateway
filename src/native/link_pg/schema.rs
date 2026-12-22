@@ -111,8 +111,7 @@ CREATE TABLE IF NOT EXISTS d2link.dev_menu_accounts (
 );
 
 CREATE TABLE IF NOT EXISTS d2link.hosting_blocks (
-  subject text PRIMARY KEY CHECK (subject ~ '^[a-z0-9_-]{1,31}$'),
-  accounts text[] NOT NULL,
+  subject text PRIMARY KEY CHECK (subject ~ '^(node:)?[a-z0-9_-]{1,31}$'),
   identities bytea[] NOT NULL,
   note text CHECK (note IS NULL OR (char_length(note) BETWEEN 1 AND 200 AND note !~ '[[:cntrl:]]')),
   revoked_at timestamptz NOT NULL DEFAULT clock_timestamp(),

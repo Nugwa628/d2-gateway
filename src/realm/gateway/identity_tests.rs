@@ -1180,6 +1180,11 @@ mod quic {
             label: "Kill Host".into(),
             max_seats: 8,
         };
+        // As the host's logon does before it can enroll.
+        service
+            .link()
+            .with(|l| l.bind("killhost", [0x5C; 32]))
+            .unwrap();
         let enrolled = service
             .link()
             .with(|l| l.enroll_community_node(&spec))

@@ -114,10 +114,11 @@ over admin.sock in --link-journal-dir and drops the affected node links at once.
         Kill one node for good, official or community: its link, games and seats end and its certificate is
         refused. The Battle.net identity that enrolled it cannot enroll again, its realm account is not blocked.
   d2-gateway hosting revoke --account NAME | --id NODE [--note TEXT]
-        Bar a player from community hosting and kill the node they run. Blocks the realm account, its Battle.net
-        identity and every account linked to either, also before the player ever hosted.
+        Bar a player from community hosting and kill the node they run. --account bars that account for good, its
+        Battle.net identity, any it binds later, and every account bound to those. --id bars the node's owner.
   d2-gateway hosting restore --account NAME | --id NODE
-        Let them host again, after either command. They have to start hosting anew: the old link stays dead.
+        Lift the one block made for that --account or --id, or a plain node revoke. If only other blocks apply it
+        changes nothing and prints how to lift them. The host has to start hosting anew: the old link stays dead.
   d2-gateway hosting list
 
 Use a dedicated store and matching game hosts for each profile.

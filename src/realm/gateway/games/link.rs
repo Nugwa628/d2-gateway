@@ -589,8 +589,14 @@ impl Games {
     fn apply(&mut self, hub: &LinkHub, event: LobbyEvent) {
         match event {
             LobbyEvent::Snapshot { node_id, games, .. } => {
+                // A revocation may have retired these games after the report was committed.
+                let Ok(open) = hub.open_games() else {
+                    return self.mark_unloaded();
+                };
+                let open: BTreeSet<i64> = open.iter().map(|row| row.game_uid).collect();
                 let metas = games
                     .iter()
+                    .filter(|entry| open.contains(&entry.game_uid))
                     .filter_map(|entry| Meta::of_entry(&node_id, entry))
                     .collect();
                 self.replace_node(&node_id, metas);

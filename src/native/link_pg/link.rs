@@ -6,7 +6,8 @@ use super::{
     tx::{
         Ctx, Session,
         admin::{
-            self, BindOutcome, DevMenuGrant, HostTarget, HostingRestored, HostingRevoked,
+            self, BindOutcome, DevMenuGrant, HostTarget, HostingList, HostingRestored,
+            HostingRevoked,
             NodeSpec, Revoked,
         },
         games::{
@@ -206,7 +207,13 @@ impl Link<'_> {
     }
 
     pub(crate) fn bind(&mut self, account_key: &str, user_hash: [u8; 32]) -> TxResult<BindOutcome> {
-        self.run(|s, c| admin::t_bind(s, c, account_key, user_hash))
+        let outcome = self.run(|s, c| admin::t_bind(s, c, account_key, user_hash))?;
+        if let BindOutcome::Bound(ended) = &outcome {
+            for node_id in &ended.nodes {
+                self.hub.clear_connected(node_id);
+            }
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn unbind(&mut self, account_key: &str) -> TxResult<bool> {
@@ -332,11 +339,11 @@ impl Link<'_> {
     pub(crate) fn hosting_restore(
         &mut self,
         target: &HostTarget,
-    ) -> TxResult<Option<HostingRestored>> {
+    ) -> TxResult<HostingRestored> {
         self.run(|s, c| admin::t_hosting_restore(s, c, target))
     }
 
-    pub(crate) fn hosting_list(&mut self) -> TxResult<(Vec<HostingBlock>, Vec<Node>)> {
+    pub(crate) fn hosting_list(&mut self) -> TxResult<HostingList> {
         self.run(|s, _| admin::hosting_list(s))
     }
 
@@ -358,17 +365,7 @@ impl Link<'_> {
 
     /// Read-only snapshots for the node certificate verifier and the lobby rebuild.
     pub(crate) fn certs(&mut self) -> TxResult<Vec<Cert>> {
-        let mut certs = Vec::new();
-        self.run(|s, _| {
-            certs.clear();
-            for node in s.nodes()? {
-                if node.revoked_at.is_none() {
-                    certs.extend(s.certs(&node.node_id)?);
-                }
-            }
-            Ok(())
-        })?;
-        Ok(certs)
+        self.run(|s, _| s.unrevoked_certs())
     }
 
     pub(crate) fn open_games(&mut self) -> TxResult<Vec<Game>> {

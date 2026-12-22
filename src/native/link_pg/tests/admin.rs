@@ -4,7 +4,10 @@ use super::rig::*;
 use crate::native::link_pg::{
     model::*,
     tx::{
-        admin::{BindOutcome, DevMenuGrant, HOSTING_REVOKED, HostTarget, NODE_REVOKED, Revoked},
+        admin::{
+            BindOutcome, DevMenuGrant, HOSTING_REVOKED, HostTarget, HostingRestored, NODE_REVOKED,
+            Revoked,
+        },
         hello::HelloOutcome,
         lease::GrantOutcome,
     },
@@ -182,7 +185,7 @@ fn bindings_are_journaled_once<R: Rig>(rig: &mut R) {
     let start = journal_len(rig);
     assert_eq!(
         rig.link(|l| l.bind("alice", USER)).unwrap(),
-        BindOutcome::Bound
+        BindOutcome::Bound(Revoked::default())
     );
     assert_eq!(journal_len(rig), start + 2);
     // D13-A: a second account of the same identity, and idempotent repeats, add nothing new.
@@ -197,7 +200,7 @@ fn bindings_are_journaled_once<R: Rig>(rig: &mut R) {
     assert_eq!(journal_len(rig), start + 2);
     assert_eq!(
         rig.link(|l| l.bind("bob", USER)).unwrap(),
-        BindOutcome::Bound
+        BindOutcome::Bound(Revoked::default())
     );
     assert_eq!(journal_len(rig), start + 4);
     for account in ["alice", "bob"] {
@@ -216,7 +219,7 @@ fn bindings_are_journaled_once<R: Rig>(rig: &mut R) {
     assert!(!rig.link(|l| l.unbind("alice")).unwrap());
     assert_eq!(
         rig.link(|l| l.bind("alice", [1; 32])).unwrap(),
-        BindOutcome::Bound
+        BindOutcome::Bound(Revoked::default())
     );
 }
 
@@ -229,7 +232,7 @@ fn account_keys_are_canonical_or_refused<R: Rig>(rig: &mut R) {
     assert_eq!(journal_len(rig), start);
     assert_eq!(
         rig.link(|l| l.bind("a-l_1", USER)).unwrap(),
-        BindOutcome::Bound
+        BindOutcome::Bound(Revoked::default())
     );
 }
 
@@ -628,25 +631,130 @@ fn a_revoked_host_cannot_enroll_under_another_name<R: Rig>(rig: &mut R) {
     host(rig, "neighbor", 0x50, 0x51).unwrap();
 }
 
-fn an_alt_known_at_the_revocation_stays_blocked_after_a_rebind<R: Rig>(rig: &mut R) {
+fn names(items: &[&str]) -> std::collections::BTreeSet<String> {
+    items.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn revoke_hosting<R: Rig>(rig: &mut R, target: &HostTarget) {
+    rig.link(|l| l.hosting_revoke(target, None)).unwrap();
+}
+
+fn restore<R: Rig>(rig: &mut R, target: &HostTarget) -> HostingRestored {
+    rig.link(|l| l.hosting_restore(target)).unwrap()
+}
+
+fn is_revoked<R: Rig>(rig: &mut R, node: &str) -> bool {
+    let node = rig.link(|l| l.node(node)).unwrap().unwrap();
+    node.revoked_at.is_some()
+}
+
+/// Accounts bound to a barred identity are barred through it only. Unbinding one frees whoever gets it next.
+fn an_alt_is_detached_by_an_unbind_but_the_named_account_is_not<R: Rig>(rig: &mut R) {
     rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
     host(rig, "hoster", 0x31, 0x41).unwrap();
     let out = rig
         .link(|l| l.hosting_revoke(&account("hoster"), None))
         .unwrap();
-    assert_eq!(out.accounts, vec!["alt".to_owned(), "hoster".to_owned()]);
+    assert_eq!(out.accounts, names(&["alt", "hoster"]));
+    refused_as(host(rig, "alt", 0x31, 0x42), HOSTING_REVOKED);
     rig.link(|l| l.unbind("alt")).unwrap();
-    refused_as(host(rig, "alt", 0x33, 0x43), HOSTING_REVOKED);
+
+    // An innocent player gets the old name, and can host under it and under another account of theirs.
+    let bob = host(rig, "alt", 0x33, 0x43).unwrap();
+    assert_eq!(host(rig, "bob", 0x33, 0x43).unwrap(), bob);
+    // Asking to restore them changes nothing for the barred player.
+    let before = journal_len(rig);
+    assert_eq!(restore(rig, &account("alt")), HostingRestored::NotRevoked);
+    assert_eq!(restore(rig, &account("bob")), HostingRestored::NotRevoked);
+    assert_eq!(journal_len(rig), before);
+    // The barred identity stays barred under any name, and the named account with any identity.
+    refused_as(host(rig, "alt3", 0x31, 0x44), HOSTING_REVOKED);
+    rig.link(|l| l.unbind("hoster")).unwrap();
+    refused_as(host(rig, "hoster", 0x34, 0x45), HOSTING_REVOKED);
+    refused_as(host(rig, "alt4", 0x34, 0x46), HOSTING_REVOKED);
 }
 
-fn an_unbound_account_is_revoked_through_the_node_it_enrolled<R: Rig>(rig: &mut R) {
-    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+/// The account name a node was enrolled under may belong to someone else by now: it links nobody.
+fn a_stale_host_name_joins_nobody_but_is_reported<R: Rig>(rig: &mut R) {
+    let old = host(rig, "hoster", 0x31, 0x41).unwrap();
     rig.link(|l| l.unbind("hoster")).unwrap();
+    let new = host(rig, "hoster", 0x32, 0x42).unwrap();
     let out = rig
         .link(|l| l.hosting_revoke(&account("hoster"), None))
         .unwrap();
-    assert_eq!((out.identities, out.ended.nodes), (1, vec![node]));
-    refused_as(host(rig, "other", 0x31, 0x42), HOSTING_REVOKED);
+    assert_eq!((out.identities, &out.ended.nodes), (1, &vec![new.clone()]));
+    assert_eq!(out.others, vec![old.clone()]);
+    assert!(!is_revoked(rig, &old));
+    host(rig, "first", 0x31, 0x41).unwrap();
+
+    // The node's own id reaches whoever runs it, and only them.
+    let out = rig
+        .link(|l| l.hosting_revoke(&HostTarget::Node(old.clone()), None))
+        .unwrap();
+    assert_eq!(out.accounts, names(&["first"]));
+    refused_as(host(rig, "other", 0x31, 0x43), HOSTING_REVOKED);
+    assert!(is_revoked(rig, &old));
+}
+
+/// Barring an account before it is bound reaches the node its owner already runs under another account.
+fn binding_a_barred_account_revokes_the_node_of_its_identity<R: Rig>(rig: &mut R) {
+    let node = host(rig, "alt", 0x31, 0x41).unwrap();
+    let neighbor = host(rig, "neighbor", 0x50, 0x51).unwrap();
+    let session = relink(rig, &node, 0x41, 1);
+    let g = open_game(rig, &session, 1);
+    revoke_hosting(rig, &account("hoster"));
+    assert!(!is_revoked(rig, &node));
+
+    let bound = rig.link(|l| l.bind("hoster", [0x31; 32])).unwrap();
+    let ended = Revoked {
+        nodes: vec![node.clone()],
+        games: vec![(node.clone(), g)],
+        leases: Vec::new(),
+    };
+    assert_eq!(bound, BindOutcome::Bound(ended));
+    assert!(is_revoked(rig, &node));
+    assert!(!is_revoked(rig, &neighbor));
+    let certs = rig.link(|l| l.certs()).unwrap();
+    assert!(certs.iter().all(|cert| cert.node_id != node));
+    let req = hello_req(&node, 0x41, 2, 9, 0, ZERO_ID);
+    assert!(matches!(
+        rig.link(|l| l.hello(&req)).unwrap(),
+        HelloOutcome::Refused(Refusal::Lrev)
+    ));
+    refused_as(host(rig, "alt", 0x31, 0x42), HOSTING_REVOKED);
+    // The restore undoes what the bind did.
+    assert_eq!(
+        restore(rig, &account("hoster")),
+        HostingRestored::Restored {
+            block: true,
+            nodes: vec![node.clone()],
+            remaining: Vec::new(),
+        }
+    );
+    assert_eq!(host(rig, "alt", 0x31, 0x42).unwrap(), node);
+}
+
+/// Even a node that no revocation reached is refused once its owner is barred.
+fn a_barred_owner_s_node_is_refused_at_its_hello<R: Rig>(rig: &mut R) {
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    rig.link(|l| {
+        l.read(|s| {
+            s.put_hosting_block(&HostingBlock {
+                subject: account("hoster"),
+                identities: [[0x31; 32]].into(),
+                note: None,
+                revoked_at: T0,
+                updated_at: T0,
+            })
+        })
+    })
+    .unwrap();
+    assert!(!is_revoked(rig, &node));
+    let req = hello_req(&node, 0x41, 1, 1, 0, ZERO_ID);
+    assert!(matches!(
+        rig.link(|l| l.hello(&req)).unwrap(),
+        HelloOutcome::Refused(Refusal::Lrev)
+    ));
 }
 
 fn an_account_that_never_hosted_can_be_revoked_and_restored<R: Rig>(rig: &mut R) {
@@ -655,25 +763,92 @@ fn an_account_that_never_hosted_can_be_revoked_and_restored<R: Rig>(rig: &mut R)
         .unwrap();
     assert_eq!((out.identities, out.ended), (0, Revoked::default()));
     refused_as(host(rig, "newbie", 0x31, 0x41), HOSTING_REVOKED);
-    let (blocks, nodes) = rig.link(|l| l.hosting_list()).unwrap();
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].subject, "newbie");
-    assert_eq!(blocks[0].note.as_deref(), Some("pre-emptive"));
-    assert!(nodes.is_empty());
-    // Restoring through the alt that shares the identity lifts the same block.
+    let list = rig.link(|l| l.hosting_list()).unwrap();
+    assert_eq!(list.blocks.len(), 1);
+    let (block, accounts) = &list.blocks[0];
+    assert_eq!(block.subject, account("newbie"));
+    assert_eq!(block.note.as_deref(), Some("pre-emptive"));
+    assert_eq!(*accounts, names(&["newbie"]));
+    assert!(list.nodes.is_empty());
+    // The alt is barred through that block only, so restoring the alt names the block and changes nothing.
     rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
-    let restored = rig
-        .link(|l| l.hosting_restore(&account("alt")))
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored.accounts, vec!["newbie".to_owned()]);
-    host(rig, "newbie", 0x31, 0x41).unwrap();
     let before = journal_len(rig);
     assert_eq!(
-        rig.link(|l| l.hosting_restore(&account("newbie"))).unwrap(),
-        None
+        restore(rig, &account("alt")),
+        HostingRestored::OtherBlocks(vec![account("newbie")])
     );
     assert_eq!(journal_len(rig), before);
+    refused_as(host(rig, "alt", 0x31, 0x41), HOSTING_REVOKED);
+    assert!(matches!(
+        restore(rig, &account("newbie")),
+        HostingRestored::Restored { block: true, .. }
+    ));
+    host(rig, "newbie", 0x31, 0x41).unwrap();
+    let before = journal_len(rig);
+    assert_eq!(restore(rig, &account("newbie")), HostingRestored::NotRevoked);
+    assert_eq!(journal_len(rig), before);
+}
+
+/// Two blocks that share an identity are lifted one at a time, and the node comes back with the last one.
+fn a_restore_lifts_exactly_one_block<R: Rig>(rig: &mut R) {
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    let by_node = HostTarget::Node(node.clone());
+    revoke_hosting(rig, &by_node);
+    rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
+    revoke_hosting(rig, &account("alt"));
+    revoke_hosting(rig, &account("stranger"));
+    assert_eq!(
+        restore(rig, &account("hoster")),
+        HostingRestored::OtherBlocks(vec![account("alt"), by_node.clone()])
+    );
+    assert_eq!(
+        restore(rig, &account("alt")),
+        HostingRestored::Restored {
+            block: true,
+            nodes: Vec::new(),
+            remaining: vec![by_node.clone()],
+        }
+    );
+    refused_as(host(rig, "hoster", 0x31, 0x41), HOSTING_REVOKED);
+    assert!(is_revoked(rig, &node));
+    assert_eq!(
+        restore(rig, &by_node),
+        HostingRestored::Restored {
+            block: true,
+            nodes: vec![node.clone()],
+            remaining: Vec::new(),
+        }
+    );
+    assert_eq!(host(rig, "hoster", 0x31, 0x41).unwrap(), node);
+    refused_as(host(rig, "stranger", 0x60, 0x61), HOSTING_REVOKED);
+}
+
+/// An account may be named like a node id; neither block is taken for the other.
+fn an_account_named_like_a_node_is_not_that_node<R: Rig>(rig: &mut R) {
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    revoke_hosting(rig, &HostTarget::Node(node.clone()));
+    revoke_hosting(rig, &account(&node));
+    assert_eq!(rig.link(|l| l.hosting_list()).unwrap().blocks.len(), 2);
+    assert_eq!(
+        restore(rig, &account(&node)),
+        HostingRestored::Restored {
+            block: true,
+            nodes: Vec::new(),
+            remaining: Vec::new(),
+        }
+    );
+    refused_as(host(rig, "hoster", 0x31, 0x41), HOSTING_REVOKED);
+}
+
+/// What an enrollment entry carries as its expiry has to pass through the functions an older gateway stores it with.
+fn the_journaled_expiry_survives_postgres<R: Rig>(rig: &mut R) {
+    use crate::native::link_pg::journal::NO_EXPIRY_US;
+    let node = host(rig, "hoster", 0x31, 0x41).unwrap();
+    let mut row = rig.link(|l| l.node(&node)).unwrap().unwrap();
+    row.last_seen_at = Some(Ts(NO_EXPIRY_US));
+    rig.link(|l| l.read(|s| s.put_node(&row))).unwrap();
+    let stored = rig.link(|l| l.node(&node)).unwrap().unwrap();
+    assert_eq!(stored.last_seen_at, Some(Ts(NO_EXPIRY_US)));
 }
 
 fn a_restored_host_enrolls_again_but_the_old_session_stays_dead<R: Rig>(rig: &mut R) {
@@ -681,16 +856,12 @@ fn a_restored_host_enrolls_again_but_the_old_session_stays_dead<R: Rig>(rig: &mu
     let session = relink(rig, &node, 0x41, 1);
     rig.link(|l| l.hosting_revoke(&HostTarget::Node(node.clone()), None))
         .unwrap();
-    // A block that overlaps the first one goes with it.
-    rig.link(|l| l.bind("alt", [0x31; 32])).unwrap();
-    rig.link(|l| l.hosting_revoke(&account("alt"), None))
-        .unwrap();
-    let restored = rig
-        .link(|l| l.hosting_restore(&account("hoster")))
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored.nodes, vec![node.clone()]);
-    assert!(rig.link(|l| l.hosting_list()).unwrap().0.is_empty());
+    let restored = restore(rig, &HostTarget::Node(node.clone()));
+    assert!(
+        matches!(&restored, HostingRestored::Restored { nodes, .. } if *nodes == vec![node.clone()]),
+        "{restored:?}"
+    );
+    assert_eq!(rig.link(|l| l.hosting_list()).unwrap(), Default::default());
 
     // Until the host enrolls again nothing of the old node works.
     assert!(rig.link(|l| l.certs()).unwrap().is_empty());
@@ -716,12 +887,18 @@ fn hosting_restore_lifts_a_plain_node_revoke<R: Rig>(rig: &mut R) {
     let node = host(rig, "hoster", 0x31, 0x41).unwrap();
     rig.link(|l| l.node_revoke(&node)).unwrap();
     refused_as(host(rig, "hoster", 0x31, 0x42), NODE_REVOKED);
-    let (blocks, nodes) = rig.link(|l| l.hosting_list()).unwrap();
-    assert!(blocks.is_empty());
-    assert_eq!(nodes[0].node_id, node);
-    rig.link(|l| l.hosting_restore(&HostTarget::Node(node.clone())))
-        .unwrap()
-        .unwrap();
+    let list = rig.link(|l| l.hosting_list()).unwrap();
+    assert!(list.blocks.is_empty());
+    assert_eq!(list.nodes[0].node_id, node);
+    let restored = restore(rig, &account("hoster"));
+    assert_eq!(
+        restored,
+        HostingRestored::Restored {
+            block: false,
+            nodes: vec![node.clone()],
+            remaining: Vec::new(),
+        }
+    );
     assert_eq!(host(rig, "hoster", 0x31, 0x42).unwrap(), node);
 }
 
@@ -749,8 +926,8 @@ fn hosting_blocks_survive_a_restart<R: Rig>(rig: &mut R) {
     rig.link(|l| l.hosting_revoke(&account("hoster"), None))
         .unwrap();
     let before = rig.link(|l| l.hosting_list()).unwrap();
-    assert_eq!(before.0.len(), 1);
-    assert_eq!(before.0[0].note.as_deref(), Some("first"));
+    assert_eq!(before.blocks.len(), 1);
+    assert_eq!(before.blocks[0].0.note.as_deref(), Some("first"));
     rig.restart(None).unwrap();
     assert_eq!(rig.link(|l| l.hosting_list()).unwrap(), before);
     refused_as(host(rig, "hoster", 0x31, 0x42), HOSTING_REVOKED);
@@ -759,8 +936,13 @@ fn hosting_blocks_survive_a_restart<R: Rig>(rig: &mut R) {
 scenarios!(
     hosting_revoke_ends_the_node_and_keeps_the_saved_characters,
     a_revoked_host_cannot_enroll_under_another_name,
-    an_alt_known_at_the_revocation_stays_blocked_after_a_rebind,
-    an_unbound_account_is_revoked_through_the_node_it_enrolled,
+    an_alt_is_detached_by_an_unbind_but_the_named_account_is_not,
+    a_stale_host_name_joins_nobody_but_is_reported,
+    binding_a_barred_account_revokes_the_node_of_its_identity,
+    a_barred_owner_s_node_is_refused_at_its_hello,
+    a_restore_lifts_exactly_one_block,
+    an_account_named_like_a_node_is_not_that_node,
+    the_journaled_expiry_survives_postgres,
     an_account_that_never_hosted_can_be_revoked_and_restored,
     a_restored_host_enrolls_again_but_the_old_session_stays_dead,
     hosting_restore_lifts_a_plain_node_revoke,

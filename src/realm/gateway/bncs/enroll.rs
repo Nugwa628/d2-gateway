@@ -20,7 +20,7 @@ use crate::{
     native::link_pg::{
         TxError,
         link::CommunityEnrollSpec,
-        tx::admin::{HOSTING_REVOKED, NODE_REVOKED},
+        tx::admin::{HOSTING_REVOKED, NODE_REVOKED, Revoked},
     },
     realm::link::LinkHub,
 };
@@ -112,6 +112,14 @@ impl EnrollContext {
         Self {
             hub,
             limiter: Arc::new(EnrollRateLimiter::new()),
+        }
+    }
+
+    /// Close the links of nodes that a logon just revoked.
+    pub(super) fn enforce(&self, revoked: &Revoked) {
+        if let Err(error) = self.hub.enforce(revoked) {
+            // The links are closed by now, and the periodic certificate sync tries again.
+            eprintln!("link: the certificate list was not reloaded yet: {error}");
         }
     }
 }

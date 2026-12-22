@@ -423,12 +423,39 @@ pub(crate) struct DevMenuAccount {
     pub updated_at: Ts,
 }
 
-/// Realm accounts and Battle.net identities one admin command barred from hosting community nodes.
+/// Whom a hosting command is about.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HostTarget {
+    Account(String),
+    /// Whoever enrolled this community node.
+    Node(String),
+}
+
+impl HostTarget {
+    /// Its stored spelling. No account key has a colon, so an account named like a node is no node.
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Account(name) => name.clone(),
+            Self::Node(id) => format!("node:{id}"),
+        }
+    }
+
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        let ok = super::tx::lease::account_key_ok;
+        match key.strip_prefix("node:") {
+            Some(id) => ok(id).then(|| Self::Node(id.to_owned())),
+            None => ok(key).then(|| Self::Account(key.to_owned())),
+        }
+    }
+}
+
+/// One `hosting revoke`. It bars the account it names, whoever that account is bound to, and the identities.
+///
+/// Every other account is barred only while it is bound to one of the identities, so nothing about it is stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostingBlock {
-    /// The realm account the command named (or the node id, when its host account is unknown).
-    pub subject: String,
-    pub accounts: BTreeSet<String>,
+    pub subject: HostTarget,
+    /// Those bound to the named account, then or since, or that enrolled the named node.
     pub identities: BTreeSet<[u8; 32]>,
     pub note: Option<String>,
     pub revoked_at: Ts,

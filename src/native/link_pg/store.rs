@@ -22,6 +22,8 @@ pub(crate) trait LinkStore {
     fn nodes(&mut self) -> TxResult<Vec<Node>>;
     fn put_node(&mut self, node: &Node) -> TxResult<()>;
     fn certs(&mut self, node_id: &str) -> TxResult<Vec<Cert>>;
+    /// The certificates of every node that is not revoked.
+    fn unrevoked_certs(&mut self) -> TxResult<Vec<Cert>>;
     fn cert_by_fp(&mut self, fp: &[u8; 32]) -> TxResult<Option<Cert>>;
     fn put_cert(&mut self, cert: &Cert) -> TxResult<()>;
     fn delete_cert(&mut self, fp: &[u8; 32]) -> TxResult<()>;
@@ -88,7 +90,7 @@ pub(crate) trait LinkStore {
     /// Ordered by `subject`.
     fn hosting_blocks(&mut self) -> TxResult<Vec<HostingBlock>>;
     fn put_hosting_block(&mut self, block: &HostingBlock) -> TxResult<()>;
-    fn delete_hosting_block(&mut self, subject: &str) -> TxResult<()>;
+    fn delete_hosting_block(&mut self, subject: &HostTarget) -> TxResult<()>;
 
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>>;
     fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()>;

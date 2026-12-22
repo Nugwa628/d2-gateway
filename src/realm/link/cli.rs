@@ -28,7 +28,7 @@ use crate::native::{
         model::{Ts, dev_menu_note_ok},
         tx::{
             Policy,
-            admin::{DevMenuGrant, HostTarget, NodeSpec, Revoked},
+            admin::{DevMenuGrant, HostTarget, HostingRestored, NodeSpec, Revoked},
         },
     },
     pg,
@@ -608,17 +608,21 @@ impl LinkRuntime {
                     }
                 })?
         };
-        let mut threads = vec![serving, hub.spawn_maintenance(stop.clone())?];
-        #[cfg(unix)]
-        match super::admin_socket::serve(&link.journal_dir, hub.clone(), stop.clone()) {
-            Ok(thread) => threads.push(thread),
+        let threads = vec![serving, hub.spawn_maintenance(stop.clone())?];
+        #[cfg(target_os = "linux")]
+        let threads = match super::admin_socket::serve(&link.journal_dir, hub.clone(), stop.clone())
+        {
+            Ok(admin) => threads.into_iter().chain([admin]).collect(),
             // Serving players matters more; the admin command then says that the gateway has to be stopped.
-            Err(error) => eprintln!(
-                "link: no admin socket in {}, live node and hosting commands will not work: {error}",
-                link.journal_dir.display()
-            ),
-        }
-        #[cfg(not(unix))]
+            Err(error) => {
+                eprintln!(
+                    "link: no admin socket in {}, live node and hosting commands will not work: {error}",
+                    link.journal_dir.display()
+                );
+                threads
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         eprintln!("link: no admin socket on this platform, stop the gateway for admin commands");
         Ok(Self {
             hub,
@@ -713,6 +717,25 @@ pub(crate) enum LiveCmd {
     HostingList,
 }
 
+/// What a [`LiveCmd`] did. `Err` tells the operator why it changed nothing.
+pub(super) type LiveOutcome = std::result::Result<(String, Revoked), String>;
+
+/// The option that names this target.
+fn target_flag(target: &HostTarget) -> String {
+    match target {
+        HostTarget::Account(name) => format!("--account {name}"),
+        HostTarget::Node(id) => format!("--id {id}"),
+    }
+}
+
+/// The commands that lift these blocks, one to a line.
+fn restore_commands(blocks: &[HostTarget]) -> String {
+    blocks
+        .iter()
+        .map(|block| format!("\n  hosting restore {}", target_flag(block)))
+        .collect()
+}
+
 fn utc(at: Ts) -> String {
     let secs = at.0.div_euclid(1_000_000);
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -745,8 +768,8 @@ fn short_ids<'a>(ids: impl Iterator<Item = &'a [u8; 32]>) -> String {
 
 impl LiveCmd {
     /// Run the command; the caller that serves nodes still has to [`enforce`](super::LinkHub::enforce) the outcome.
-    pub(super) fn run(&self, link: &mut Link<'_>) -> TxResult<(String, Revoked)> {
-        Ok(match self {
+    pub(super) fn run(&self, link: &mut Link<'_>) -> TxResult<LiveOutcome> {
+        Ok(Ok(match self {
             Self::NodeRevoke { id } => {
                 let revoked = link.node_revoke(id)?;
                 let message = format!(
@@ -759,10 +782,10 @@ impl LiveCmd {
             Self::HostingRevoke { target, note } => {
                 let out = link.hosting_revoke(target, note.as_deref())?;
                 let mut message = format!(
-                    "community hosting revoked for {}: account(s) {}, {} Battle.net identity(ies); \
+                    "community hosting revoked ({}): account(s) {}, {} Battle.net identity(ies); \
                      {} node(s) revoked, {} lease(s) and {} game(s) ended",
-                    out.subject,
-                    out.accounts.join(","),
+                    target_flag(target),
+                    or_dash(&out.accounts),
                     out.identities,
                     out.ended.nodes.len(),
                     out.ended.leases.len(),
@@ -771,41 +794,81 @@ impl LiveCmd {
                 if out.identities == 0 {
                     message.push_str(
                         "\nwarning: this account is not bound to a Battle.net identity, check the spelling; \
-                         it is blocked by name only until it is bound",
+                         it is blocked by name, and the identity it binds later will be too",
                     );
+                }
+                for id in &out.others {
+                    message.push_str(&format!(
+                        "\nnot revoked: node {id} was enrolled under this name by another Battle.net identity; \
+                         if that is the same player, also run\n  hosting revoke --id {id}"
+                    ));
                 }
                 (message, out.ended)
             }
             Self::HostingRestore { target } => {
                 let message = match link.hosting_restore(target)? {
-                    None => "nothing to restore: community hosting was not revoked".to_owned(),
-                    Some(out) => format!(
-                        "community hosting restored: blocked account(s) {}, revoked node(s) {}; \
-                         the host has to enroll again (start hosting in the launcher)",
-                        or_dash(&out.accounts),
-                        or_dash(&out.nodes)
-                    ),
+                    HostingRestored::NotRevoked => {
+                        "nothing to restore: community hosting was not revoked".to_owned()
+                    }
+                    HostingRestored::OtherBlocks(blocks) => {
+                        return Ok(Err(format!(
+                            "nothing was changed: {} has no block of its own and is barred by {} other(s), \
+                             which may be about someone else. To lift one, run{}",
+                            target_flag(target),
+                            blocks.len(),
+                            restore_commands(&blocks)
+                        )));
+                    }
+                    HostingRestored::Restored {
+                        block,
+                        nodes,
+                        remaining,
+                    } => {
+                        let mut message = format!(
+                            "{} ({}), revoked node(s) {}",
+                            if block {
+                                "hosting block lifted"
+                            } else {
+                                "node revocation lifted"
+                            },
+                            target_flag(target),
+                            or_dash(&nodes)
+                        );
+                        if remaining.is_empty() {
+                            message.push_str(
+                                "; the host has to enroll again (start hosting in the launcher)",
+                            );
+                        } else {
+                            message.push_str(&format!(
+                                "\nwarning: still barred by {} other block(s). To lift one, run{}",
+                                remaining.len(),
+                                restore_commands(&remaining)
+                            ));
+                        }
+                        message
+                    }
                 };
                 (message, Revoked::default())
             }
             Self::HostingList => {
-                let (blocks, nodes) = link.hosting_list()?;
-                let mut lines: Vec<String> = blocks
+                let list = link.hosting_list()?;
+                let mut lines: Vec<String> = list
+                    .blocks
                     .iter()
-                    .map(|b| {
+                    .map(|(b, accounts)| {
                         format!(
                             "hosting\t{}\t{}\taccounts={}\tidentities={}\t{}",
-                            b.subject,
+                            target_flag(&b.subject),
                             utc(b.revoked_at),
-                            or_dash(b.accounts.iter()),
+                            or_dash(accounts),
                             short_ids(b.identities.iter()),
                             b.note.as_deref().unwrap_or("-")
                         )
                     })
                     .collect();
-                lines.extend(nodes.iter().map(|n| {
+                lines.extend(list.nodes.iter().map(|n| {
                     format!(
-                        "node\t{}\t{}\taccounts={}\tidentities={}\tnode revoke",
+                        "node\t--id {}\t{}\taccounts={}\tidentities={}\tnode revoke",
                         n.node_id,
                         utc(n.revoked_at.unwrap_or_default()),
                         n.host_name,
@@ -817,7 +880,7 @@ impl LiveCmd {
                 }
                 (lines.join("\n"), Revoked::default())
             }
-        })
+        }))
     }
 }
 
@@ -1168,7 +1231,7 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
             link.node_rekey_finish(id)?;
             format!("node {id} rekey finished, the previous fingerprint is gone")
         }
-        AdminCmd::Live(cmd) => cmd.run(link)?.0,
+        AdminCmd::Live(cmd) => cmd.run(link)??.0,
         AdminCmd::KeyStage { key_id, dir } => stage_key(link, dir, *key_id)?,
         AdminCmd::KeyActivate { key_id } => {
             link.key_activate(i16::from(*key_id))?;
@@ -1234,7 +1297,7 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
 ///
 /// Everything else runs offline: it takes the hub's session lock, so the gateway must be stopped.
 pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if let AdminCmd::Live(cmd) = &job.cmd
         && let Some(message) = super::admin_socket::send(&job.journal_dir, cmd)?
     {
@@ -1253,8 +1316,15 @@ pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
     )
     .map_err(|error| match &job.cmd {
         AdminCmd::Live(_) => format!(
-            "{error} (no running gateway answered in {}: check --link-journal-dir)",
-            job.journal_dir.display()
+            "{error} ({})",
+            if cfg!(target_os = "linux") {
+                format!(
+                    "no running gateway answered in {}: check --link-journal-dir",
+                    job.journal_dir.display()
+                )
+            } else {
+                "a running gateway takes no admin commands on this platform: stop it first".to_owned()
+            }
         ),
         _ => error.to_string(),
     })?;

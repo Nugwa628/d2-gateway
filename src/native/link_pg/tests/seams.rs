@@ -196,6 +196,14 @@ impl Rig for EngineRig {
         Err(io::Error::other("the engine rig does not restart"))
     }
 
+    fn back_up(&mut self) {
+        unimplemented!("no restore scenario runs on the engine")
+    }
+
+    fn put_back(&mut self) {
+        unimplemented!("no restore scenario runs on the engine")
+    }
+
     fn mirror(&self) -> MemMirror {
         self.mirror.clone()
     }

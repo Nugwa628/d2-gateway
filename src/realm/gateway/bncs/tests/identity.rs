@@ -832,12 +832,48 @@ mod enroll_tests {
         world
             .rig
             .link(|l| l.hosting_restore(&target))
-            .unwrap()
             .unwrap();
         assert!(matches!(
             send_enroll(&mut alice, req([0x61; 32])),
             bs::EnrollCommunityNode::Ok { .. }
         ));
+    }
+
+    /// The first logon of an account that was barred before it was bound drops the node its owner already runs.
+    #[test]
+    fn a_logon_to_a_barred_account_closes_the_running_node_of_its_identity() {
+        use crate::{
+            native::link_pg::tx::admin::HostTarget,
+            realm::link::{Close, Flow, testkit::Node},
+        };
+
+        let world = EnrollWorld::new();
+        let mut alt = world.signed_in("alt", ALICE, EXPORTER);
+        let bs::EnrollCommunityNode::Ok { node_id, .. } = send_enroll(&mut alt, req([0x61; 32]))
+        else {
+            panic!("expected the alt to enroll")
+        };
+        let node = Node::new(&node_id, 0x61, 1);
+        let mut conn = node.open(&world.rig);
+        let d2_link::control::ControlFrame::Hello(mut hello) = node.hello(0, 1, 1, Vec::new())
+        else {
+            panic!("a hello")
+        };
+        hello.manifest = MANIFEST;
+        let hello = d2_link::control::ControlFrame::Hello(hello);
+        assert_eq!(conn.handler.on_frame(hello), Flow::Continue);
+        let target = HostTarget::Account("alice".into());
+        world
+            .rig
+            .link(|l| l.hosting_revoke(&target, None))
+            .unwrap();
+        world.rig.hub.reload_certs().unwrap();
+        assert!(world.rig.hub.online_node(&node_id).is_some());
+
+        world.signed_in("alice", ALICE, OTHER_EXPORTER);
+        assert_eq!(conn.inbox.forced_close(), Some(Close::Lrev));
+        assert!(world.rig.hub.online_node(&node_id).is_none());
+        assert!(world.rig.link(|l| l.certs()).unwrap().is_empty());
     }
 
     #[cfg(feature = "quic")]

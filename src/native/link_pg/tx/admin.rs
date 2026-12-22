@@ -86,12 +86,10 @@ pub(crate) fn t_enroll_community_node(
     req: &CommunityEnrollSpec,
 ) -> TxResult<CommunityEnrollResult> {
     // Checked in the enrolling transaction, so no enrollment can slip past a concurrent `hosting revoke`.
-    let links = host_links(
-        s,
-        [req.host_name.trim().to_ascii_lowercase()].into(),
-        [req.owner_identity_hash].into(),
-    )?;
-    if s.hosting_blocks()?.iter().any(|block| links.touch(block)) {
+    let host = HostTarget::Account(req.host_name.trim().to_ascii_lowercase());
+    if s.hosting_blocks()?.iter().any(|block| {
+        block.subject == host || block.identities.contains(&req.owner_identity_hash)
+    }) {
         return Err(TxError::Invalid(HOSTING_REVOKED));
     }
     let max_seats = i32::from(req.max_seats.clamp(1, 64));
@@ -277,114 +275,58 @@ pub(crate) fn t_node_revoke(
 pub(crate) const NODE_REVOKED: &str = "community node is revoked";
 pub(crate) const HOSTING_REVOKED: &str = "community hosting is revoked for this account";
 
-/// Whom a hosting command is about.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HostTarget {
-    Account(String),
-    /// Whoever enrolled this community node.
-    Node(String),
-}
+pub(crate) use crate::native::link_pg::model::HostTarget;
 
-/// The realm accounts and Battle.net identities known to belong to one host.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct HostLinks {
-    accounts: BTreeSet<String>,
-    identities: BTreeSet<[u8; 32]>,
-}
-
-impl HostLinks {
-    fn touch(&self, block: &HostingBlock) -> bool {
-        !self.accounts.is_disjoint(&block.accounts)
-            || !self.identities.is_disjoint(&block.identities)
-    }
-
-    fn owns(&self, node: &Node) -> bool {
-        node.tier == 2
-            && node.owner_identity_hash.is_some_and(|owner| {
-                self.identities.contains(&owner)
-                    || self
-                        .accounts
-                        .contains(&node.host_name.trim().to_ascii_lowercase())
-            })
-    }
-}
-
-/// Everything linked to these accounts and identities, through the account bindings and the enrolled nodes.
-///
-/// Enrollment, revocation and restoration all use this one closure, so a restore lifts exactly what would block.
-fn host_links(
+/// The realm accounts bound to one of these Battle.net identities.
+fn accounts_of(
     s: &mut dyn LinkStore,
-    accounts: BTreeSet<String>,
-    identities: BTreeSet<[u8; 32]>,
-) -> TxResult<HostLinks> {
-    let nodes = s.nodes()?;
-    let mut links = HostLinks {
-        accounts,
-        identities,
-    };
-    loop {
-        let before = links.clone();
-        for account in &before.accounts {
-            links
-                .identities
-                .extend(s.binding(account)?.map(|b| b.user_hash));
-        }
-        for identity in &before.identities {
-            let bound = s.bindings_by_user_hash(identity)?;
-            links.accounts.extend(bound.into_iter().map(|b| b.account_key));
-        }
-        for node in nodes.iter().filter(|node| before.owns(node)) {
-            links.identities.extend(node.owner_identity_hash);
-            let host = node.host_name.trim().to_ascii_lowercase();
-            if account_key_ok(&host) {
-                links.accounts.insert(host);
-            }
-        }
-        if links == before {
-            return Ok(links);
-        }
+    identities: &BTreeSet<[u8; 32]>,
+) -> TxResult<BTreeSet<String>> {
+    let mut accounts = BTreeSet::new();
+    for identity in identities {
+        let bound = s.bindings_by_user_hash(identity)?;
+        accounts.extend(bound.into_iter().map(|b| b.account_key));
     }
+    Ok(accounts)
 }
 
-/// The name a block is listed under and the links of the host it is about.
-fn resolve_host(s: &mut dyn LinkStore, target: &HostTarget) -> TxResult<(String, HostLinks)> {
+fn enrolled_by(node: &Node, identities: &BTreeSet<[u8; 32]>) -> bool {
+    node.tier == 2
+        && node
+            .owner_identity_hash
+            .is_some_and(|owner| identities.contains(&owner))
+}
+
+/// The Battle.net identity a hosting command reaches: the one the account is bound to, or that enrolled the node.
+///
+/// A node's `host_name` never counts: it is whatever account enrolled last, which may belong to someone else by now.
+fn target_identity(s: &mut dyn LinkStore, target: &HostTarget) -> TxResult<Option<[u8; 32]>> {
     match target {
         HostTarget::Account(account) => {
             canonical_key(account)?;
-            let links = host_links(s, [account.clone()].into(), BTreeSet::new())?;
-            Ok((account.clone(), links))
+            Ok(s.binding(account)?.map(|b| b.user_hash))
         }
         HostTarget::Node(node_id) => {
             let node = s.node(node_id)?.ok_or(TxError::Invalid("unknown node"))?;
-            let owner = match node.owner_identity_hash {
-                Some(owner) if node.tier == 2 => owner,
-                _ => {
-                    return Err(TxError::Invalid(
-                        "that node was not enrolled by a community host, use node revoke",
-                    ));
-                }
-            };
-            let host = node.host_name.trim().to_ascii_lowercase();
-            let subject = if account_key_ok(&host) {
-                host
-            } else {
-                node_id.clone()
-            };
-            Ok((
-                subject,
-                host_links(s, BTreeSet::new(), [owner].into())?,
-            ))
+            match node.owner_identity_hash {
+                Some(owner) if node.tier == 2 => Ok(Some(owner)),
+                _ => Err(TxError::Invalid(
+                    "that node was not enrolled by a community host, use node revoke",
+                )),
+            }
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostingRevoked {
-    pub subject: String,
-    pub accounts: Vec<String>,
-    /// How many Battle.net identities are blocked; none means the account was never bound.
+    /// The accounts barred now: the named one and those bound to a barred identity.
+    pub accounts: BTreeSet<String>,
+    /// How many Battle.net identities are barred; none means the named account is not bound.
     pub identities: usize,
     pub ended: Revoked,
+    /// Running nodes enrolled under the named account by an identity that is not barred.
+    pub others: Vec<String>,
 }
 
 /// Bar a host from community hosting and revoke the nodes it has.
@@ -397,101 +339,146 @@ pub(crate) fn t_hosting_revoke(
     if note.is_some_and(|n| !dev_menu_note_ok(n)) {
         return Err(TxError::Invalid("hosting note is not valid"));
     }
-    let (subject, links) = resolve_host(s, target)?;
-    let nodes = s
-        .nodes()?
-        .into_iter()
-        .filter(|node| links.owns(node))
-        .map(|node| node.node_id)
-        .collect();
+    let mut identities: BTreeSet<[u8; 32]> = target_identity(s, target)?.into_iter().collect();
+    for block in s.hosting_blocks()? {
+        if block.subject == *target {
+            identities.extend(block.identities);
+        }
+    }
+    let mut accounts = accounts_of(s, &identities)?;
+    let (mut nodes, mut others) = (Vec::new(), Vec::new());
+    for node in s.nodes()? {
+        if enrolled_by(&node, &identities) {
+            nodes.push(node.node_id);
+        } else if let HostTarget::Account(name) = target
+            && node.owner_identity_hash.is_some()
+            && node.revoked_at.is_none()
+            && node.host_name.trim().eq_ignore_ascii_case(name)
+        {
+            others.push(node.node_id);
+        }
+    }
+    if let HostTarget::Account(name) = target {
+        accounts.insert(name.clone());
+    }
     let ended = revocation_of(s, nodes)?;
-    let accounts: Vec<String> = links.accounts.into_iter().collect();
-    let identities: Vec<[u8; 32]> = links.identities.into_iter().collect();
-    let out = HostingRevoked {
-        subject: subject.clone(),
-        accounts: accounts.clone(),
-        identities: identities.len(),
-        ended: ended.clone(),
-    };
     journaled(
         s,
         ctx,
         JournalOp::HostingRevoke {
-            subject,
-            accounts,
-            identities,
-            nodes: ended.nodes,
+            subject: target.clone(),
+            identities: identities.iter().copied().collect(),
+            nodes: ended.nodes.clone(),
             note: note.map(str::to_owned),
         },
     )?;
-    Ok(out)
+    Ok(HostingRevoked {
+        accounts,
+        identities: identities.len(),
+        ended,
+        others,
+    })
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HostingRestored {
-    /// Accounts of the lifted blocks.
-    pub accounts: Vec<String>,
-    /// Community nodes whose revocation was lifted: their owner may enroll again.
-    pub nodes: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostingRestored {
+    /// Nothing bars this host.
+    NotRevoked,
+    /// Only these other blocks bar this host. Nothing was changed.
+    OtherBlocks(Vec<HostTarget>),
+    Restored {
+        /// Whether the target had a block; otherwise only a `node revoke` was lifted.
+        block: bool,
+        /// Community nodes whose revocation was lifted: their owner may enroll again.
+        nodes: Vec<String>,
+        /// Other blocks that still bar this host.
+        remaining: Vec<HostTarget>,
+    },
 }
 
-/// Lift every block and node revocation that keeps this host from enrolling; `None` when there was none.
+/// Lift the one block `hosting revoke` made for the same target, or a plain `node revoke` when no block applies.
 pub(crate) fn t_hosting_restore(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     target: &HostTarget,
-) -> TxResult<Option<HostingRestored>> {
-    let (_, mut links) = resolve_host(s, target)?;
-    let blocks = s.hosting_blocks()?;
-    let mut lifted: BTreeSet<String> = BTreeSet::new();
-    let mut accounts: BTreeSet<String> = BTreeSet::new();
-    // A lifted block can name further accounts and identities, which other blocks may name too.
-    while let Some(block) = blocks
+) -> TxResult<HostingRestored> {
+    let mut identities: BTreeSet<[u8; 32]> = target_identity(s, target)?.into_iter().collect();
+    let (own, others): (Vec<_>, Vec<_>) = s
+        .hosting_blocks()?
+        .into_iter()
+        .partition(|block| block.subject == *target);
+    for block in &own {
+        identities.extend(&block.identities);
+    }
+    let remaining: Vec<HostTarget> = others
         .iter()
-        .find(|block| !lifted.contains(&block.subject) && links.touch(block))
-    {
-        lifted.insert(block.subject.clone());
-        accounts.extend(block.accounts.iter().cloned());
-        links.accounts.extend(block.accounts.iter().cloned());
-        links.identities.extend(&block.identities);
-        links = host_links(s, links.accounts, links.identities)?;
+        .filter(|block| !block.identities.is_disjoint(&identities))
+        .map(|block| block.subject.clone())
+        .collect();
+    if own.is_empty() && !remaining.is_empty() {
+        return Ok(HostingRestored::OtherBlocks(remaining));
+    }
+    for block in &others {
+        identities.retain(|identity| !block.identities.contains(identity));
     }
     let nodes: Vec<String> = s
         .nodes()?
         .into_iter()
-        .filter(|node| node.revoked_at.is_some() && links.owns(node))
+        .filter(|node| node.revoked_at.is_some() && enrolled_by(node, &identities))
         .map(|node| node.node_id)
         .collect();
-    if lifted.is_empty() && nodes.is_empty() {
-        return Ok(None);
+    if own.is_empty() && nodes.is_empty() {
+        return Ok(HostingRestored::NotRevoked);
     }
     journaled(
         s,
         ctx,
         JournalOp::HostingRestore {
-            subjects: lifted.into_iter().collect(),
+            subject: target.clone(),
             nodes: nodes.clone(),
         },
     )?;
-    Ok(Some(HostingRestored {
-        accounts: accounts.into_iter().collect(),
+    Ok(HostingRestored::Restored {
+        block: !own.is_empty(),
         nodes,
-    }))
+        remaining,
+    })
 }
 
-/// What keeps hosts from enrolling: the blocks, and revoked community nodes no block accounts for.
-pub(crate) fn hosting_list(
-    s: &mut dyn LinkStore,
-) -> TxResult<(Vec<HostingBlock>, Vec<Node>)> {
-    let blocks = s.hosting_blocks()?;
-    let mut nodes = s.nodes()?;
-    nodes.retain(|node| {
+/// What keeps hosts from enrolling: the blocks, each with the accounts it bars now, and the revoked community
+/// nodes no block accounts for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostingList {
+    pub blocks: Vec<(HostingBlock, BTreeSet<String>)>,
+    pub nodes: Vec<Node>,
+}
+
+pub(crate) fn hosting_list(s: &mut dyn LinkStore) -> TxResult<HostingList> {
+    let mut out = HostingList::default();
+    for block in s.hosting_blocks()? {
+        let mut accounts = accounts_of(s, &block.identities)?;
+        if let HostTarget::Account(name) = &block.subject {
+            accounts.insert(name.clone());
+        }
+        out.blocks.push((block, accounts));
+    }
+    out.nodes = s.nodes()?;
+    out.nodes.retain(|node| {
         node.revoked_at.is_some()
             && node.owner_identity_hash.is_some_and(|owner| {
-                !blocks.iter().any(|block| block.identities.contains(&owner))
+                !out.blocks
+                    .iter()
+                    .any(|(block, _)| block.identities.contains(&owner))
             })
     });
-    Ok((blocks, nodes))
+    Ok(out)
+}
+
+/// Whether a block bars this Battle.net identity.
+pub(super) fn identity_barred(s: &mut dyn LinkStore, identity: &[u8; 32]) -> TxResult<bool> {
+    Ok(s.hosting_blocks()?
+        .iter()
+        .any(|block| block.identities.contains(identity)))
 }
 
 pub(crate) fn t_key_stage(
@@ -539,9 +526,10 @@ pub(crate) fn t_key_emergency(
     journaled(s, ctx, JournalOp::KeyEmergency { key_id })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BindOutcome {
-    Bound,
+    /// With what it ended: binding a barred account bars the identity too, and revokes the node that runs under it.
+    Bound(Revoked),
     AlreadyBound,
     /// The account is bound to another Battle.net identity: refuse the logon.
     BoundToAnother,
@@ -553,6 +541,13 @@ fn canonical_key(account_key: &str) -> TxResult<()> {
     } else {
         Err(TxError::Invalid("account key is not canonical"))
     }
+}
+
+/// The block that names this account itself.
+fn named_block(s: &mut dyn LinkStore, account_key: &str) -> TxResult<Option<HostingBlock>> {
+    Ok(s.hosting_blocks()?.into_iter().find(
+        |block| matches!(&block.subject, HostTarget::Account(name) if name == account_key),
+    ))
 }
 
 /// T-BIND at an authenticated gateway login (D13-A).
@@ -567,6 +562,12 @@ pub(crate) fn t_bind(
         Some(b) if b.user_hash == user_hash => Ok(BindOutcome::AlreadyBound),
         Some(_) => Ok(BindOutcome::BoundToAnother),
         None => {
+            let mut nodes = Vec::new();
+            if named_block(s, account_key)?.is_some() {
+                nodes = s.nodes()?;
+                nodes.retain(|n| n.revoked_at.is_none() && enrolled_by(n, &[user_hash].into()));
+            }
+            let ended = revocation_of(s, nodes.into_iter().map(|n| n.node_id).collect())?;
             journaled(
                 s,
                 ctx,
@@ -576,7 +577,7 @@ pub(crate) fn t_bind(
                     via: "gateway_login".into(),
                 },
             )?;
-            Ok(BindOutcome::Bound)
+            Ok(BindOutcome::Bound(ended))
         }
     }
 }
@@ -792,7 +793,6 @@ pub(crate) fn apply_op(
         JournalOp::NodeRevoke { node_id } => revoke_node(s, ctx, node_id, replay)?,
         JournalOp::HostingRevoke {
             subject,
-            accounts,
             identities,
             nodes,
             note,
@@ -803,13 +803,11 @@ pub(crate) fn apply_op(
                 .find(|block| block.subject == *subject);
             let mut block = existing.unwrap_or_else(|| HostingBlock {
                 subject: subject.clone(),
-                accounts: BTreeSet::new(),
                 identities: BTreeSet::new(),
                 note: None,
                 revoked_at: now,
                 updated_at: now,
             });
-            block.accounts.extend(accounts.iter().cloned());
             block.identities.extend(identities);
             if note.is_some() {
                 block.note.clone_from(note);
@@ -820,10 +818,8 @@ pub(crate) fn apply_op(
                 revoke_node(s, ctx, node_id, replay)?;
             }
         }
-        JournalOp::HostingRestore { subjects, nodes } => {
-            for subject in subjects {
-                s.delete_hosting_block(subject)?;
-            }
+        JournalOp::HostingRestore { subject, nodes } => {
+            s.delete_hosting_block(subject)?;
             for node_id in nodes {
                 let Some(mut node) = s.node(node_id)? else {
                     continue;
@@ -897,6 +893,18 @@ pub(crate) fn apply_op(
                     bound_at: now,
                     bound_via: via.clone(),
                 })?;
+            }
+            // The barred account brings its new identity into the block, and that identity's node goes down with it.
+            if let Some(mut block) = named_block(s, account_key)?
+                && block.identities.insert(*user_hash)
+            {
+                block.updated_at = now;
+                s.put_hosting_block(&block)?;
+                for node in s.nodes()? {
+                    if node.revoked_at.is_none() && enrolled_by(&node, &[*user_hash].into()) {
+                        revoke_node(s, ctx, &node.node_id, replay)?;
+                    }
+                }
             }
         }
         JournalOp::AccountUnbind { account_key } => {

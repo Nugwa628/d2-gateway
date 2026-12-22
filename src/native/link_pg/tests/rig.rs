@@ -42,6 +42,10 @@ pub(super) trait Rig {
     fn seed(&mut self, key: &[u8], value: Value);
     /// Stop the hub and start it again on the same database and journal.
     fn restart(&mut self, restore: Option<i64>) -> io::Result<()>;
+    /// Remember the database as it is now, without the journal.
+    fn back_up(&mut self);
+    /// Put the database back to the last [`Rig::back_up`]; the journal keeps what came after it.
+    fn put_back(&mut self);
     fn mirror(&self) -> MemMirror;
     fn dir(&self) -> PathBuf;
     fn live(&self) -> bool;
@@ -64,6 +68,7 @@ pub(super) fn settings(
 
 pub(super) struct MemRig {
     pub backend: MemBackend,
+    backup: Option<MemState>,
     hub: Option<Hub>,
     clock: ManualClock,
     mirror: MemMirror,
@@ -81,6 +86,7 @@ impl MemRig {
         let hub = Hub::start(&mut backend, settings(dir.path(), &mirror, &clock, None)).unwrap();
         Self {
             backend,
+            backup: None,
             hub: Some(hub),
             clock,
             mirror,
@@ -115,6 +121,14 @@ impl Rig for MemRig {
         Ok(())
     }
 
+    fn back_up(&mut self) {
+        self.backup = Some(self.backend.state.clone());
+    }
+
+    fn put_back(&mut self) {
+        self.backend.state = self.backup.clone().unwrap();
+    }
+
     fn mirror(&self) -> MemMirror {
         self.mirror.clone()
     }
@@ -132,7 +146,7 @@ impl Rig for MemRig {
 pub(super) struct PgRig {
     // The fixture drops the database after the session has gone.
     pg: crate::native::pg::Pg,
-    _fixture: crate::native::pg::Fixture,
+    fixture: crate::native::pg::Fixture,
     clock: ManualClock,
     mirror: MemMirror,
     dir: tempfile::TempDir,
@@ -149,11 +163,25 @@ impl PgRig {
             .unwrap();
         Self {
             pg,
-            _fixture: fixture,
+            fixture,
             clock,
             mirror,
             dir,
         }
+    }
+
+    /// On a connection of its own, next to the hub's.
+    fn sql(&self, sql: &str) {
+        let config = self.fixture.config();
+        postgres::Config::new()
+            .host(&config.host)
+            .port(config.port)
+            .user(&config.user)
+            .dbname(&config.database)
+            .connect(postgres::NoTls)
+            .unwrap()
+            .batch_execute(sql)
+            .unwrap();
     }
 }
 
@@ -184,6 +212,31 @@ impl Rig for PgRig {
             &self.clock,
             restore,
         ))
+    }
+
+    fn back_up(&mut self) {
+        self.sql(
+            "DROP SCHEMA IF EXISTS backup CASCADE;
+             CREATE SCHEMA backup;
+             DO $$ DECLARE t text; BEGIN
+               FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'd2link' LOOP
+                 EXECUTE format('CREATE TABLE backup.%I AS TABLE d2link.%I', t, t);
+               END LOOP;
+             END $$",
+        );
+    }
+
+    // The sequences stay ahead, which a restore recovery does not depend on.
+    fn put_back(&mut self) {
+        self.sql(
+            "SET session_replication_role = replica;
+             DO $$ DECLARE t text; BEGIN
+               FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'd2link' LOOP
+                 EXECUTE format('DELETE FROM d2link.%I', t);
+                 EXECUTE format('INSERT INTO d2link.%I SELECT * FROM backup.%I', t, t);
+               END LOOP;
+             END $$",
+        );
     }
 
     fn mirror(&self) -> MemMirror {

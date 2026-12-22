@@ -335,6 +335,7 @@ dependencies = [
  "getrandom 0.4.3",
  "postgres",
  "redb",
+ "rustix",
  "serde_json",
  "sha1",
  "subtle",

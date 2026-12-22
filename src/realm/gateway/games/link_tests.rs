@@ -466,6 +466,39 @@ fn a_snapshot_replaces_one_nodes_games_and_keeps_the_population_of_those_that_pe
     assert!(games.games.is_empty());
 }
 
+/// A node's report that was committed before its revocation can reach the lobby after it.
+#[test]
+fn a_late_snapshot_of_a_revoked_node_does_not_keep_a_game_name() {
+    let rig = Rig::new();
+    let (node, _conn) = up(&rig, "node-a", 3, 0x11, 1);
+    let uid = crate::realm::link::testkit::open_game(&rig, &node, 1);
+    let row = rig.hub.open_games().unwrap().remove(0);
+    let mut games = linked_games(&rig);
+    games.tick().unwrap();
+    assert!(games.find(&row.name).is_some());
+    let revoked = rig.link(|l| l.node_revoke("node-a")).unwrap();
+    rig.hub.enforce(&revoked).unwrap();
+    rig.hub.push_lobby(crate::realm::link::LobbyEvent::Snapshot {
+        node_id: "node-a".into(),
+        gsid: 3,
+        games: vec![crate::native::link_pg::tx::games::SnapshotEntry {
+            game_uid: uid,
+            local_id: 1,
+            mgen: 1,
+            name: row.name.clone(),
+            password_digest: None,
+            difficulty: row.difficulty,
+            game_flags: row.game_flags,
+            creator_level: row.creator_level,
+            level_difference: row.level_difference,
+            max_players: row.max_players,
+        }],
+    });
+    games.tick().unwrap();
+    assert!(games.find(&row.name).is_none());
+    assert!(games.games.is_empty());
+}
+
 // ---- V-LOBBY-2 and V-LOBBY-3 ---------------------------------------------------------------------------------------
 
 #[test]

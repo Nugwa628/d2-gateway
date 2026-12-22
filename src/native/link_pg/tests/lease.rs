@@ -335,7 +335,7 @@ fn identity_mismatch_revokes_and_accounts_may_share_an_identity<R: Rig>(rig: &mu
     );
     assert_eq!(
         rig.link(|l| l.bind("bob", USER)).unwrap(),
-        BindOutcome::Bound
+        BindOutcome::Bound(Default::default())
     );
     assert_eq!(
         rig.link(|l| l.bind("alice", other)).unwrap(),

@@ -1,19 +1,20 @@
 //! The running gateway's admin socket: revocations have to act on live links, and while a gateway runs it holds
 //! the hub's session lock, so no other process can change `d2link`.
 //!
-//! One connection carries one JSON line each way. The socket is in the journal directory and owner-only: whoever
-//! can open it could already run the offline commands.
+//! One connection carries one JSON line each way. The socket is in the journal directory. Only the gateway's own
+//! user may use it, and root, which could become that user anyway: the kernel says who connects (`SO_PEERCRED`),
+//! and the file is never open to anyone else, not even while it is created.
 
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -28,12 +29,92 @@ use crate::{
 };
 
 const FILE: &str = "admin.sock";
-const MAX_REQUEST: u64 = 4096;
+/// Private directory the socket is created in, before it is moved to its place.
+const STAGING: &str = ".admin";
+const MAX_REQUEST: usize = 4096;
+const MAX_ANSWER: usize = 4 << 20;
 const POLL: Duration = Duration::from_millis(50);
-/// A peer that stalls holds up the next command, never the gateway.
+/// All the time one peer gets to send its request, and again to take the answer.
 const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 /// The gateway answers after the database commit, which can wait on other transactions.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One line each way against an overall deadline, so a peer that drips bytes cannot stretch it. Gives up on `stop`.
+struct Line<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+    stop: Option<&'a StopHandle>,
+}
+
+impl<'a> Line<'a> {
+    fn new(stream: &'a UnixStream, within: Duration, stop: Option<&'a StopHandle>) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + within,
+            stop,
+        }
+    }
+
+    /// Retry `io` in short waits until it makes progress.
+    fn step(&self, mut io: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "too slow"));
+            }
+            let wait = Some(left.min(POLL));
+            self.stream.set_read_timeout(wait)?;
+            self.stream.set_write_timeout(wait)?;
+            match io() {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if self.stop.is_some_and(StopHandle::is_requested) {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "stopping"));
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn read(&self, max: usize) -> io::Result<String> {
+        let mut line = Vec::new();
+        let mut block = [0; 4096];
+        while line.last() != Some(&b'\n') {
+            let got = self.step(|| (&mut &*self.stream).read(&mut block))?;
+            line.extend_from_slice(&block[..got]);
+            if got == 0 || line.len() > max {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "not one line of the allowed length",
+                ));
+            }
+            if self.stop.is_some_and(StopHandle::is_requested) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "stopping"));
+            }
+        }
+        String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))
+    }
+
+    fn write(&self, value: &Value) -> io::Result<()> {
+        let line = format!("{value}\n");
+        let mut rest = line.as_bytes();
+        while !rest.is_empty() {
+            let sent = self.step(|| (&mut &*self.stream).write(rest))?;
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[sent..];
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn path(journal_dir: &Path) -> PathBuf {
     journal_dir.join(FILE)
@@ -90,7 +171,7 @@ pub(super) fn execute(hub: &LinkHub, cmd: &LiveCmd) -> Result<String, String> {
     let (mut message, revoked) = hub
         .link()
         .with(|link| cmd.run(link))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())??;
     if !matches!(cmd, LiveCmd::HostingList) {
         eprintln!("link admin: {}", message.replace('\n', "; "));
     }
@@ -106,26 +187,50 @@ pub(super) fn execute(hub: &LinkHub, cmd: &LiveCmd) -> Result<String, String> {
     Ok(message)
 }
 
-fn answer(hub: &LinkHub, stream: UnixStream) -> io::Result<()> {
+/// `own` is the gateway's user id.
+pub(super) fn may_command(peer: u32, own: u32) -> bool {
+    peer == own || peer == 0
+}
+
+fn answer(hub: &LinkHub, stream: &UnixStream, own: u32, stop: &StopHandle) -> io::Result<()> {
     // An accepted socket does not inherit the listener's non-blocking mode everywhere.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(PEER_TIMEOUT))?;
-    stream.set_write_timeout(Some(PEER_TIMEOUT))?;
-    let mut line = String::new();
-    BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line)?;
-    let request = line
-        .ends_with('\n')
-        .then(|| serde_json::from_str(&line).ok())
-        .flatten();
-    let result = match request.as_ref().and_then(decode) {
-        Some(cmd) => execute(hub, &cmd),
-        None => Err("the gateway does not know this command (is it an older version?)".to_owned()),
+    let peer = rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw();
+    let result = if may_command(peer, own) {
+        let line = Line::new(stream, PEER_TIMEOUT, Some(stop)).read(MAX_REQUEST)?;
+        match serde_json::from_str(&line).ok().as_ref().and_then(decode) {
+            Some(cmd) => execute(hub, &cmd),
+            None => Err(
+                "the gateway does not know this command (is it an older version?)".to_owned(),
+            ),
+        }
+    } else {
+        eprintln!("link admin: refused a connection of user id {peer}");
+        Err("only the gateway's own user and root may give admin commands".to_owned())
     };
     let (ok, message) = match result {
         Ok(message) => (true, message),
         Err(message) => (false, message),
     };
-    writeln!(&stream, "{}", json!({"ok": ok, "message": message}))
+    Line::new(stream, PEER_TIMEOUT, Some(stop)).write(&json!({"ok": ok, "message": message}))
+}
+
+/// Bind the socket in a directory only this user can enter, then move it into place with its final mode.
+fn bind(journal_dir: &Path) -> io::Result<UnixListener> {
+    let staging = journal_dir.join(STAGING);
+    let staged = staging.join("s");
+    // Left behind by a gateway that was killed right here.
+    let _ = fs::remove_file(&staged);
+    let _ = fs::remove_dir(&staging);
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let bound = UnixListener::bind(&staged).and_then(|listener| {
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&staged, path(journal_dir))?;
+        Ok(listener)
+    });
+    let _ = fs::remove_file(&staged);
+    let _ = fs::remove_dir(&staging);
+    bound
 }
 
 /// Serve admin commands until `stop`. Only the process that holds the hub's session lock may call this.
@@ -134,16 +239,25 @@ pub(super) fn serve(
     hub: LinkHub,
     stop: StopHandle,
 ) -> io::Result<JoinHandle<()>> {
+    serve_as(rustix::process::geteuid().as_raw(), journal_dir, hub, stop)
+}
+
+/// [`serve`] for the gateway user `own`.
+pub(super) fn serve_as(
+    own: u32,
+    journal_dir: &Path,
+    hub: LinkHub,
+    stop: StopHandle,
+) -> io::Result<JoinHandle<()>> {
     let path = path(journal_dir);
     // The session lock proves that no other gateway serves this journal, so a socket left behind is stale.
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
+        Ok(meta) if meta.file_type().is_socket() => {}
         Ok(_) => return Err(io::Error::other("admin.sock is not a socket")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let listener = bind(journal_dir)?;
     listener.set_nonblocking(true)?;
     thread::Builder::new()
         .name("link-admin".into())
@@ -151,7 +265,7 @@ pub(super) fn serve(
             while !stop.is_requested() {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if let Err(error) = answer(&hub, stream) {
+                        if let Err(error) = answer(&hub, &stream, own, &stop) {
                             eprintln!("link admin: connection failed: {error}");
                         }
                     }
@@ -193,12 +307,9 @@ pub(super) fn send(journal_dir: &Path, cmd: &LiveCmd) -> io::Result<Option<Strin
             "the running gateway did not confirm the command ({error}): check with `hosting list`"
         ))
     };
-    stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
-    writeln!(&stream, "{}", encode(cmd)).map_err(unknown)?;
-    let mut line = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut line)
-        .map_err(unknown)?;
+    let line = Line::new(&stream, ANSWER_TIMEOUT, None);
+    line.write(&encode(cmd)).map_err(unknown)?;
+    let line = line.read(MAX_ANSWER).map_err(unknown)?;
     let reply: Value =
         serde_json::from_str(&line).map_err(|_| unknown(io::Error::other("no answer")))?;
     let message = reply

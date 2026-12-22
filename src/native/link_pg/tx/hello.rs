@@ -134,6 +134,13 @@ pub(crate) fn t_hello(
     if node.revoked_at.is_some() {
         return refuse(Refusal::Lrev);
     }
+    // A block revokes its nodes as it is made. This holds even if one was missed.
+    if node.tier == 2
+        && let Some(owner) = &node.owner_identity_hash
+        && super::admin::identity_barred(s, owner)?
+    {
+        return refuse(Refusal::Lrev);
+    }
 
     // §R5.1: a foreign lease anywhere in Held ends the Hello before any branch.
     let ids: Vec<i64> = req.held.iter().map(|h| h.lease).collect();

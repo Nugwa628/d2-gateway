@@ -268,7 +268,6 @@ const HOSTING_BLOCKS: Table = Table {
     key: "subject",
     cols: &[
         ("subject", false),
-        ("accounts", false),
         ("identities", false),
         ("note", false),
         ("revoked_at", true),
@@ -831,6 +830,15 @@ impl LinkStore for PgStore<'_, '_> {
         rows.iter().map(cert_from).collect()
     }
 
+    fn unrevoked_certs(&mut self) -> TxResult<Vec<Cert>> {
+        let rows = self.query(
+            "SELECT c.fp, c.node_id, c.role FROM d2link.node_certs c
+             JOIN d2link.nodes n USING (node_id) WHERE n.revoked_at IS NULL ORDER BY c.node_id, c.role",
+            &[],
+        )?;
+        rows.iter().map(cert_from).collect()
+    }
+
     fn cert_by_fp(&mut self, fp: &[u8; 32]) -> TxResult<Option<Cert>> {
         let rows = self.query(
             "SELECT fp, node_id, role FROM d2link.node_certs WHERE fp = $1",
@@ -1210,8 +1218,7 @@ impl LinkStore for PgStore<'_, '_> {
         self.exec(
             &HOSTING_BLOCKS.upsert(),
             &params![
-                block.subject.clone(),
-                block.accounts.iter().cloned().collect::<Vec<String>>(),
+                block.subject.key(),
                 block
                     .identities
                     .iter()
@@ -1225,10 +1232,10 @@ impl LinkStore for PgStore<'_, '_> {
         .map(drop)
     }
 
-    fn delete_hosting_block(&mut self, subject: &str) -> TxResult<()> {
+    fn delete_hosting_block(&mut self, subject: &HostTarget) -> TxResult<()> {
         self.exec(
             "DELETE FROM d2link.hosting_blocks WHERE subject = $1",
-            &params![subject.to_owned()],
+            &params![subject.key()],
         )
         .map(drop)
     }
@@ -1527,8 +1534,8 @@ fn dev_menu_from(row: &Row) -> TxResult<DevMenuAccount> {
 fn hosting_block_from(row: &Row) -> TxResult<HostingBlock> {
     let mut c = Cursor::new(row);
     Ok(HostingBlock {
-        subject: c.get()?,
-        accounts: c.get::<Vec<String>>()?.into_iter().collect(),
+        subject: HostTarget::parse(&c.get::<String>()?)
+            .ok_or(TxError::Invalid("stored hosting block has a bad subject"))?,
         identities: c
             .get::<Vec<Vec<u8>>>()?
             .into_iter()

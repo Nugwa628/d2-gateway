@@ -22,7 +22,7 @@ pub(crate) struct MemState {
     pub receipts: BTreeMap<(Id16, i64), Receipt>,
     pub bindings: BTreeMap<String, Binding>,
     pub dev_menu: BTreeMap<String, DevMenuAccount>,
-    pub hosting_blocks: BTreeMap<String, HostingBlock>,
+    pub hosting_blocks: BTreeMap<HostTarget, HostingBlock>,
     pub keys: BTreeMap<i16, TicketKey>,
     pub key_acks: BTreeMap<(String, i16), Ts>,
     pub audit_events: BTreeMap<(String, Id16, u64), AuditEventRow>,
@@ -201,6 +201,17 @@ impl LinkStore for MemStore<'_> {
             .certs
             .values()
             .filter(|c| c.node_id == node_id)
+            .cloned()
+            .collect())
+    }
+
+    fn unrevoked_certs(&mut self) -> TxResult<Vec<Cert>> {
+        let nodes = &self.state.nodes;
+        Ok(self
+            .state
+            .certs
+            .values()
+            .filter(|c| nodes.get(&c.node_id).is_some_and(|n| n.revoked_at.is_none()))
             .cloned()
             .collect())
     }
@@ -623,7 +634,7 @@ impl LinkStore for MemStore<'_> {
         Ok(())
     }
 
-    fn delete_hosting_block(&mut self, subject: &str) -> TxResult<()> {
+    fn delete_hosting_block(&mut self, subject: &HostTarget) -> TxResult<()> {
         self.state.hosting_blocks.remove(subject);
         Ok(())
     }

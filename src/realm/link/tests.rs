@@ -3491,15 +3491,18 @@ fn hosting_subcommands_parse_and_refuse_bad_input() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod admin_socket {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::{
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        time::{Duration, Instant},
+    };
 
     use super::*;
     use crate::{
         host::StopHandle,
         native::link_pg::tx::admin::HostTarget,
-        realm::link::admin_socket::{decode, encode, path, send, serve},
+        realm::link::admin_socket::{decode, encode, may_command, path, send, serve, serve_as},
     };
 
     #[test]
@@ -3585,10 +3588,10 @@ mod admin_socket {
         let said = send(dir.path(), &revoke).unwrap().unwrap();
         assert!(said.contains("warning"), "{said}");
         let said = send(dir.path(), &LiveCmd::HostingList).unwrap().unwrap();
-        assert!(said.contains("hosting\talice\t2023-11-14T22:13:20Z"), "{said}");
+        assert!(said.contains("hosting\t--account alice\t2023-11-14T22:13:20Z"), "{said}");
         let restore = LiveCmd::HostingRestore { target: account };
         let said = send(dir.path(), &restore).unwrap().unwrap();
-        assert!(said.contains("restored"), "{said}");
+        assert!(said.contains("hosting block lifted"), "{said}");
 
         stop.request_stop();
         server.join().unwrap();
@@ -3608,9 +3611,189 @@ mod admin_socket {
         };
         let revoked = rig.link(|l| l.node_revoke("fi-1")).unwrap();
         assert_eq!(rig.hub.enforce(&revoked).unwrap(), 0);
-        conn.handler.activate(&hello, admitted);
-        assert_eq!(conn.inbox.forced_close(), Some(Close::Lrev));
+        let flow = conn.handler.activate(&hello, admitted);
+        assert_eq!(flow, Flow::Close(Close::Lrev));
+        let out = conn.inbox.drain();
+        assert_eq!(refused(&frames(out.clone())).code, code(Close::Lrev));
+        assert!(!out.contains(&Outbound::Promote));
+        assert!(conn.handler.live().is_none());
         assert!(rig.hub.online_node("fi-1").is_none());
+    }
+
+    #[test]
+    fn the_last_look_before_a_welcome_fails_closed() {
+        use crate::{native::link_pg::model::Node as Row, realm::link::session::still_welcome};
+        let mut node = Row::new("fi-1", 1, 1, 64, 30_000);
+        node.link_epoch = 5;
+        let look = |node: Row| still_welcome(Ok(Some(node)), 5);
+        assert_eq!(look(node.clone()), Ok(()));
+        let failed = Err(TxError::Store(std::io::Error::other("down")));
+        assert_eq!(still_welcome(failed, 5), Err(Close::Lref));
+        assert_eq!(still_welcome(Ok(None), 5), Err(Close::Naut));
+        node.link_epoch = 6;
+        assert_eq!(look(node.clone()), Err(Close::Lsup));
+        node.revoked_at = Some(Default::default());
+        assert_eq!(look(node), Err(Close::Lrev));
+    }
+
+    /// Whichever of the two comes first, a node that is revoked while it connects ends up closed.
+    #[test]
+    fn a_revocation_racing_a_handshake_always_closes_the_link() {
+        let rig = Rig::new();
+        for n in 0..60u8 {
+            let id = format!("n-{n}");
+            rig.enroll(&id, i32::from(n) + 1, n + 1);
+            let node = Node::new(&id, n + 1, 1);
+            let mut conn = node.open(&rig);
+            let hello = hello_of(&node, |_| ());
+            let Ok(admitted) = conn.handler.admit_hello(&hello) else {
+                panic!("the node was enrolled")
+            };
+            let hub = rig.hub.clone();
+            let revoke = std::thread::spawn(move || {
+                let revoked = hub.link().with(|l| l.node_revoke(&id)).unwrap();
+                hub.enforce(&revoked).unwrap();
+                id
+            });
+            let flow = conn.handler.activate(&hello, admitted);
+            let id = revoke.join().unwrap();
+            assert!(
+                flow == Flow::Close(Close::Lrev) || conn.inbox.forced_close() == Some(Close::Lrev),
+                "{flow:?}"
+            );
+            assert!(rig.hub.online_node(&id).is_none());
+        }
+    }
+
+    fn talk(dir: &std::path::Path, bytes: &[u8]) -> std::os::unix::net::UnixStream {
+        use std::io::Write;
+        let mut stream = std::os::unix::net::UnixStream::connect(path(dir)).unwrap();
+        stream.write_all(bytes).unwrap();
+        stream
+    }
+
+    /// Bytes that keep coming do not stretch the deadline, and neither they nor junk hold up a stop.
+    #[test]
+    fn a_slow_or_broken_peer_delays_nobody_for_long() {
+        use std::io::{Read, Write};
+        let rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = StopHandle::default();
+        let server = serve(dir.path(), rig.hub.clone(), stop.clone()).unwrap();
+        let drip = |mut stream: std::os::unix::net::UnixStream| {
+            std::thread::spawn(move || {
+                while stream.write_all(b" ").is_ok() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        let dripping = drip(talk(dir.path(), b"{"));
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        send(dir.path(), &LiveCmd::HostingList).unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        dripping.join().unwrap();
+
+        // Too long, not UTF-8, and closed without a line: no answer, and the next command works.
+        for junk in [vec![b'x'; 5000], b"\xff\xfe\n".to_vec(), b"{}".to_vec()] {
+            let mut stream = std::os::unix::net::UnixStream::connect(path(dir.path())).unwrap();
+            let _ = stream.write_all(&junk);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            assert_eq!(answer, "");
+        }
+        send(dir.path(), &LiveCmd::HostingList).unwrap().unwrap();
+
+        let dripping = drip(talk(dir.path(), b"{"));
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        stop.request_stop();
+        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        dripping.join().unwrap();
+    }
+
+    /// The kernel names the peer. Here the gateway is said to run as another user, so this process is a stranger.
+    #[test]
+    fn another_user_is_refused_whatever_the_file_mode_says() {
+        let rig = Rig::new();
+        rig.enroll("fi-1", 1, 0x01);
+        let dir = tempfile::tempdir().unwrap();
+        let stop = StopHandle::default();
+        let me = rustix::process::geteuid().as_raw();
+        assert!(may_command(me, me) && may_command(0, me) && !may_command(me + 1, me));
+        let server = serve_as(me + 1, dir.path(), rig.hub.clone(), stop.clone()).unwrap();
+        let revoke = LiveCmd::NodeRevoke { id: "fi-1".into() };
+        if me != 0 {
+            let error = send(dir.path(), &revoke).unwrap_err();
+            assert!(error.to_string().contains("own user and root"), "{error}");
+            let node = rig.link(|l| l.node("fi-1")).unwrap().unwrap();
+            assert!(node.revoked_at.is_none());
+        }
+        stop.request_stop();
+        server.join().unwrap();
+    }
+
+    /// The socket is made in a private directory, so it is never reachable with looser rights, and leaves nothing behind.
+    #[test]
+    fn the_socket_appears_with_its_final_mode_and_replaces_a_stale_one() {
+        let rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join(".admin");
+        std::fs::create_dir(&staging).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(staging.join("s")).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(path(dir.path())).unwrap());
+        // Watch the path while it changes hands: any mode but the stale one and 0600 is a window.
+        let stale = std::fs::metadata(path(dir.path())).unwrap().ino();
+        let watched = path(dir.path());
+        let done = StopHandle::default();
+        let watch = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                while !done.is_requested() {
+                    if let Ok(meta) = std::fs::metadata(&watched)
+                        && meta.ino() != stale
+                    {
+                        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                    }
+                }
+            }
+        });
+        for _ in 0..50 {
+            let stop = StopHandle::default();
+            let server = serve(dir.path(), rig.hub.clone(), stop.clone()).unwrap();
+            assert!(!staging.exists());
+            stop.request_stop();
+            server.join().unwrap();
+        }
+        done.request_stop();
+        watch.join().unwrap();
+        std::fs::write(path(dir.path()), "").unwrap();
+        assert!(serve(dir.path(), rig.hub.clone(), StopHandle::default()).is_err());
+    }
+
+    #[test]
+    fn a_restore_that_changes_nothing_is_an_error_that_names_the_command() {
+        let rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = StopHandle::default();
+        let server = serve(dir.path(), rig.hub.clone(), stop.clone()).unwrap();
+        let account = |name: &str| HostTarget::Account(name.into());
+        rig.link(|l| l.bind("alice", [1; 32])).unwrap();
+        rig.link(|l| l.bind("alt", [1; 32])).unwrap();
+        rig.link(|l| l.hosting_revoke(&account("alice"), None))
+            .unwrap();
+        let restore = |name: &str| {
+            send(dir.path(), &LiveCmd::HostingRestore { target: account(name) })
+        };
+        let error = restore("alt").unwrap_err().to_string();
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert!(error.contains("hosting restore --account alice"), "{error}");
+        assert_eq!(rig.link(|l| l.hosting_list()).unwrap().blocks.len(), 1);
+        assert!(restore("alice").unwrap().unwrap().contains("lifted"));
+        stop.request_stop();
+        server.join().unwrap();
     }
 }
 

@@ -178,10 +178,6 @@ pub(crate) struct OnlineNode {
     pub observed_addr: Option<SocketAddr>,
 }
 
-/// A session of generation `G` tried to register while `G` or a newer generation is already live.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct StaleGeneration;
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -544,7 +540,7 @@ impl LinkHub {
         lock(&self.0.lobby).drain(..).collect()
     }
 
-    pub(super) fn push_lobby(&self, event: LobbyEvent) {
+    pub(in crate::realm) fn push_lobby(&self, event: LobbyEvent) {
         let mut queue = lock(&self.0.lobby);
         if queue.len() >= LOBBY_QUEUE_LIMIT {
             queue.pop_front();
@@ -631,13 +627,13 @@ impl LinkHub {
 
     /// Make `live` the node's session and run `activate` (queueing its `Welcome`) in the same step.
     ///
-    /// A session of an older generation never displaces a newer one: it is rejected, nothing is sent to anyone and
-    /// `activate` does not run. An older registered session is told to close with `LSUP`, outside any lock.
+    /// A session of an older generation never displaces a newer one: it is rejected with `LSUP`, nothing is sent to
+    /// anyone and `activate` does not run. An `Err` from `activate`, which runs under the session lock, registers nothing. An older registered session is told to close with `LSUP`, outside any lock.
     pub(super) fn register(
         &self,
         live: &Arc<LiveSession>,
-        activate: impl FnOnce(),
-    ) -> Result<(), StaleGeneration> {
+        activate: impl FnOnce() -> Result<(), Close>,
+    ) -> Result<(), Close> {
         let previous = {
             let mut sessions = lock(&self.0.live);
             let node_id = live.node_id();
@@ -650,9 +646,9 @@ impl LinkHub {
                     .get(node_id)
                     .is_some_and(|&high| high >= live.generation())
             {
-                return Err(StaleGeneration);
+                return Err(Close::Lsup);
             }
-            activate();
+            activate()?;
             sessions
                 .highest_gen
                 .insert(node_id.to_owned(), live.generation());

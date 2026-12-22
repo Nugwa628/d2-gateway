@@ -4,7 +4,7 @@ use super::rig::*;
 use crate::native::link_pg::{
     clock::Clock,
     hub::Fault,
-    journal::{Kind, Mirror},
+    journal::{self, Kind, Mirror},
     model::*,
 };
 
@@ -239,6 +239,8 @@ scenarios!(
     restore_voids_every_session_and_floors_the_sequences,
     restores_repeat_with_larger_generations_and_a_reversed_wall_clock,
     the_ceiling_is_extended_when_a_sequence_runs_out,
+    restore_replays_hosting_commands_the_backup_missed,
+    restore_replays_an_old_enrollment_without_its_expiry,
 );
 
 fn journal_file<R: Rig>(rig: &R) -> String {
@@ -258,7 +260,7 @@ fn frozen(rig: &MemRig) -> (String, String, Vec<String>) {
 }
 
 /// Replace the local journal and its mirror, as an operator who supplied another one would.
-fn set_journal(rig: &MemRig, lines: &[String]) {
+fn set_journal<R: Rig>(rig: &R, lines: &[String]) {
     std::fs::write(
         rig.dir().join("journal.log"),
         format!("{}\n", lines.join("\n")),
@@ -436,63 +438,66 @@ fn restore_replays_a_dev_menu_grant_the_backup_missed() {
 }
 
 /// Hosting revocations and restorations the backup missed are replayed, in order.
-#[test]
-fn restore_replays_hosting_commands_the_backup_missed() {
+fn restore_replays_hosting_commands_the_backup_missed<R: Rig>(rig: &mut R) {
     use crate::native::link_pg::tx::admin::{HOSTING_REVOKED, HostTarget};
-    let enroll_as = |rig: &mut MemRig, account: &str, owner: u8, fp: u8| {
+    let enroll_as = |rig: &mut R, account: &str, owner: u8, fp: u8| {
+        rig.link(|l| l.bind(account, [owner; 32]))?;
         let spec = community_spec(owner, fp, "us-east", "Community", account);
         rig.link(|l| l.enroll_community_node(&spec))
     };
-    let mut rig = MemRig::new();
-    enroll(&mut rig, "a", 1, 1);
-    let backup = rig.backend.state.clone();
-    let kept = enroll_as(&mut rig, "banned", 0x31, 0x41).unwrap();
-    let back = enroll_as(&mut rig, "forgiven", 0x32, 0x42).unwrap();
+    enroll(rig, "a", 1, 1);
+    rig.back_up();
+    let kept = enroll_as(rig, "banned", 0x31, 0x41).unwrap();
+    let back = enroll_as(rig, "forgiven", 0x32, 0x42).unwrap();
     for name in ["banned", "forgiven"] {
         rig.link(|l| l.hosting_revoke(&HostTarget::Account(name.into()), Some("ops")))
             .unwrap();
     }
     rig.link(|l| l.hosting_restore(&HostTarget::Account("forgiven".into())))
-        .unwrap()
         .unwrap();
-    enroll_as(&mut rig, "forgiven", 0x32, 0x43).unwrap();
-    rig.backend.state = backup;
+    enroll_as(rig, "forgiven", 0x32, 0x43).unwrap();
+    // This one is barred by a logon: its account was blocked before it was bound.
+    let bound = enroll_as(rig, "alt", 0x33, 0x45).unwrap();
+    rig.link(|l| l.hosting_revoke(&HostTarget::Account("later".into()), None))
+        .unwrap();
+    rig.link(|l| l.bind("later", [0x33; 32])).unwrap();
+    let expected = rig.link(|l| l.hosting_list()).unwrap();
+    rig.put_back();
     rig.restart(Some(1)).unwrap();
 
-    let (blocks, _) = rig.link(|l| l.hosting_list()).unwrap();
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(
-        (blocks[0].subject.as_str(), blocks[0].note.as_deref()),
-        ("banned", Some("ops"))
-    );
+    let mut list = rig.link(|l| l.hosting_list()).unwrap();
+    assert_eq!(list.blocks.len(), 2);
+    for ((block, _), (was, _)) in list.blocks.iter_mut().zip(&expected.blocks) {
+        (block.revoked_at, block.updated_at) = (was.revoked_at, was.updated_at);
+    }
+    assert_eq!(list, expected);
     let mut revoked = |id: &str| {
         let node = rig.link(|l| l.node(id)).unwrap().unwrap();
         node.revoked_at.is_some()
     };
     assert!(revoked(&kept.node_id));
+    assert!(revoked(&bound.node_id));
     assert!(!revoked(&back.node_id));
     let certs = rig.link(|l| l.certs()).unwrap();
     assert!(certs.iter().any(|c| c.fp == [0x43; 32]));
     assert!(!certs.iter().any(|c| c.fp == [0x41; 32]));
     assert!(matches!(
-        enroll_as(&mut rig, "banned", 0x31, 0x44),
+        enroll_as(rig, "banned", 0x31, 0x44),
         Err(TxError::Invalid(HOSTING_REVOKED))
     ));
 }
 
 /// A journal from before enrollments stopped expiring is replayed into a node that never expires.
-#[test]
-fn restore_replays_an_old_enrollment_without_its_expiry() {
-    let mut rig = MemRig::new();
-    enroll(&mut rig, "a", 1, 1);
-    let backup = rig.backend.state.clone();
+fn restore_replays_an_old_enrollment_without_its_expiry<R: Rig>(rig: &mut R) {
+    enroll(rig, "a", 1, 1);
+    rig.back_up();
     let spec = community_spec(0x31, 0x41, "us-east", "Community", "host");
     let enrolled = rig.link(|l| l.enroll_community_node(&spec)).unwrap();
     // Rewrite the last entries as the old gateway wrote them: with an expiry 24 hours after the enrollment.
     let expiry = T0.plus(secs(24 * 3600)).0;
     let mut lines = rig.mirror().contents();
     let (commit, intent) = (lines.pop().unwrap(), lines.pop().unwrap());
-    let old = intent.replace(&i64::MAX.to_string(), &expiry.to_string());
+    let old = intent.replace(&journal::NO_EXPIRY_US.to_string(), &expiry.to_string());
     assert_ne!(old, intent);
     let relink = |line: &str, prev: [u8; 32]| {
         let mut parts: Vec<&str> = line.splitn(5, '|').collect();
@@ -508,8 +513,8 @@ fn restore_replays_an_old_enrollment_without_its_expiry() {
         crate::native::link_pg::journal::hex(&digest)
     );
     lines.extend([old, marker]);
-    set_journal(&rig, &lines);
-    rig.backend.state = backup;
+    set_journal(rig, &lines);
+    rig.put_back();
     rig.clock().advance(secs(90 * 24 * 3600));
     rig.restart(Some(1)).unwrap();
     assert_eq!(
@@ -520,11 +525,7 @@ fn restore_replays_an_old_enrollment_without_its_expiry() {
             .count(),
         1
     );
-    relink_community(&mut rig, &enrolled.node_id);
-}
-
-fn relink_community(rig: &mut MemRig, node_id: &str) {
-    super::rig::relink(rig, node_id, 0x41, 7);
+    super::rig::relink(rig, &enrolled.node_id, 0x41, 7);
 }
 
 /// A restored database with a journal that is not the one it was made under is refused.

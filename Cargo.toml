@@ -27,6 +27,9 @@ sha1 = "=0.10.7"
 serde_json = "1"
 subtle = "=2.6.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["net", "process"] }
+
 [features]
 quic = ["d2-transport/quic", "d2-bnet/quic", "d2-link/quic"]
 

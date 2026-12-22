@@ -1131,6 +1131,18 @@ impl Admitted {
     }
 }
 
+/// Whether the node whose `T-HELLO` committed `generation` may still be welcomed. A store failure means no.
+pub(super) fn still_welcome(node: TxResult<Option<Node>>, generation: i64) -> Result<(), Close> {
+    match node {
+        Ok(Some(node)) if node.revoked_at.is_some() => Err(Close::Lrev),
+        // Revoked and restored in between, or a newer `Hello` of this node was accepted.
+        Ok(Some(node)) if node.link_epoch != generation => Err(Close::Lsup),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(Close::Naut),
+        Err(_) => Err(Close::Lref),
+    }
+}
+
 /// The handshake half of a connection: it owns the connection's outbox until `Welcome` makes a [`LiveSession`].
 pub(crate) struct Handler {
     hub: LinkHub,
@@ -1410,21 +1422,16 @@ impl Handler {
         });
         // `Welcome` is queued as the session becomes visible, so nothing the hub pushes can overtake it.
         let outbox = self.outbox.clone();
+        // The last look at the store happens under the session lock. A revocation that commits before it is seen here,
+        // and one that commits after it finds the registered session, because closing a link takes the same lock.
         let registered = self.hub.register(&live, || {
+            still_welcome(self.hub.link().with(|l| l.node(&hello.node_id)), generation)?;
             outbox.push(Outbound::Frame(frame));
             outbox.push(Outbound::Promote);
+            Ok(())
         });
-        if registered.is_err() {
-            return self.refuse(hello, Close::Lsup, Close::Lsup.reason());
-        }
-        // A revocation between `T-HELLO` and the registration found no session to close: look again.
-        let revoked = self
-            .hub
-            .link()
-            .with(|l| l.node(&hello.node_id))
-            .is_ok_and(|node| node.is_none_or(|node| node.revoked_at.is_some()));
-        if revoked {
-            live.force_close(Close::Lrev);
+        if let Err(close) = registered {
+            return self.refuse(hello, close, close.reason());
         }
         self.live = Some(live);
         Flow::Continue

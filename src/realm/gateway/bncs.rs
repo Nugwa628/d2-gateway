@@ -331,8 +331,20 @@ impl<'a> Session<'a> {
             .link
             .with(|link| link.bind(&account, verified.user_hash))
             .map_err(|_| io::Error::other("identity binding unavailable"))?;
-        if bound == BindOutcome::BoundToAnother {
-            return Ok(Step::refusal(RealmIdentityResult::BoundToAnotherIdentity));
+        match bound {
+            BindOutcome::BoundToAnother => {
+                return Ok(Step::refusal(RealmIdentityResult::BoundToAnotherIdentity));
+            }
+            BindOutcome::Bound(ended) if !ended.nodes.is_empty() => {
+                eprintln!(
+                    "link: account {account} may not host, revoked the node(s) of its identity: {}",
+                    ended.nodes.join(",")
+                );
+                if let Some(enroll) = self.enroll {
+                    enroll.enforce(&ended);
+                }
+            }
+            BindOutcome::Bound(_) | BindOutcome::AlreadyBound => {}
         }
         let (seat, outbox) = self.chat.register(&account);
         self.phase = Phase::SignedIn {
