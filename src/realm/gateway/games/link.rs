@@ -661,7 +661,7 @@ impl Games {
     }
 
     /// A population update or close from a node, for the game that node numbers `gameid`.
-    fn node_event(&mut self, node_id: &str, frame: &[u8]) {
+    pub(super) fn node_event(&mut self, node_id: &str, frame: &[u8]) {
         let Some((packet, id)) = self.game_event(frame) else {
             return;
         };
@@ -676,7 +676,7 @@ impl Games {
         }
         if matches!(packet.body, GsControl::CloseGame { .. }) {
             self.games.remove(&handle);
-        } else if game.update(packet.body) {
+        } else if game.update(packet.body, self.max_level) {
             game.last_event = packet.seqno;
         }
     }
@@ -930,8 +930,14 @@ impl Games {
         rotw_allowed: bool,
         pref: &CreatePreference,
     ) -> Decision<CreatePlan> {
-        let (difficulty, _) =
-            create_request(self.namespace, selected, request, choice, rotw_allowed)?;
+        let (difficulty, _) = create_request(
+            self.namespace,
+            selected,
+            request,
+            choice,
+            rotw_allowed,
+            self.max_level,
+        )?;
         self.tick().map_err(|_| DOWN)?;
         let hub = self.hub().ok_or(DOWN)?;
         let name_key = request.game_name.to_ascii_lowercase();
@@ -1062,7 +1068,7 @@ impl Games {
         {
             return Err(result::LOGON_FAILED);
         }
-        game.authorize(selected, &request.password)?;
+        game.authorize(selected, &request.password, self.max_level)?;
         let owner = selected.identity();
         self.check_link_seat(handle, &owner)?;
         // A ticket names the verified Battle.net identity of this very connection.

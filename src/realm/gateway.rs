@@ -535,6 +535,9 @@ impl Serving {
         };
         let mut games =
             games::Games::with_store(games_store, config.game_port.get(), config.namespace());
+        games.set_max_level(characters::max_level_for_save_version(
+            config.expected_save_version(),
+        ));
         games.set_policy(config.policy);
         games.set_allow_local_nodes(games::is_local_dev_bind(config.bind.ip()));
         for ip in &config.advertise {
@@ -593,6 +596,11 @@ impl Serving {
     #[cfg(test)]
     pub(super) fn maintenance_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shared.maintenance_mode)
+    }
+
+    #[cfg(test)]
+    pub(super) fn games_max_level(&self) -> u8 {
+        self.shared.games.lock().unwrap().max_level()
     }
 
     pub(crate) fn run(self) -> io::Result<()> {
@@ -737,5 +745,37 @@ mod tests {
         let (_linked_seat, linked_rx, _) = linked.chat_hub().register("alice");
         assert_eq!(rig.hub.chat().broadcast_system("Server restarting"), 1);
         assert!(linked_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn serving_wires_game_max_level_from_expected_save_version() {
+        use std::path::PathBuf;
+        use d2_save::d2r::{DEFAULT_VERSION, EXTENDED_VERSION};
+        use d2_tables::profile::{EXTENDED_MAX_CHARACTER_LEVEL, VANILLA_MAX_CHARACTER_LEVEL};
+
+        let legacy = Serving::bind_with(
+            test_config("Legacy Realm"),
+            StopHandle::default(),
+            IdentityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(legacy.games_max_level(), VANILLA_MAX_CHARACTER_LEVEL);
+
+        for (save_version, expected) in [
+            (DEFAULT_VERSION, VANILLA_MAX_CHARACTER_LEVEL),
+            (EXTENDED_VERSION, EXTENDED_MAX_CHARACTER_LEVEL),
+        ] {
+            let mut config = test_config("Native Realm");
+            config.characters = Some(Arc::new(characters::Provider::with_mods_dir(
+                PathBuf::from("d2-server"),
+                PathBuf::from("data"),
+                None,
+                save_version,
+            )));
+            let serving =
+                Serving::bind_with(config, StopHandle::default(), IdentityPolicy::default())
+                    .unwrap();
+            assert_eq!(serving.games_max_level(), expected);
+        }
     }
 }

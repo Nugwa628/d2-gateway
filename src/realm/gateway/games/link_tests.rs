@@ -351,13 +351,16 @@ fn a_restarted_gateway_rebuilds_three_nodes_of_games_and_checks_passwords_by_dig
     mate.flags = flags::EXPANSION;
     mate.level = 10;
     let protected = games.find("node-a-g0").unwrap();
-    assert_eq!(games.games[&protected].authorize(&mate, "alpha"), Ok(()));
     assert_eq!(
-        games.games[&protected].authorize(&mate, "wrong"),
+        games.games[&protected].authorize(&mate, "alpha", games.max_level()),
+        Ok(())
+    );
+    assert_eq!(
+        games.games[&protected].authorize(&mate, "wrong", games.max_level()),
         Err(result::JOIN_WRONG_PASSWORD)
     );
     assert_eq!(
-        games.games[&protected].authorize(&mate, ""),
+        games.games[&protected].authorize(&mate, "", games.max_level()),
         Err(result::JOIN_WRONG_PASSWORD)
     );
     let mut games = games;
@@ -3269,4 +3272,121 @@ fn cross_family_alt_peer_addr_matrix_selects_matching_family_and_preserves_direc
     let v6_hints = lock(&v6_sim.seen).punch_hints.clone();
     assert_eq!(v6_hints.len(), 1);
     assert_eq!(v6_hints[0].punch_peer, client_v6);
+}
+
+#[test]
+fn link_mode_allows_extended_levels_and_releases_non_empty_game_seat_on_leave() {
+    use d2_save::d2r::{DEFAULT_VERSION, EXTENDED_VERSION};
+    use crate::realm::gateway::characters::max_level_for_save_version;
+
+    let (rig, node, conn, games, _key) = lobby(Namespace::Native34);
+    let mut sim = Sim::start(conn);
+    let mut leader = hero();
+    leader.level = 120;
+    let mut req = create_req("HighLvl", "");
+    req.max_players = 2;
+    req.level_difference = 60;
+
+    // Vanilla cap (99) refuses level 120 create with CHAR_NOT_FOUND.
+    assert_eq!(
+        lock(&games).max_level(),
+        max_level_for_save_version(DEFAULT_VERSION)
+    );
+    let refused = Access::Shared(&games)
+        .create(&leader, &req, None, true, true)
+        .unwrap();
+    assert_eq!(refused.result, result::CHAR_NOT_FOUND);
+
+    // Extended cap (127) admits create, join, ENTER, PRESENT and LEAVE while another seat stays.
+    lock(&games).set_max_level(max_level_for_save_version(EXTENDED_VERSION));
+    let created = Access::Shared(&games)
+        .create(&leader, &req, None, true, true)
+        .unwrap();
+    assert_eq!(created.result, result::OK);
+    let local_id = created.game_token;
+
+    let mut guest = Selected {
+        account: "guest".into(),
+        name: "MidLvl".into(),
+        level: 60,
+        ..hero()
+    };
+    let listed = Access::Shared(&games)
+        .list(
+            &guest,
+            &mc::GameList {
+                request_id: 1,
+                filter: req.difficulty,
+                search: String::new(),
+            },
+            true,
+        )
+        .unwrap();
+    assert!(listed.iter().any(|g| g.game_name.as_deref() == Some("HighLvl")));
+
+    let enter_leader = wire::encode_game_info(
+        1,
+        local_id,
+        wire::Membership::Enter,
+        1,
+        &leader.name,
+        &leader.account,
+        120,
+        1,
+    );
+    let enter_guest = wire::encode_game_info(
+        2,
+        local_id,
+        wire::Membership::Enter,
+        2,
+        &guest.name,
+        &guest.account,
+        60,
+        1,
+    );
+    let leave_leader = wire::encode_game_info(
+        3,
+        local_id,
+        wire::Membership::Leave,
+        1,
+        &leader.name,
+        &leader.account,
+        120,
+        1,
+    );
+    {
+        let mut g = lock(&games);
+        g.node_event(&node.id, &enter_leader);
+        g.node_event(&node.id, &enter_guest);
+        assert!(g.name_busy(&leader.name).unwrap());
+        let details = g
+            .info_ex(
+                &guest,
+                &mc::GameInfo {
+                    request_id: 2,
+                    game_name: "HighLvl".into(),
+                },
+                true,
+            )
+            .details
+            .unwrap();
+        assert_eq!(details.level, 120);
+        assert_eq!(details.levels[0], 120);
+        g.node_event(&node.id, &leave_leader);
+        assert!(!g.name_busy(&leader.name).unwrap());
+        assert!(g.name_busy(&guest.name).unwrap());
+    }
+    guest.level = 128;
+    let over = Access::Shared(&games)
+        .join(
+            &guest,
+            &join_req("HighLvl", ""),
+            true,
+            true,
+            &seat(1),
+        )
+        .unwrap();
+    assert_eq!(over.reply.result, result::CHAR_NOT_FOUND);
+    let _ = sim.finish();
+    let _ = rig;
 }

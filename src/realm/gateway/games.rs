@@ -20,6 +20,7 @@ use d2_realm::control::{
     ControlPacket, Dialect, GsControl, GsEndpoint, GsRecord, Strings, decode_gs_control,
     decode_gs_endpoint, decode_gs_record, encode_gs_control, encode_gs_record,
 };
+use d2_tables::profile::VANILLA_MAX_CHARACTER_LEVEL;
 use d2_transport::{JoinReach, TransportPolicy, udp::canonical_ip};
 
 use crate::native::Namespace;
@@ -60,9 +61,9 @@ impl Selected {
         }
     }
 
-    fn eligible(&self, difficulty: u8) -> Decision<()> {
+    fn eligible(&self, difficulty: u8, max_level: u8) -> Decision<()> {
         if !wire::valid_identity(self.account.as_bytes(), self.name.as_bytes())
-            || !(1..=99).contains(&self.level)
+            || !(1..=max_level).contains(&self.level)
             || self.max_difficulty > 2
         {
             return Err(result::CHAR_NOT_FOUND);
@@ -176,8 +177,8 @@ impl Game {
         }
     }
 
-    fn eligible(&self, selected: &Selected) -> Decision<()> {
-        selected.eligible(self.difficulty)?;
+    fn eligible(&self, selected: &Selected, max_level: u8) -> Decision<()> {
+        selected.eligible(self.difficulty, max_level)?;
         let diff = self.flags ^ selected.flags;
         if diff & flags::EXPANSION != 0 {
             return Err(if self.flags & flags::EXPANSION != 0 {
@@ -214,8 +215,8 @@ impl Game {
         self.held_seats() >= usize::from(self.settings.max_players)
     }
 
-    fn visible(&self, selected: &Selected) -> bool {
-        !self.passworded() && self.eligible(selected).is_ok()
+    fn visible(&self, selected: &Selected, max_level: u8) -> bool {
+        !self.passworded() && self.eligible(selected, max_level).is_ok()
     }
 
     fn passworded(&self) -> bool {
@@ -225,7 +226,7 @@ impl Game {
         }
     }
 
-    fn authorize(&self, selected: &Selected, password: &str) -> Decision<()> {
+    fn authorize(&self, selected: &Selected, password: &str, max_level: u8) -> Decision<()> {
         let right = match &self.link {
             Some(link) => link.password_matches(password),
             None => password == self.settings.password,
@@ -233,7 +234,7 @@ impl Game {
         if !right {
             return Err(result::JOIN_WRONG_PASSWORD);
         }
-        self.eligible(selected)
+        self.eligible(selected, max_level)
     }
 
     fn details(&self) -> ms::GameDetails {
@@ -258,7 +259,7 @@ impl Game {
         self.pending.push((owner, expires));
     }
 
-    fn update(&mut self, body: GsControl) -> bool {
+    fn update(&mut self, body: GsControl, max_level: u8) -> bool {
         let GsControl::UpdateGameInfo {
             flag,
             players: Some(players),
@@ -283,7 +284,7 @@ impl Game {
             };
             if !matches!(flag, 1..=3)
                 || !wire::valid_identity(account, name)
-                || !(1..=99).contains(&charlevel)
+                || !(1..=u32::from(max_level)).contains(&charlevel)
             {
                 return false;
             }
@@ -383,6 +384,7 @@ fn load_endpoint(
 
 pub(super) struct Games {
     namespace: Namespace,
+    max_level: u8,
     store: Store,
     port: u16,
     advertised: Vec<IpAddr>,
@@ -416,6 +418,7 @@ impl Games {
     pub(super) fn with_store(store: Store, game_port: u16, namespace: Namespace) -> Self {
         Self {
             namespace,
+            max_level: VANILLA_MAX_CHARACTER_LEVEL,
             store,
             port: game_port,
             advertised: Vec::new(),
@@ -426,6 +429,15 @@ impl Games {
             loaded: false,
             link: None,
         }
+    }
+
+    pub(super) fn set_max_level(&mut self, max_level: u8) {
+        self.max_level = max_level;
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_level(&self) -> u8 {
+        self.max_level
     }
 
     /// MCP carries only the IP. Publish the backend's loopback or explicitly
@@ -612,8 +624,16 @@ impl Games {
         };
         let gameid = match &packet.body {
             GsControl::UpdateGameInfo {
-                flag, charclass, ..
-            } if *flag != 0 && *charclass > max_class => return None,
+                flag,
+                charclass,
+                charlevel,
+                ..
+            } if *flag != 0
+                && (*charclass > max_class
+                    || !(1..=u32::from(self.max_level)).contains(charlevel)) =>
+            {
+                return None;
+            }
             GsControl::UpdateGameInfo { gameid, .. }
             | GsControl::CloseGame {
                 reserved: Some(0),
@@ -651,7 +671,7 @@ impl Games {
                 ..
             } if tail.terminated
                 && *players <= MAX_REALM_SEATS as u32
-                && (1..=99).contains(charlevel)
+                && (1..=u32::from(self.max_level)).contains(charlevel)
                 && tail.items.len() == 2 =>
             {
                 self.grants
@@ -665,7 +685,7 @@ impl Games {
             _ => None,
         };
         if let Some(game) = game {
-            if !game.update(packet.body) {
+            if !game.update(packet.body, self.max_level) {
                 return;
             }
             game.last_event = packet.seqno;
@@ -733,8 +753,14 @@ impl Games {
         rotw_allowed: bool,
         quic: bool,
     ) -> Decision<u16> {
-        let (difficulty, body) =
-            create_request(self.namespace, selected, request, choice, rotw_allowed)?;
+        let (difficulty, body) = create_request(
+            self.namespace,
+            selected,
+            request,
+            choice,
+            rotw_allowed,
+            self.max_level,
+        )?;
         self.tick().map_err(|_| DOWN)?;
         if self.find(&request.game_name).is_some() {
             return Err(result::GAME_EXISTS);
@@ -856,7 +882,7 @@ impl Games {
         {
             return Err(result::LOGON_FAILED);
         }
-        game.authorize(selected, &request.password)?;
+        game.authorize(selected, &request.password, self.max_level)?;
         let owner = selected.identity();
         self.check_seat(id, &owner)?;
         let (gsid, ip) = (game.gsid, game.ip);
@@ -1051,7 +1077,7 @@ impl Games {
             let reachable = self.reachable_nodes();
             for (&id, game) in &self.games {
                 if Self::offered(game, reachable.as_ref())
-                    && game.visible(selected)
+                    && game.visible(selected, self.max_level)
                     && !game.full()
                     && request.filter == game.settings.difficulty
                     && game
@@ -1104,7 +1130,7 @@ impl Games {
         if self.tick().is_ok()
             && let Some(id) = self.find(&request.game_name)
             && Self::offered(&self.games[&id], self.reachable_nodes().as_ref())
-            && self.games[&id].visible(selected)
+            && self.games[&id].visible(selected, self.max_level)
             && (!quic
                 || self.policy.require_quic()
                 || load_endpoint(&mut self.store, &self.advertised, self.games[&id].gsid)
@@ -1139,6 +1165,7 @@ fn create_request(
     request: &mc::CreateGame,
     choice: Option<bool>,
     rotw_allowed: bool,
+    max_level: u8,
 ) -> Decision<(u8, GsControl)> {
     use d2_save::d2r::game_version;
     let difficulty = match request.difficulty {
@@ -1147,7 +1174,7 @@ fn create_request(
         difficulty::HELL => 2,
         _ => return Err(result::GAME_INVALID_NAME),
     };
-    selected.eligible(difficulty)?;
+    selected.eligible(difficulty, max_level)?;
     if choice.is_some() && !matches!(namespace, Namespace::Native34) {
         return Err(result::LOGON_FAILED);
     }
@@ -1296,7 +1323,15 @@ mod tests {
     fn create_checks_mode_difficulty_and_wire_limits() {
         let mut hero = selected();
         let mut request = create();
-        let (_, body) = create_request(Namespace::Legacy, &hero, &request, None, true).unwrap();
+        let (_, body) = create_request(
+            Namespace::Legacy,
+            &hero,
+            &request,
+            None,
+            true,
+            VANILLA_MAX_CHARACTER_LEVEL,
+        )
+        .unwrap();
         let bytes = encode_gs_control(&ControlPacket {
             packet_type: CREATE,
             seqno: 42,
@@ -1312,28 +1347,92 @@ mod tests {
         assert_eq!(game.difficulty, 1);
         assert_eq!(game.description, b"Caf\xe9");
         hero.flags |= flags::DEAD;
-        assert!(create_request(Namespace::Legacy, &hero, &request, None, true).is_ok());
+        assert!(
+            create_request(
+                Namespace::Legacy,
+                &hero,
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .is_ok()
+        );
         hero.flags |= flags::HARDCORE;
         assert_eq!(
-            create_request(Namespace::Legacy, &hero, &request, None, true),
+            create_request(
+                Namespace::Legacy,
+                &hero,
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            ),
             Err(result::DEAD_HARDCORE)
         );
         request.difficulty = difficulty::HELL;
         assert_eq!(
-            create_request(Namespace::Legacy, &selected(), &request, None, true),
+            create_request(
+                Namespace::Legacy,
+                &selected(),
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            ),
             Err(result::JOIN_HELL)
         );
         request.difficulty = 0x3000;
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
+        assert!(
+            create_request(
+                Namespace::Legacy,
+                &selected(),
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .is_err()
+        );
         request = create();
         request.max_players = 9;
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
+        assert!(
+            create_request(
+                Namespace::Legacy,
+                &selected(),
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .is_err()
+        );
         request.max_players = 1;
         request.password = "a".repeat(17);
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
+        assert!(
+            create_request(
+                Namespace::Legacy,
+                &selected(),
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .is_err()
+        );
         request.password.clear();
         request.game_name = "bad\0name".into();
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
+        assert!(
+            create_request(
+                Namespace::Legacy,
+                &selected(),
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1343,7 +1442,15 @@ mod tests {
         request.password = "Secret".into();
         let mut expected = vec![b"Round".to_vec(), b"Secret".to_vec(), b"Caf\xe9".to_vec()];
         for namespace in [Namespace::Legacy, Namespace::Native34] {
-            let (_, body) = create_request(namespace, &hero, &request, None, true).unwrap();
+            let (_, body) = create_request(
+                namespace,
+                &hero,
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .unwrap();
             let frame = encode_gs_control(&ControlPacket {
                 packet_type: CREATE,
                 seqno: 42,
@@ -1371,11 +1478,26 @@ mod tests {
         // Without ROTW_DLC, RotW (edition 3) game creation is refused, while Classic (1)
         // and Expansion (2) remain allowed on the native realm.
         assert_eq!(
-            create_request(Namespace::Native34, &hero, &request, None, false),
+            create_request(
+                Namespace::Native34,
+                &hero,
+                &request,
+                None,
+                false,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            ),
             Err(result::LOGON_FAILED)
         );
         hero.edition = d2_save::d2r::game_version::EXPANSION;
-        let (_, body) = create_request(Namespace::Native34, &hero, &request, None, false).unwrap();
+        let (_, body) = create_request(
+            Namespace::Native34,
+            &hero,
+            &request,
+            None,
+            false,
+            VANILLA_MAX_CHARACTER_LEVEL,
+        )
+        .unwrap();
         let GsControl::CreateGameReq { tail, .. } = body else {
             panic!()
         };
@@ -1383,8 +1505,26 @@ mod tests {
 
         hero.flags &= !flags::EXPANSION;
         hero.edition = d2_save::d2r::game_version::CLASSIC;
-        assert!(create_request(Namespace::Legacy, &hero, &request, None, true).is_ok());
-        let (_, body) = create_request(Namespace::Native34, &hero, &request, None, false).unwrap();
+        assert!(
+            create_request(
+                Namespace::Legacy,
+                &hero,
+                &request,
+                None,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
+            .is_ok()
+        );
+        let (_, body) = create_request(
+            Namespace::Native34,
+            &hero,
+            &request,
+            None,
+            false,
+            VANILLA_MAX_CHARACTER_LEVEL,
+        )
+        .unwrap();
         let GsControl::CreateGameReq {
             expansion, tail, ..
         } = body
@@ -1400,10 +1540,27 @@ mod tests {
         let mut hero = selected();
         let mut request = create();
         for choice in [Some(false), Some(true)] {
-            assert!(create_request(Namespace::Legacy, &hero, &request, choice, true).is_err());
+            assert!(
+                create_request(
+                    Namespace::Legacy,
+                    &hero,
+                    &request,
+                    choice,
+                    true,
+                    VANILLA_MAX_CHARACTER_LEVEL,
+                )
+                .is_err()
+            );
         }
         let native = |hero: &Selected, request: &mc::CreateGame, choice| {
-            create_request(Namespace::Native34, hero, request, choice, true)
+            create_request(
+                Namespace::Native34,
+                hero,
+                request,
+                choice,
+                true,
+                VANILLA_MAX_CHARACTER_LEVEL,
+            )
         };
         assert!(native(&hero, &request, Some(true)).is_err());
         hero.terror = Some([true, false, true]);
@@ -1482,28 +1639,40 @@ mod tests {
         settings.password = "RoundPass".into();
         let game = Game::new(1, Ipv4Addr::LOCALHOST, &selected(), &settings, 1);
         let mut other = selected();
-        assert!(!game.visible(&other));
+        assert!(!game.visible(&other, VANILLA_MAX_CHARACTER_LEVEL));
         assert_eq!(
-            game.authorize(&other, "roundpass"),
+            game.authorize(&other, "roundpass", VANILLA_MAX_CHARACTER_LEVEL),
             Err(result::JOIN_WRONG_PASSWORD)
         );
-        assert_eq!(game.authorize(&other, "RoundPass"), Ok(()));
+        assert_eq!(
+            game.authorize(&other, "RoundPass", VANILLA_MAX_CHARACTER_LEVEL),
+            Ok(())
+        );
         for (toggle, failure) in [
             (flags::LADDER, result::JOIN_LADDER_MISMATCH),
             (flags::HARDCORE, result::JOIN_WRONG_TYPE),
             (flags::EXPANSION, result::JOIN_CLASSIC_TO_EXPANSION),
         ] {
             other.flags = selected().flags ^ toggle;
-            assert_eq!(game.authorize(&other, "RoundPass"), Err(failure));
+            assert_eq!(
+                game.authorize(&other, "RoundPass", VANILLA_MAX_CHARACTER_LEVEL),
+                Err(failure)
+            );
         }
         other = selected();
         other.max_difficulty = 0;
-        assert_eq!(game.eligible(&other), Err(result::JOIN_NIGHTMARE));
+        assert_eq!(
+            game.eligible(&other, VANILLA_MAX_CHARACTER_LEVEL),
+            Err(result::JOIN_NIGHTMARE)
+        );
         other.max_difficulty = 1;
         other.level += 5;
-        assert!(game.eligible(&other).is_ok());
+        assert!(game.eligible(&other, VANILLA_MAX_CHARACTER_LEVEL).is_ok());
         other.level += 1;
-        assert_eq!(game.eligible(&other), Err(result::JOIN_LEVEL));
+        assert_eq!(
+            game.eligible(&other, VANILLA_MAX_CHARACTER_LEVEL),
+            Err(result::JOIN_LEVEL)
+        );
     }
 
     #[test]
@@ -1549,6 +1718,87 @@ mod tests {
         assert_eq!(games.games[&id].details().players, ["Hero"]);
         games.event(&member(5, Membership::Leave, 0, 50));
         assert!(games.games[&id].details().players.is_empty());
+    }
+
+    #[test]
+    fn extended_max_level_admits_create_join_membership_and_recovered_leaves() {
+        use crate::realm::gateway::characters::max_level_for_save_version;
+        use d2_save::d2r::{DEFAULT_VERSION, EXTENDED_VERSION};
+        use d2_tables::profile::{EXTENDED_MAX_CHARACTER_LEVEL, VANILLA_MAX_CHARACTER_LEVEL};
+
+        let vanilla = max_level_for_save_version(DEFAULT_VERSION);
+        let extended = max_level_for_save_version(EXTENDED_VERSION);
+        assert_eq!(
+            (vanilla, extended),
+            (VANILLA_MAX_CHARACTER_LEVEL, EXTENDED_MAX_CHARACTER_LEVEL)
+        );
+
+        let mut creator = selected();
+        creator.level = 120;
+        let mut settings = create();
+        settings.max_players = 2;
+        settings.level_difference = 60;
+
+        assert_eq!(
+            create_request(Namespace::Native34, &creator, &settings, None, true, vanilla),
+            Err(result::CHAR_NOT_FOUND)
+        );
+        assert!(
+            create_request(Namespace::Native34, &creator, &settings, None, true, extended).is_ok()
+        );
+        let mut over_cap = creator.clone();
+        over_cap.level = extended + 1;
+        assert_eq!(
+            create_request(Namespace::Native34, &over_cap, &settings, None, true, extended),
+            Err(result::CHAR_NOT_FOUND)
+        );
+
+        let game = Game::new(1, Ipv4Addr::LOCALHOST, &creator, &settings, 1);
+        let mut joiner = selected();
+        joiner.account = "Guest".into();
+        joiner.name = "Sidekick".into();
+        joiner.level = 60;
+        assert!(game.visible(&creator, extended));
+        assert!(!game.visible(&creator, vanilla));
+        assert!(game.eligible(&joiner, extended).is_ok());
+        joiner.level = 59;
+        assert_eq!(game.eligible(&joiner, extended), Err(result::JOIN_LEVEL));
+
+        let mut games =
+            Games::for_namespace("127.0.0.1:1".parse().unwrap(), host().game_port, Namespace::Native34);
+        games.set_max_level(extended);
+        let id = 14;
+        games.games.insert(id, game);
+        games
+            .grants
+            .insert("hero".into(), Grant::parse(b"1:14:Example:Hero").unwrap());
+        let event = |seq, kind, players, level| {
+            wire::encode_game_info(seq, id, kind, players, &creator.name, &creator.account, level, 1)
+        };
+        games.event(&event(1, Membership::Enter, 1, 120));
+        let details = games.games[&id].details();
+        assert_eq!(details.players, ["Hero"]);
+        assert_eq!((details.level, details.levels[0]), (120, 120));
+        games.event(&event(2, Membership::Present, 1, u32::from(extended) + 1));
+        assert_eq!(games.games[&id].details().levels[0], 120);
+        games.event(&event(3, Membership::Present, 1, u32::from(extended)));
+        assert_eq!(games.games[&id].details().levels[0], extended);
+        games.event(&event(4, Membership::Leave, 0, u32::from(extended) + 1));
+        assert_eq!(games.games[&id].details().players, ["Hero"]);
+        assert!(!games.grants["hero"].released);
+        games.event(&event(5, Membership::Leave, 0, 120));
+        assert!(games.games[&id].details().players.is_empty());
+        assert!(games.grants["hero"].released);
+
+        // Recovered grant without an in-memory game also retires on level 120 LEAVE.
+        games.games.clear();
+        games
+            .grants
+            .insert("hero".into(), Grant::parse(b"1:14:Example:Hero").unwrap());
+        games.event(&event(6, Membership::Leave, 0, u32::from(extended) + 1));
+        assert!(!games.grants["hero"].released);
+        games.event(&event(7, Membership::Leave, 0, 120));
+        assert!(games.grants["hero"].released);
     }
 
     #[test]
