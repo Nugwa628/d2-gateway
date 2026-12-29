@@ -51,7 +51,10 @@ use crate::{
     },
     realm::{
         RealmIdentity,
-        gateway::{bncs::VerifiedIdentity, lock_games},
+        gateway::{
+            bncs::{Principal, VerifiedIdentity},
+            lock_games,
+        },
         link::{LinkHub, LobbyEvent, OnlineNode},
     },
 };
@@ -1072,7 +1075,13 @@ impl Games {
         let owner = selected.identity();
         self.check_link_seat(handle, &owner)?;
         // A ticket names the verified Battle.net identity of this very connection.
-        let identity = seat.identity.ok_or(result::LOGON_FAILED)?;
+        let identity = match &seat.principal {
+            Principal::Owner(identity) => *identity,
+            // A 1.14d player never gets a seat without signed limits.
+            Principal::Unverified | Principal::ClassicOwner { .. } | Principal::Device(_) => {
+                return Err(result::LOGON_FAILED);
+            }
+        };
         let key_id = hub.active_signing_key().ok_or(DOWN)?;
         let node = hub.online_node(&link.node_id).ok_or(DOWN)?;
         if !node.acked_key_ids.contains(&key_id) {
@@ -1350,8 +1359,8 @@ fn refusal(reply: &[u8]) -> Option<u32> {
 
 /// What a join needs from the connection that asks, besides the character.
 pub(in crate::realm::gateway) struct Seat {
-    /// The Battle.net identity verified on this connection.
-    pub identity: Option<VerifiedIdentity>,
+    /// Who signed in on this connection.
+    pub principal: Principal,
     /// The connection's id: a retry on the same connection supersedes its own unclaimed offer.
     pub conn: Option<u64>,
     /// Client's observed QUIC UDP socket address when known, for D7 hole-punch coordination.

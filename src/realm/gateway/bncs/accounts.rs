@@ -8,7 +8,10 @@ use d2_bnet::{
 use subtle::ConstantTimeEq;
 
 use super::Tokens;
-use crate::realm::store::{BulkReply, Store, read_bulk, read_count};
+use crate::{
+    native::link_pg::tx::classic::INVITED_MARKER,
+    realm::store::{BulkReply, Store, read_bulk, read_count},
+};
 
 // An existing character index without a local verifier is not an invitation to
 // claim those saves. Check it in the same transaction as the first registration.
@@ -73,16 +76,26 @@ pub(super) fn logon(
     let Ok(account) = canonical(&request.account) else {
         return Ok(Err(logon::NO_ACCOUNT));
     };
-    let verifier: Option<[u8; 20]> = store.command(
+    let verifier: Option<Result<[u8; 20], u32>> = store.command(
         &[b"GET", key(&account).as_bytes()],
         |reader| match read_bulk(reader, 20)? {
             BulkReply::Nil => Ok(None),
-            BulkReply::Bytes(bytes) => Ok(Some(bytes.try_into().map_err(|_| bad_verifier())?)),
+            // An invited account has no password: only its device key signs in.
+            BulkReply::Bytes(bytes) if bytes == INVITED_MARKER => {
+                Ok(Some(Err(logon::WRONG_PASSWORD)))
+            }
+            BulkReply::Bytes(bytes) => {
+                Ok(Some(Ok(bytes.try_into().map_err(|_| bad_verifier())?)))
+            }
             BulkReply::Oversized => Err(bad_verifier()),
         },
     )?;
     let Some(verifier) = verifier else {
         return Ok(Err(logon::NO_ACCOUNT));
+    };
+    let verifier = match verifier {
+        Ok(verifier) => verifier,
+        Err(status) => return Ok(Err(status)),
     };
     let expected = hash::password_proof(tokens.client, tokens.server, &verifier);
     if bool::from(expected.ct_eq(&request.password_proof)) {

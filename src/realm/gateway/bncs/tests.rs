@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use super::*;
 
+mod device;
 mod identity;
 
 const REALM: &str = "Local D2";
@@ -317,7 +318,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         seat,
         outbox,
         channel_epoch,
-        identity: None,
+        principal: Principal::Unverified,
     };
     let Server::NewsInfo(news) = peer.one(bc::NewsInfo::default()) else {
         panic!()
@@ -343,7 +344,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         let startup = reply.startup(include_name).unwrap();
         let lobby = peer.tickets.consume(&startup, None).unwrap();
         assert_eq!(&*lobby.account, "local");
-        assert_eq!(peer.tickets.consume(&startup, None), None);
+        assert!(peer.tickets.consume(&startup, None).is_none());
         assert_eq!(
             peer.realm(server, REALM).mcp_status,
             bs::realm_logon::UNAVAILABLE
@@ -409,7 +410,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         seat,
         outbox,
         channel_epoch,
-        identity: None,
+        principal: Principal::Unverified,
     };
     let host = GsRecord {
         ip: [127, 0, 0, 1],
@@ -622,7 +623,7 @@ mod quic {
             seat,
             outbox,
             channel_epoch,
-            identity: None,
+            principal: Principal::Unverified,
         };
         let line = || bc::ChatCommand {
             text: "hello".into(),
@@ -649,7 +650,7 @@ mod quic {
             seat,
             outbox,
             channel_epoch,
-            identity: None,
+            principal: Principal::Unverified,
         };
         assert_eq!(other.send(line()).unwrap().len(), 1);
     }
@@ -664,8 +665,8 @@ mod quic {
         assert_eq!(peer.register("local", VERIFIER), bs::account_create::OK);
         assert_eq!(peer.logon("local", server, &VERIFIER), bs::logon::OK);
         let startup = peer.realm(server, REALM).startup(true).unwrap();
-        assert_eq!(peer.tickets.consume(&startup, None), None);
-        assert_eq!(peer.tickets.consume(&startup, Some(ConnId::next())), None);
+        assert!(peer.tickets.consume(&startup, None).is_none());
+        assert!(peer.tickets.consume(&startup, Some(ConnId::next())).is_none());
         let lobby = peer.tickets.consume(&startup, Some(conn)).unwrap();
         assert_eq!(&*lobby.account, "local");
     }

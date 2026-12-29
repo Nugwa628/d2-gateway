@@ -36,6 +36,8 @@ pub(super) struct Limits {
     login_addr: Bucket<AddrKey>,
     login_conn: Bucket<ConnKey>,
     login_account: Bucket<AccountKey>,
+    // By device key: charged only after its signature was good, because the key is public.
+    device: Bucket<[u8; 32]>,
     register_addr: Bucket<AddrKey>,
     register_conn: Bucket<ConnKey>,
     create_game: Bucket<AccountKey>,
@@ -66,6 +68,7 @@ impl Default for Limits {
             login_addr: Bucket::new(RATE_LOGIN_PER_ADDR),
             login_conn: Bucket::new(RATE_LOGIN_PER_CONN),
             login_account: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
+            device: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
             register_addr: Bucket::new(RATE_REGISTER_PER_ADDR),
             register_conn: Bucket::new(RATE_REGISTER_PER_ADDR),
             create_game: Bucket::new(RATE_CREATE_GAME_PER_ACCOUNT),
@@ -86,6 +89,18 @@ impl Limits {
         let by_conn = self.login_conn.admit(ConnKey(conn));
         let by_account = self.login_account.admit(AccountKey::new(account));
         by_conn && by_account
+    }
+
+    /// One Redeem, Login or LinkClaim. Every one counts against the address: a connection may try many codes.
+    pub(super) fn device_try(&self, origin: &Origin) -> bool {
+        // Charge both buckets, as `login` does.
+        let by_addr = self.login_addr(origin.peer);
+        let by_conn = self.login_conn.admit(ConnKey(origin.conn));
+        by_addr && by_conn
+    }
+
+    pub(super) fn device_key(&self, key: &[u8; 32]) -> bool {
+        self.device.admit(*key)
     }
 
     pub(super) fn register_addr(&self, peer: IpAddr) -> bool {
@@ -125,6 +140,8 @@ mod tests {
             ("bncs.rs", include_str!("bncs.rs")),
             ("enroll.rs", include_str!("bncs/enroll.rs")),
             ("tickets.rs", include_str!("bncs/tickets.rs")),
+            ("device.rs", include_str!("bncs/device.rs")),
+            ("principal.rs", include_str!("bncs/principal.rs")),
             ("chat.rs", include_str!("chat.rs")),
             ("mcp.rs", include_str!("mcp.rs")),
             ("games.rs", include_str!("games.rs")),

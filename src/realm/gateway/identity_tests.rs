@@ -36,10 +36,15 @@ struct Gateway {
 
 impl Gateway {
     fn start(policy: TransportPolicy) -> Self {
+        Self::start_with(policy, None)
+    }
+
+    fn start_with(policy: TransportPolicy, classic: Option<super::bncs::ClassicPolicy>) -> Self {
         let service = crate::native::test_service();
         let config = Config {
             characters: None,
             rotw_enabled: true,
+            classic,
             policy,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -237,6 +242,227 @@ mod quic {
         assert_eq!(gateway.binding("piped1"), None);
     }
 
+    /// Everything an old client can see of `0xE8`: nothing.
+    #[test]
+    fn without_the_switch_a_device_message_is_ignored_or_ends_the_connection_unanswered() {
+        let gateway = Gateway::start(TransportPolicy::QuicOnly);
+        // Good and malformed bodies alike.
+        let bodies: [&[u8]; 4] = [
+            &[1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0],
+            &[1, 5],
+            &[],
+            &[9; 40],
+        ];
+        let raw = |body: &[u8]| bc::BncsClient::Other {
+            id: 0xE8,
+            body: body.to_vec(),
+        };
+        for body in bodies {
+            let mut early = connect(&gateway);
+            early.send(raw(body)).unwrap();
+            assert!(early.ping().is_err(), "closed before a login");
+        }
+        let (mut bncs, nonce) = challenged(&gateway, "today1");
+        let proof = fake::present(&nonce, exporter(&bncs), USER, 5);
+        bncs.send(bc::BncsClient::RealmIdentityProof(proof))
+            .unwrap();
+        assert_eq!(verdict(&mut bncs), RealmIdentityResult::Ok);
+        for body in bodies {
+            bncs.send(raw(body)).unwrap();
+        }
+        bncs.ping().unwrap();
+        assert!(bncs.take_unsolicited().is_empty());
+        bncs.logon_realm(REALM).unwrap();
+    }
+
+    mod classic {
+        use super::*;
+        use crate::native::link_pg::tx::classic::{InviteSpec, invite_code_hash};
+        use d2_bnet::{
+            device_auth::{
+                DEVICE_AUTH_ID, DeviceRefusal, DeviceReply, DeviceRequest, SignedInAs, TypedCode,
+            },
+            session::RealmTicket,
+        };
+        use d2_tickets::{DeviceKey, ProofBinding};
+
+        struct Phone {
+            bncs: BncsSession,
+            nonce: [u8; 32],
+        }
+
+        fn ask(bncs: &mut BncsSession, request: DeviceRequest) -> DeviceReply {
+            let BncsServer::DeviceAuth(reply) = bncs
+                .request("device", request.into(), DEVICE_AUTH_ID)
+                .unwrap()
+            else {
+                panic!("expected 0xE8")
+            };
+            reply
+        }
+
+        fn phone(gateway: &Gateway) -> Phone {
+            let mut bncs = connect(gateway);
+            let request = DeviceRequest::Announce {
+                forms: 1,
+                mod_channels: 1,
+            };
+            let DeviceReply::Announced { nonce, .. } = ask(&mut bncs, request) else {
+                panic!("expected the nonce")
+            };
+            Phone { bncs, nonce }
+        }
+
+        impl Phone {
+            fn signed(&mut self, request: DeviceRequest, key: &DeviceKey) -> DeviceReply {
+                let binding = ProofBinding {
+                    exporter: exporter(&self.bncs),
+                    nonce: self.nonce,
+                };
+                let request = request
+                    .signed(|part| key.sign_login(&binding, part))
+                    .unwrap();
+                ask(&mut self.bncs, request)
+            }
+
+            fn realm(&mut self) -> McpSession {
+                let client_token = self.bncs.client_token();
+                let server = self.bncs.server_info().server_token;
+                let request = bc::LogonRealmEx {
+                    client_token,
+                    realm_password_hash: d2_bnet::hash::realm_password_proof(client_token, server),
+                    realm_title: REALM.into(),
+                };
+                let BncsServer::LogonRealmEx(reply) = self
+                    .bncs
+                    .request("realm logon", request.into(), 0x3E)
+                    .unwrap()
+                else {
+                    panic!("expected the realm ticket")
+                };
+                let ticket = reply.ticket.clone().unwrap();
+                let ticket = RealmTicket {
+                    address: SocketAddr::from((ticket.ip_address.addr(), ticket.port.0)),
+                    startup: reply.startup(true).unwrap(),
+                    unique_name: ticket.unique_name,
+                };
+                McpSession::connect_via(&self.bncs, &ticket).unwrap()
+            }
+        }
+
+        fn ends(bncs: &mut BncsSession) -> bool {
+            // An idle connection learns of it without asking for anything.
+            matches!(
+                bncs.wait_for("the end", 0x7F, Duration::from_secs(3)),
+                Err(error) if !matches!(error, RealmError::Timeout { .. })
+            )
+        }
+
+        #[test]
+        fn an_invited_phone_reaches_the_lobby() {
+            let gateway = Gateway::start_with(TransportPolicy::QuicOnly, Some(Default::default()));
+            let code = [7; 10];
+            let spec = InviteSpec {
+                code_hash: invite_code_hash(&code),
+                issuer: "operator".into(),
+                note: None,
+                ttl: Duration::from_secs(3600),
+                for_account: None,
+            };
+            gateway.link.with(|link| link.invite_create(&spec)).unwrap();
+            let key = DeviceKey::from_seed(&[1; 32]);
+            let mut first = phone(&gateway);
+            let request = DeviceRequest::Redeem {
+                code: TypedCode(code),
+                account: "guest1".into(),
+                device_key: key.public(),
+                label: "Pocket".into(),
+                signature: [0; 64],
+            };
+            assert_eq!(
+                first.signed(request, &key),
+                DeviceReply::SignedIn {
+                    principal: SignedInAs::InvitedClassic,
+                    account: "guest1".into()
+                }
+            );
+            let mut mcp = first.realm();
+            assert!(mcp.char_list2(8).unwrap().is_empty());
+        }
+
+        #[test]
+        fn the_owners_login_ends_the_idle_connections_of_a_linked_phone() {
+            let gateway = Gateway::start_with(TransportPolicy::QuicOnly, Some(Default::default()));
+            let owner = |link_start: bool| {
+                let mut bncs = connect(&gateway);
+                if link_start {
+                    bncs.create_account("owner1", "fixture-secret").unwrap();
+                }
+                bncs.logon("owner1", "fixture-secret").unwrap();
+                let BncsServer::RealmIdentityProof(bs::RealmIdentityProof::Challenge { challenge }) =
+                    bncs.wait_for("challenge", bs::REALM_IDENTITY_PROOF_ID, TIMEOUT)
+                        .unwrap()
+                else {
+                    panic!("expected the 0xE6 challenge")
+                };
+                let proof = fake::present(&challenge, exporter(&bncs), USER, 5);
+                bncs.send(bc::BncsClient::RealmIdentityProof(proof))
+                    .unwrap();
+                assert_eq!(verdict(&mut bncs), RealmIdentityResult::Ok);
+                bncs
+            };
+            let mut pc = owner(true);
+            let DeviceReply::LinkCode { code, .. } = ask(&mut pc, DeviceRequest::LinkStart) else {
+                panic!("expected a code")
+            };
+            let key = DeviceKey::from_seed(&[1; 32]);
+            let mut first = phone(&gateway);
+            let claim = DeviceRequest::LinkClaim {
+                code,
+                device_key: key.public(),
+                label: "Pocket".into(),
+                signature: [0; 64],
+            };
+            assert!(matches!(
+                first.signed(claim, &key),
+                DeviceReply::Refused {
+                    reason: DeviceRefusal::AccountInUse,
+                    ..
+                }
+            ));
+            drop((pc, first));
+
+            // The gateway notices the closed connections by itself; until then the account is in use.
+            let mut second = loop {
+                let mut second = phone(&gateway);
+                let login = DeviceRequest::Login {
+                    device_key: key.public(),
+                    signature: [0; 64],
+                };
+                match second.signed(login, &key) {
+                    DeviceReply::SignedIn { .. } => break second,
+                    DeviceReply::Refused {
+                        reason: DeviceRefusal::AccountInUse,
+                        ..
+                    } => thread::sleep(Duration::from_millis(200)),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let mut mcp = second.realm();
+            assert!(mcp.char_list2(8).unwrap().is_empty());
+            // The owner comes back: no hero is in a game, so the phone's sessions end.
+            let mut pc = owner(false);
+            assert!(ends(&mut second.bncs));
+            assert!(mcp.char_list2(8).is_err());
+            let device = d2_tickets::device_ref(&key.public());
+            assert_eq!(
+                ask(&mut pc, DeviceRequest::RevokeDevice { device }),
+                DeviceReply::DeviceRevoked { device }
+            );
+            pc.logon_realm(REALM).unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "requires a disposable local D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
     fn migrated_redb_account_and_extended_character_serve_over_in_process_link_gateway() {
@@ -299,6 +525,7 @@ mod quic {
         let p1_config = Config {
             characters: Some(p1_provider.clone()),
             rotw_enabled: true,
+            classic: None,
             policy: TransportPolicy::QuicOnly,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -432,6 +659,7 @@ mod quic {
         let p2_config = Config {
             characters: Some(p1_provider),
             rotw_enabled: true,
+            classic: None,
             policy: TransportPolicy::QuicOnly,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -917,6 +1145,7 @@ mod quic {
         let gw_config = Config {
             characters: None,
             rotw_enabled: true,
+            classic: None,
             policy: TransportPolicy::QuicOnly,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),

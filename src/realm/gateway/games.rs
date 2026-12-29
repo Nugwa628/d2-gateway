@@ -392,6 +392,9 @@ pub(super) struct Games {
     policy: TransportPolicy,
     games: BTreeMap<u16, Game>,
     grants: BTreeMap<String, Grant>,
+    /// Seats that a test puts into a game.
+    #[cfg(test)]
+    pub(super) seated: Vec<RealmIdentity>,
     loaded: bool,
     link: Option<LinkState>,
 }
@@ -426,6 +429,8 @@ impl Games {
             policy: TransportPolicy::Tcp,
             games: BTreeMap::new(),
             grants: BTreeMap::new(),
+            #[cfg(test)]
+            seated: Vec::new(),
             loaded: false,
             link: None,
         }
@@ -578,7 +583,8 @@ impl Games {
     // A grant can survive a gateway restart without a corresponding lobby game.
     // Local seats also count independently, including an unanswered JOIN.
     fn owners(&self) -> impl Iterator<Item = &RealmIdentity> {
-        self.grants
+        let owners = self
+            .grants
             .values()
             .map(|grant| &grant.owner)
             .chain(self.games.values().flat_map(|game| {
@@ -588,7 +594,10 @@ impl Games {
                     .chain(game.pending.iter().map(|(owner, _)| owner))
                     .chain(game.link.iter().flat_map(LinkGame::attempt_owners))
             }))
-            .chain(self.link_creating())
+            .chain(self.link_creating());
+        #[cfg(test)]
+        let owners = owners.chain(&self.seated);
+        owners
     }
 
     // Called with the registry still locked after a successful periodic tick.

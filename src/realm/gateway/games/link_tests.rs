@@ -26,7 +26,7 @@ use crate::{
     },
     realm::{
         VOUCH_LIFETIME,
-        gateway::bncs::VerifiedIdentity,
+        gateway::bncs::{Principal, VerifiedIdentity},
         link::{
             Flow, Outbound, empty_manifest_digest,
             testkit::{
@@ -84,7 +84,7 @@ fn identity() -> VerifiedIdentity {
 
 fn seat(conn: u64) -> Seat {
     Seat {
-        identity: Some(identity()),
+        principal: Principal::Owner(identity()),
         conn: Some(conn),
         peer_addr: None,
         alt_peer_addr: None,
@@ -575,7 +575,7 @@ fn a_passworded_create_stores_its_digest_opens_on_the_nodes_word_and_joins_by_di
     seed_character(&w.rig, "bob", "Nova");
     w.rig.link(|l| l.bind("bob", [0xbb; 32])).unwrap();
     let rival_seat = Seat {
-        identity: Some(VerifiedIdentity {
+        principal: Principal::Owner(VerifiedIdentity {
             user_hash: [0xbb; 32],
             entitlements: 7,
         }),
@@ -1187,7 +1187,7 @@ fn tickets_are_refused_without_an_identity_an_acknowledged_key_or_a_live_node() 
     let w = world();
     assert_eq!(w.create("Arena", "").result, result::OK);
     let anonymous = Seat {
-        identity: None,
+        principal: Principal::Unverified,
         conn: Some(7),
         peer_addr: None,
         alt_peer_addr: None,
@@ -1322,7 +1322,7 @@ fn a_failed_same_connection_retry_clears_its_superseded_predecessor_reservation(
     seed_character(&w.rig, "bob", "Rival");
     w.rig.link(|l| l.bind("bob", [0xbb; 32])).unwrap();
     let rival_seat = Seat {
-        identity: Some(VerifiedIdentity {
+        principal: Principal::Owner(VerifiedIdentity {
             user_hash: [0xbb; 32],
             entitlements: 7,
         }),
@@ -1806,7 +1806,7 @@ fn linked_gateway_offers_remote_public_dual_stack_node_and_excludes_unallowed_pr
     seed_character(&rig, "bob", "Nova");
     rig.link(|l| l.bind("bob", [0xbb; 32])).unwrap();
     let bob_seat = Seat {
-        identity: Some(VerifiedIdentity {
+        principal: Principal::Owner(VerifiedIdentity {
             user_hash: [0xbb; 32],
             entitlements: 7,
         }),
@@ -2514,7 +2514,7 @@ fn join_emits_punch_hint_for_community_and_reflexive_ipv4_nodes_only() {
 
     let games = Arc::new(Mutex::new(linked_games(&rig)));
     let mk_seat = |user_byte: u8, conn: u64, peer_addr: Option<SocketAddr>| Seat {
-        identity: Some(VerifiedIdentity {
+        principal: Principal::Owner(VerifiedIdentity {
             user_hash: [user_byte; 32],
             entitlements: 7,
         }),
@@ -2791,7 +2791,7 @@ fn join_punch_and_candidate_priority_cover_official_ipv6_dual_stack_community_an
     let games = Arc::new(Mutex::new(g));
 
     let mk_seat = |user_byte: u8, conn: u64, peer_addr: Option<SocketAddr>| Seat {
-        identity: Some(VerifiedIdentity {
+        principal: Principal::Owner(VerifiedIdentity {
             user_hash: [user_byte; 32],
             entitlements: 7,
         }),
@@ -3047,7 +3047,7 @@ fn refresh_observed_addr_updates_online_node_heartbeat_ack_and_join_candidate_pr
             true,
             true,
             &Seat {
-                identity: Some(identity()),
+                principal: Principal::Owner(identity()),
                 conn: Some(200),
                 peer_addr: Some(client_v6),
                 alt_peer_addr: None,
@@ -3149,7 +3149,7 @@ fn cross_family_alt_peer_addr_matrix_selects_matching_family_and_preserves_direc
                    conn: u64,
                    peer_addr: Option<SocketAddr>,
                    alt_peer_addr: Option<SocketAddr>| Seat {
-        identity: Some(VerifiedIdentity {
+        principal: Principal::Owner(VerifiedIdentity {
             user_hash: [user_byte; 32],
             entitlements: 7,
         }),

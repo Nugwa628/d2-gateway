@@ -30,17 +30,23 @@ use crate::{
 };
 
 mod accounts;
+mod device;
 pub(super) mod enroll;
 mod identity;
+mod principal;
 #[cfg(test)]
 mod tests;
 mod tickets;
 
+pub(crate) use device::ClassicRealm;
+use device::{Admission, Announced, Takeover, admit_owner, take_over};
 pub(super) use enroll::EnrollContext;
 #[cfg(test)]
 pub(super) use identity::fake;
 use identity::{IDENTITY_TIMEOUT, PendingIdentity};
 pub(super) use identity::{IdentityGate, IdentityVerifier, VerifiedIdentity};
+pub(crate) use principal::ClassicPolicy;
+pub(super) use principal::{DeviceSession, Principal, SessionGate};
 pub(super) use tickets::Tickets;
 
 const CHANNEL: &str = "Diablo II USA-1";
@@ -69,6 +75,14 @@ enum Phase<'a> {
         account: Arc<str>,
         pending: PendingIdentity<'a>,
         deadline: Instant,
+        /// Whether `account` holds the realm's claim. Without it only devices do.
+        claimed: bool,
+    },
+    /// Identity proven while a device of the account is in a game.
+    Managing {
+        tokens: Tokens,
+        account: Arc<str>,
+        identity: VerifiedIdentity,
     },
     SignedIn {
         tokens: Tokens,
@@ -78,7 +92,7 @@ enum Phase<'a> {
         chat: Option<bs::EnterChat>,
         outbox: Receiver<chat::OutboxMessage>,
         channel_epoch: Arc<AtomicU64>,
-        identity: Option<VerifiedIdentity>,
+        principal: Principal,
     },
     /// The connection is closing; nothing more is accepted.
     Closed,
@@ -124,6 +138,10 @@ pub(super) struct Session<'a> {
     // Set when the realm requires a verified Battle.net identity after the password.
     identity: Option<IdentityGate<'a>>,
     enroll: Option<&'a EnrollContext>,
+    // Set when the realm takes 1.14d clients.
+    classic: Option<&'a ClassicRealm>,
+    announced: Option<Announced>,
+    login_tried: bool,
 }
 
 impl<'a> Session<'a> {
@@ -143,6 +161,9 @@ impl<'a> Session<'a> {
             verdicts: AddrVerdicts::default(),
             identity: None,
             enroll: None,
+            classic: None,
+            announced: None,
+            login_tried: false,
         }
     }
 
@@ -260,6 +281,9 @@ impl<'a> Session<'a> {
         realm: &str,
         mcp: SocketAddrV4,
     ) -> io::Result<Step> {
+        if self.ended() {
+            self.phase = Phase::Closed;
+        }
         match (&self.phase, &message) {
             (Phase::Closed, _) => Err(invalid_request()),
             (Phase::AwaitingIdentity { .. }, Client::EnrollCommunityNode(_)) => {
@@ -268,7 +292,8 @@ impl<'a> Session<'a> {
                 }
                 Ok(Step::replies(vec![enroll::identity_required().into()]))
             }
-            (Phase::AwaitingIdentity { .. }, _) => self.answer_identity(message),
+            (Phase::AwaitingIdentity { .. }, _) => self.answer_identity(message, tickets, games),
+            (Phase::Managing { .. }, _) => self.managing(message, tickets, games, realm, mcp),
             (Phase::SignedIn { .. }, Client::RealmIdentityProof(_)) => {
                 // A connection that had to prove its identity may not do so twice.
                 if self.identity.is_some() {
@@ -281,10 +306,29 @@ impl<'a> Session<'a> {
                     .into(),
                 ]))
             }
-            _ => self
-                .dispatch(message, store, tickets, games, realm, mcp)
-                .map(Step::replies),
+            _ => match (self.classic, message) {
+                (Some(classic), Client::DeviceAuth(request)) => {
+                    self.device_request(classic, request, tickets, games)
+                }
+                (_, message) => self
+                    .dispatch(message, store, tickets, games, realm, mcp)
+                    .map(Step::replies),
+            },
         }
+    }
+
+    /// The account's session begins: chat, realm logons and everything after them.
+    fn open(&mut self, tokens: Tokens, account: Arc<str>, principal: Principal) {
+        let (seat, outbox, channel_epoch) = self.chat.register(&account);
+        self.phase = Phase::SignedIn {
+            tokens,
+            account,
+            chat: None,
+            seat,
+            outbox,
+            channel_epoch,
+            principal,
+        };
     }
 
     /// A password-accepted connection that has not proven its identity within the time allowed.
@@ -301,18 +345,14 @@ impl<'a> Session<'a> {
     }
 
     /// Admits a password logon: straight to the realm, or to the 0xE6 challenge when an identity is required.
-    fn sign_in(&mut self, tokens: Tokens, account: Arc<str>) -> io::Result<Vec<Server>> {
+    fn sign_in(
+        &mut self,
+        tokens: Tokens,
+        account: Arc<str>,
+        claimed: bool,
+    ) -> io::Result<Vec<Server>> {
         let Some(gate) = &self.identity else {
-            let (seat, outbox, channel_epoch) = self.chat.register(&account);
-            self.phase = Phase::SignedIn {
-                tokens,
-                account,
-                chat: None,
-                seat,
-                outbox,
-                channel_epoch,
-                identity: None,
-            };
+            self.open(tokens, account, Principal::Unverified);
             return Ok(Vec::new());
         };
         let exporter = gate.exporter.ok_or_else(invalid_request)?;
@@ -325,12 +365,18 @@ impl<'a> Session<'a> {
             account,
             pending,
             deadline: Instant::now() + IDENTITY_TIMEOUT,
+            claimed,
         };
         Ok(vec![challenge.into()])
     }
 
     /// Only the proof is allowed here. Anything else, even a pipelined request, ends the connection unanswered.
-    fn answer_identity(&mut self, message: Client) -> io::Result<Step> {
+    fn answer_identity(
+        &mut self,
+        message: Client,
+        tickets: &Tickets,
+        games: &Mutex<games::Games>,
+    ) -> io::Result<Step> {
         let Client::RealmIdentityProof(presented) = message else {
             self.phase = Phase::Closed;
             return Err(invalid_request());
@@ -342,6 +388,7 @@ impl<'a> Session<'a> {
             tokens,
             account,
             pending,
+            claimed,
             ..
         } = mem::replace(&mut self.phase, Phase::Closed)
         else {
@@ -357,6 +404,7 @@ impl<'a> Session<'a> {
             .link
             .with(|link| link.bind(&account, verified.user_hash))
             .map_err(|_| io::Error::other("identity binding unavailable"))?;
+        let fresh = matches!(bound, BindOutcome::Bound(_));
         match bound {
             BindOutcome::BoundToAnother => {
                 return Ok(Step::refusal(RealmIdentityResult::BoundToAnotherIdentity));
@@ -372,16 +420,36 @@ impl<'a> Session<'a> {
             }
             BindOutcome::Bound(_) | BindOutcome::AlreadyBound => {}
         }
-        let (seat, outbox, channel_epoch) = self.chat.register(&account);
-        self.phase = Phase::SignedIn {
-            tokens,
-            account,
-            chat: None,
-            seat,
-            outbox,
-            channel_epoch,
-            identity: Some(verified),
+        self.note_owner_proof(&account, &verified, fresh);
+        let link = gate.link;
+        let account = if claimed {
+            Takeover::Done(account)
+        } else {
+            match take_over(tickets, games, link, &account)? {
+                Takeover::InGame => {
+                    self.phase = Phase::Managing {
+                        tokens,
+                        account,
+                        identity: verified,
+                    };
+                    Takeover::InGame
+                }
+                other => other,
+            }
         };
+        match account {
+            Takeover::Done(account) => {
+                let principal = self.owner(verified);
+                self.open(tokens, account, principal);
+            }
+            Takeover::InGame => {}
+            Takeover::InUse => {
+                return Ok(Step {
+                    replies: vec![account_in_use().into()],
+                    close: true,
+                });
+            }
+        }
         Ok(Step::replies(vec![
             bs::RealmIdentityProof::Result {
                 code: RealmIdentityResult::Ok,
@@ -447,6 +515,7 @@ impl<'a> Session<'a> {
             }
             (Checked(tokens), Client::LogonResponse2(request)) => {
                 let tokens = *tokens;
+                self.login_tried = true;
                 if !self.allow_logon(&request.account) {
                     return Ok(vec![
                         bs::LogonResponse2 {
@@ -472,12 +541,19 @@ impl<'a> Session<'a> {
                 }
                 let mut followup = Vec::new();
                 let (status, info) = match accounts::logon(store, tokens, request)? {
-                    Ok(account) => match admit(tickets, games, account) {
-                        Ok(Some(account)) => {
-                            followup = self.sign_in(tokens, account)?;
+                    Ok(account) => match self.admit(tickets, games, account) {
+                        Ok(Admission::In(account)) => {
+                            followup = self.sign_in(tokens, account, true)?;
                             (bs::logon::OK, None)
                         }
-                        Ok(None) => (bs::logon::CLOSED, Some("Account already in use.".into())),
+                        Ok(Admission::HeldByDevice(account)) => {
+                            followup = self.sign_in(tokens, account, false)?;
+                            (bs::logon::OK, None)
+                        }
+                        Ok(Admission::InUse) => {
+                            let bs::LogonResponse2 { status, info } = account_in_use();
+                            (status, info)
+                        }
                         Err(_) => (
                             bs::logon::CLOSED,
                             Some("Realm temporarily unavailable.".into()),
@@ -489,51 +565,13 @@ impl<'a> Session<'a> {
                 replies.append(&mut followup);
                 return Ok(replies);
             }
-            (SignedIn { .. }, Client::NewsInfo(_)) => bs::NewsInfo {
-                entries: vec![bs::NewsEntry {
-                    timestamp: 0,
-                    text: format!("Welcome to {realm}."),
-                }],
-                ..Default::default()
-            }
-            .into(),
-            (SignedIn { .. }, Client::QueryRealms2(_)) => bs::QueryRealms2 {
-                unknown: 0,
-                realms: vec![bs::Realm {
-                    unknown: 1,
-                    title: realm.into(),
-                    description: "Local realm".into(),
-                }],
-            }
-            .into(),
-            (
-                SignedIn {
-                    tokens,
-                    account,
-                    identity,
-                    ..
-                },
-                Client::LogonRealmEx(request),
-            ) if request.client_token == tokens.client
-                && request.realm_password_hash
-                    == hash::realm_password_proof(tokens.client, tokens.server) =>
-            {
-                if request.realm_title != realm {
-                    refused(request.client_token, bs::realm_logon::UNAVAILABLE)
-                } else {
-                    // A surviving BNCS socket cannot open a replacement lobby
-                    // while its previous MCP session still has a direct seat.
-                    // Keep games locked through issue, in the ticker's order.
-                    let mut games = lock_games(games)?;
-                    if games.account_busy(account)? {
-                        refused(request.client_token, bs::realm_logon::UNAVAILABLE)
-                    } else {
-                        let conn = self.origin.as_ref().map(|origin| origin.conn);
-                        tickets
-                            .issue(account, tokens.client, mcp, conn, *identity)?
-                            .into()
-                    }
-                }
+            (SignedIn { .. }, Client::NewsInfo(_)) => news(realm).into(),
+            (SignedIn { .. }, Client::QueryRealms2(_)) => realms(realm).into(),
+            (SignedIn { tokens, .. }, Client::LogonRealmEx(request)) => {
+                return Ok(vec![match realm_logon(&request, tokens, realm) {
+                    Some(refusal) => refusal,
+                    None => self.issue(tickets, games, mcp)?,
+                }]);
             }
             (_, Client::LogonRealmEx(request)) => {
                 refused(request.client_token, bs::realm_logon::FAILED)
@@ -596,13 +634,13 @@ impl<'a> Session<'a> {
             }
             (
                 SignedIn {
-                    account, identity, ..
+                    account, principal, ..
                 },
                 Client::EnrollCommunityNode(req),
             ) => enroll::handle(
                 req,
                 Some(account),
-                identity.as_ref(),
+                principal.host(),
                 self.origin.is_some(),
                 self.enroll,
             )
@@ -614,6 +652,89 @@ impl<'a> Session<'a> {
         };
         Ok(vec![reply])
     }
+
+    /// The realm ticket of a signed-in account that is in no game.
+    fn issue(
+        &self,
+        tickets: &Tickets,
+        games: &Mutex<games::Games>,
+        mcp: SocketAddrV4,
+    ) -> io::Result<Server> {
+        let Phase::SignedIn {
+            tokens,
+            account,
+            principal,
+            ..
+        } = &self.phase
+        else {
+            return Err(invalid_request());
+        };
+        // A surviving BNCS socket cannot open a replacement lobby
+        // while its previous MCP session still has a direct seat.
+        // Keep games locked through issue, in the ticker's order.
+        let mut games = lock_games(games)?;
+        if games.account_busy(account)? {
+            return Ok(refused(tokens.client, bs::realm_logon::UNAVAILABLE));
+        }
+        let conn = self.origin.as_ref().map(|origin| origin.conn);
+        Ok(tickets
+            .issue(account, tokens.client, mcp, conn, principal.clone())?
+            .into())
+    }
+
+    fn admit(
+        &self,
+        tickets: &Tickets,
+        games: &Mutex<games::Games>,
+        account: String,
+    ) -> io::Result<Admission> {
+        match (self.classic, &self.identity) {
+            (Some(_), Some(gate)) => admit_owner(tickets, games, gate.link, account),
+            _ => Ok(admit(tickets, games, account)?.map_or(Admission::InUse, Admission::In)),
+        }
+    }
+}
+
+fn account_in_use() -> bs::LogonResponse2 {
+    bs::LogonResponse2 {
+        status: bs::logon::CLOSED,
+        info: Some("Account already in use.".into()),
+    }
+}
+
+fn news(realm: &str) -> bs::NewsInfo {
+    bs::NewsInfo {
+        entries: vec![bs::NewsEntry {
+            timestamp: 0,
+            text: format!("Welcome to {realm}."),
+        }],
+        ..Default::default()
+    }
+}
+
+fn realms(realm: &str) -> bs::QueryRealms2 {
+    bs::QueryRealms2 {
+        unknown: 0,
+        realms: vec![bs::Realm {
+            unknown: 1,
+            title: realm.into(),
+            description: "Local realm".into(),
+        }],
+    }
+}
+
+/// Why a realm logon gets no ticket, whoever holds the account.
+fn realm_logon(request: &bc::LogonRealmEx, tokens: &Tokens, realm: &str) -> Option<Server> {
+    let refusal = if request.client_token != tokens.client
+        || request.realm_password_hash != hash::realm_password_proof(tokens.client, tokens.server)
+    {
+        bs::realm_logon::FAILED
+    } else if request.realm_title != realm {
+        bs::realm_logon::UNAVAILABLE
+    } else {
+        return None;
+    };
+    Some(refused(request.client_token, refusal))
 }
 
 fn admit(

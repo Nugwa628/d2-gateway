@@ -60,6 +60,7 @@ impl Lobby {
         let config = Config {
             characters: None,
             rotw_enabled: true,
+            classic: None,
             policy: TransportPolicy::QuicOnly,
             bind,
             mcp_bind: "127.0.0.1:0".parse().unwrap(),

@@ -435,6 +435,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     let config = Config {
         characters,
         rotw_enabled,
+        classic: None,
         policy,
         bind,
         mcp_bind,

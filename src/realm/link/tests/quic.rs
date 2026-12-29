@@ -623,6 +623,7 @@ fn link_endpoint_answers_dual_stack_d2rc_echo_probes_and_shares_key_with_gateway
     let gw_config = GwConfig {
         characters: None,
         rotw_enabled: true,
+        classic: None,
         policy: TransportPolicy::QuicOnly,
         bind: "[::]:0".parse().unwrap(),
         mcp_bind: "127.0.0.1:0".parse().unwrap(),

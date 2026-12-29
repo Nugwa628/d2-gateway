@@ -4267,6 +4267,7 @@ mod admin_socket {
             let config = GwConfig {
                 characters: None,
                 rotw_enabled: true,
+                classic: None,
                 policy: TransportPolicy::Tcp,
                 bind: candidate,
                 mcp_bind: "127.0.0.1:0".parse().unwrap(),

@@ -39,7 +39,7 @@ fn a_verified_quic_session_creates_and_joins_a_linked_game_and_receives_a_ticket
     });
     let lobby = peer.session.lobby.as_mut().unwrap();
     lobby.quic = Some(Arc::new(Limits::default()));
-    lobby.identity = Some(bncs::VerifiedIdentity {
+    lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
         user_hash: USER,
         entitlements: 7,
     });
@@ -371,7 +371,7 @@ fn mcp_realm_regions_request_catalog_create_pref_stale_isolation_and_game_list_m
     });
     let lobby = peer.session.lobby.as_mut().unwrap();
     lobby.quic = Some(Arc::new(Limits::default()));
-    lobby.identity = Some(bncs::VerifiedIdentity {
+    lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
         user_hash: USER,
         entitlements: 7,
     });
@@ -599,7 +599,7 @@ fn mcp_alt_reach_addr_verifies_hmac_rejects_spoof_and_triggers_cross_family_punc
     peer.session.reach_echo_key = Some(echo_key);
     let lobby = peer.session.lobby.as_mut().unwrap();
     lobby.quic = Some(Arc::new(Limits::default()));
-    lobby.identity = Some(bncs::VerifiedIdentity {
+    lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
         user_hash: USER,
         entitlements: 7,
     });

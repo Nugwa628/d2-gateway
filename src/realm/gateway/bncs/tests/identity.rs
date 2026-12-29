@@ -7,13 +7,13 @@ use crate::native::LinkHandle;
 use d2_bnet::mcp_server::{McpServer, result};
 use fake::{FakeVm, memory_link, present};
 
-const EXPORTER: [u8; 32] = [0xE1; 32];
+pub(super) const EXPORTER: [u8; 32] = [0xE1; 32];
 const OTHER_EXPORTER: [u8; 32] = [0xE2; 32];
-const ALICE: [u8; 32] = [0xA1; 32];
-const BOB: [u8; 32] = [0xB2; 32];
-const ENTITLEMENTS: u32 = 5;
+pub(super) const ALICE: [u8; 32] = [0xA1; 32];
+pub(super) const BOB: [u8; 32] = [0xB2; 32];
+pub(super) const ENTITLEMENTS: u32 = 5;
 
-fn code(step: &Step) -> RealmIdentityResult {
+pub(super) fn code(step: &Step) -> RealmIdentityResult {
     let [Server::RealmIdentityProof(bs::RealmIdentityProof::Result { code })] = &step.replies[..]
     else {
         panic!("expected one 0xE6 verdict")
@@ -68,7 +68,7 @@ impl World {
 
 impl Peer {
     /// Registers `account`, logs on and returns the 0xE6 challenge's nonce.
-    fn awaiting(&mut self, account: &str) -> Vec<u8> {
+    pub(super) fn awaiting(&mut self, account: &str) -> Vec<u8> {
         let server = self.connect();
         let _ = self.register(account, VERIFIER);
         let replies = self
@@ -91,11 +91,11 @@ impl Peer {
         challenge.clone()
     }
 
-    fn prove(&mut self, nonce: &[u8], exporter: [u8; 32], user: [u8; 32]) -> io::Result<Step> {
+    pub(super) fn prove(&mut self, nonce: &[u8], exporter: [u8; 32], user: [u8; 32]) -> io::Result<Step> {
         self.step(present(nonce, exporter, user, ENTITLEMENTS))
     }
 
-    fn pending(&self) -> usize {
+    pub(super) fn pending(&self) -> usize {
         self.tickets.pending_len()
     }
 }

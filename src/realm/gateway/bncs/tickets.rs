@@ -13,7 +13,7 @@ use d2_bnet::{
 };
 use d2_transport::ConnId;
 
-use super::{VerifiedIdentity, random_word};
+use super::{Principal, SessionGate, random_word};
 use crate::{native::Claims, realm::gateway::games::Games};
 
 const LIFETIME: Duration = Duration::from_secs(60);
@@ -25,14 +25,14 @@ struct Pending {
     expires: Instant,
     // A QUIC ticket redeems only on the connection whose BNCS session issued it.
     conn: Option<ConnId>,
-    identity: Option<VerifiedIdentity>,
+    principal: Principal,
 }
 
-/// The lobby a startup ticket opens: its account and the identity that was verified when the ticket was issued.
-#[derive(Debug, PartialEq, Eq)]
+/// The lobby a startup ticket opens: its account and who had signed in when the ticket was issued.
+#[derive(Debug)]
 pub(in crate::realm::gateway) struct McpTicket {
     pub account: Arc<str>,
-    pub identity: Option<VerifiedIdentity>,
+    pub principal: Principal,
 }
 
 type TicketKey = ([u32; 2], [u32; 12]);
@@ -43,6 +43,20 @@ struct Account {
     bncs: Weak<str>,
     mcp: Option<Weak<str>>,
     releasing: bool,
+    // The gate of a device sign-in. Its sockets no longer hold the account once it is closed.
+    gate: Option<Arc<SessionGate>>,
+}
+
+/// The answer to a login that wants the account.
+pub(super) enum Claimed {
+    /// `ended` is the closed gate of the device sign-in before: settle it before the new session does anything.
+    Yes {
+        lease: Arc<str>,
+        ended: Option<Arc<SessionGate>>,
+    },
+    /// Only a device sign-in holds it, which the account's owner may end.
+    ByDevice,
+    No,
 }
 
 impl Account {
@@ -115,15 +129,47 @@ impl<C: ClaimBackend> Tickets<C> {
 
     /// Only called with the canonical account returned by a successful proof.
     pub(super) fn reserve(&self, account: String) -> io::Result<Option<Arc<str>>> {
+        Ok(match self.claim(account, None, false)? {
+            Claimed::Yes { lease, ended } => {
+                if let Some(ended) = ended {
+                    ended.settle();
+                }
+                Some(lease)
+            }
+            Claimed::ByDevice | Claimed::No => None,
+        })
+    }
+
+    /// `gate` marks a device sign-in. With `over_device` the sessions of a device sign-in give way: the caller holds the
+    /// games lock and has seen that the account is in no game.
+    pub(super) fn claim(
+        &self,
+        account: String,
+        gate: Option<Arc<SessionGate>>,
+        over_device: bool,
+    ) -> io::Result<Claimed> {
         let mut state = self.lock()?;
+        let mut ended = None;
         if let Some(owner) = state.accounts.get(&account) {
             // A local relogin can reuse our non-reentrant backend claim. The
             // caller still checks for a game while holding the new BNCS lease.
-            if owner.releasing || owner.bncs.strong_count() != 0 || owner.mcp_active() {
-                return Ok(None);
+            if owner.releasing {
+                return Ok(Claimed::No);
+            }
+            if owner.bncs.strong_count() != 0 || owner.mcp_active() {
+                match &owner.gate {
+                    None => return Ok(Claimed::No),
+                    Some(gate) if !gate.is_closed() && !over_device => {
+                        return Ok(Claimed::ByDevice);
+                    }
+                    Some(gate) => {
+                        gate.close();
+                        ended = Some(gate.clone());
+                    }
+                }
             }
         } else if !self.claims.try_claim(&account)? {
-            return Ok(None);
+            return Ok(Claimed::No);
         }
         // A ticket can cross a BNCS disconnect, but never a new login. If
         // startup won the race, its live MCP lease already blocked us above.
@@ -135,9 +181,10 @@ impl<C: ClaimBackend> Tickets<C> {
                 bncs: Arc::downgrade(&lease),
                 mcp: None,
                 releasing: false,
+                gate,
             },
         );
-        Ok(Some(lease))
+        Ok(Claimed::Yes { lease, ended })
     }
 
     /// The event thread is the sole reconciler. Lock games before tickets so
@@ -182,8 +229,9 @@ impl<C: ClaimBackend> Tickets<C> {
         cookie: u32,
         mcp: SocketAddrV4,
         conn: Option<ConnId>,
-        identity: Option<VerifiedIdentity>,
+        principal: impl Into<Principal>,
     ) -> io::Result<LogonRealmEx> {
+        let principal = principal.into();
         // The cookie comes from the client. Use the opaque words echoed by MCP
         // for the secret and match both chunks, including the reserved zeros.
         let chunk1 = [random_word()?, random_word()?];
@@ -200,7 +248,8 @@ impl<C: ClaimBackend> Tickets<C> {
             owner.bncs.ptr_eq(&Arc::downgrade(account)) && !owner.mcp_active()
         });
         if !owns_session
-            || (self.require_identity && identity.is_none())
+            || principal.gate().is_some_and(|gate| gate.is_closed())
+            || (self.require_identity && !principal.proven())
             || state.pending.len() >= MAX_PENDING
             || state.pending.contains_key(&key)
         {
@@ -220,7 +269,7 @@ impl<C: ClaimBackend> Tickets<C> {
                 account: name.into(),
                 expires: now + LIFETIME,
                 conn,
-                identity,
+                principal,
             },
         );
         Ok(LogonRealmEx {
@@ -252,7 +301,8 @@ impl<C: ClaimBackend> Tickets<C> {
             return None;
         }
         if entry.conn != conn
-            || (self.require_identity && entry.identity.is_none())
+            || entry.principal.gate().is_some_and(|gate| gate.is_closed())
+            || (self.require_identity && !entry.principal.proven())
             || startup.mcp_status != 0
             || startup.mcp_cookie != entry.cookie
             || startup
@@ -263,7 +313,7 @@ impl<C: ClaimBackend> Tickets<C> {
             return None;
         }
         let Pending {
-            account, identity, ..
+            account, principal, ..
         } = state.pending.remove(&key)?;
         let owner = state.accounts.get_mut(&account)?;
         if owner.releasing || owner.mcp_active() {
@@ -273,7 +323,7 @@ impl<C: ClaimBackend> Tickets<C> {
         owner.mcp = Some(Arc::downgrade(&lease));
         Some(McpTicket {
             account: lease,
-            identity,
+            principal,
         })
     }
 }
@@ -281,6 +331,7 @@ impl<C: ClaimBackend> Tickets<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::realm::gateway::bncs::VerifiedIdentity;
     use std::{cell::Cell, collections::HashSet};
 
     // Two independent ticket stores share a non-reentrant backend. A local
@@ -425,19 +476,19 @@ mod tests {
         let startup = reply.startup(true).unwrap();
         let mut wrong = startup.clone();
         wrong.unique_name = Some("other".into());
-        assert_eq!(tickets.consume(&wrong, None), None);
+        assert!(tickets.consume(&wrong, None).is_none());
         let mut wrong = startup.clone();
         wrong.chunk1[0] ^= 1;
-        assert_eq!(tickets.consume(&wrong, None), None);
+        assert!(tickets.consume(&wrong, None).is_none());
         let mut wrong = startup.clone();
         wrong.chunk2[11] ^= 1;
-        assert_eq!(tickets.consume(&wrong, None), None);
+        assert!(tickets.consume(&wrong, None).is_none());
         let mut wrong = startup.clone();
         wrong.mcp_cookie ^= 1;
-        assert_eq!(tickets.consume(&wrong, None), None);
+        assert!(tickets.consume(&wrong, None).is_none());
         let mut wrong = startup.clone();
         wrong.mcp_status = 1;
-        assert_eq!(tickets.consume(&wrong, None), None);
+        assert!(tickets.consume(&wrong, None).is_none());
         assert_eq!(
             tickets
                 .consume(&startup, None)
@@ -445,7 +496,7 @@ mod tests {
                 .as_deref(),
             Some("local")
         );
-        assert_eq!(tickets.consume(&startup, None), None);
+        assert!(tickets.consume(&startup, None).is_none());
 
         let expired = tickets
             .issue(&account, 12, address, None, None)
@@ -460,7 +511,7 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .expires = Instant::now();
-        assert_eq!(tickets.consume(&expired, None), None);
+        assert!(tickets.consume(&expired, None).is_none());
     }
 
     #[test]
@@ -482,7 +533,7 @@ mod tests {
             .startup(false)
             .unwrap();
         let redeemed = tickets.consume(&startup, None).unwrap();
-        assert_eq!(redeemed.identity, Some(identity));
+        assert_eq!(redeemed.principal.verified(), Some(&identity));
         let text = format!("{redeemed:?}");
         assert!(text.contains("[redacted]") && !text.contains("92"));
 

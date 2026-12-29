@@ -35,6 +35,7 @@ use crate::{
 use d2_bnet::{
     bncs_client::BncsClient,
     bncs_server::BncsServer,
+    device_auth::DEVICE_AUTH_ID,
     frame::{PROTOCOL_BNCS, bncs_frame, mcp_frame, split_bncs, split_mcp},
     mcp_client::McpClient,
     wire::WireError,
@@ -59,6 +60,8 @@ type QuicServer = std::convert::Infallible;
 pub struct Config {
     pub(crate) characters: Option<Arc<characters::Provider>>,
     pub rotw_enabled: bool,
+    /// What 1.14d clients may do; `None` is a gateway that does not know them.
+    pub(crate) classic: Option<bncs::ClassicPolicy>,
     pub policy: TransportPolicy,
     pub bind: SocketAddr,
     /// The TCP realm listener; unused under `QuicOnly`.
@@ -180,6 +183,8 @@ struct Gateway {
     // The `d2link` store that holds the account bindings.
     link: LinkHandle,
     enroll: Option<bncs::EnrollContext>,
+    // Some when the realm takes 1.14d clients.
+    classic: Option<Arc<bncs::ClassicRealm>>,
     #[cfg(feature = "quic")]
     reach_echo_key: [u8; 32],
     stop: StopHandle,
@@ -296,6 +301,9 @@ impl Gateway {
         if let Some(enroll) = self.enroll.as_ref() {
             bncs = bncs.with_enroll(enroll);
         }
+        if let Some(classic) = self.classic.as_deref() {
+            bncs = bncs.with_classic(classic);
+        }
         let mut mcp = match origin {
             Some(origin) => {
                 let session = mcp::Session::quic(profile, self.rotw_enabled, origin);
@@ -316,6 +324,13 @@ impl Gateway {
                     io::ErrorKind::TimedOut,
                     "incomplete lobby frame",
                 ));
+            }
+            // A device's sign-in may end while its connections are idle.
+            if match protocol {
+                Protocol::Bncs => bncs.ended(),
+                Protocol::Mcp => mcp.ended(),
+            } {
+                return Ok(());
             }
             // An idle connection that skipped its identity proof ends at the deadline.
             if matches!(protocol, Protocol::Bncs) {
@@ -363,8 +378,15 @@ impl Gateway {
                 consumed += frame.size;
                 match protocol {
                     Protocol::Bncs => {
-                        let request =
-                            BncsClient::decode(frame.id, frame.body).map_err(malformed)?;
+                        // Without 1.14d clients this message is an unknown one, whatever is in it.
+                        let request = if frame.id == DEVICE_AUTH_ID && self.classic.is_none() {
+                            BncsClient::Other {
+                                id: frame.id,
+                                body: frame.body.to_vec(),
+                            }
+                        } else {
+                            BncsClient::decode(frame.id, frame.body).map_err(malformed)?
+                        };
                         let step = bncs.handle(
                             request,
                             &mut store,
@@ -383,6 +405,10 @@ impl Gateway {
                         }
                     }
                     Protocol::Mcp => {
+                        // It may have ended while this stream waited for the request.
+                        if mcp.ended() {
+                            return Ok(());
+                        }
                         let request = McpClient::decode(frame.id, frame.body).map_err(malformed)?;
                         for reply in
                             mcp.handle(request, &mut store, &self.tickets, &self.games, &self.chat)?
@@ -559,6 +585,21 @@ impl Serving {
         if let Some(hub) = &config.link_hub {
             games.attach_link(hub.clone())?;
         }
+        let classic = config
+            .classic
+            .map(|policy| Arc::new(bncs::ClassicRealm::new(policy)));
+        if classic.is_some()
+            && identity
+                .link
+                .with(|link| link.classic_status())
+                .is_ok_and(|status| status.restore_hold)
+        {
+            eprintln!(
+                "classic seats: the database was restored, so no 1.14d device can sign in yet. Look through \
+                 `d2-gateway device list`, revoke what does not belong there, then run `d2-gateway device confirm-restore`. \
+                 D2R players are not affected."
+            );
+        }
         let shared = Arc::new(Gateway {
             namespace: config.namespace(),
             characters: config.characters,
@@ -576,6 +617,7 @@ impl Serving {
             identity: identity.verifier,
             link: identity.link,
             enroll,
+            classic,
             #[cfg(feature = "quic")]
             reach_echo_key,
             stop,
@@ -692,6 +734,7 @@ mod tests {
         Config {
             characters: None,
             rotw_enabled: true,
+            classic: None,
             policy: TransportPolicy::Tcp,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),

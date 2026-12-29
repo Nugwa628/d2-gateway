@@ -52,6 +52,7 @@ impl TestGateway {
         let config = Config {
             characters: None,
             rotw_enabled: true,
+            classic: None,
             policy: TransportPolicy::Tcp,
             bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -491,6 +492,7 @@ fn quic_global_chat_delivers_between_sessions_with_mcp_character_names() {
     let config = Config {
         characters: None,
         rotw_enabled: true,
+        classic: None,
         policy: TransportPolicy::QuicOnly,
         bind: "127.0.0.1:0".parse().unwrap(),
         mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -554,6 +556,7 @@ fn quic_lobby_channel_presence_and_statstrings_end_to_end() {
     let config = Config {
         characters: None,
         rotw_enabled: true,
+        classic: None,
         policy: TransportPolicy::QuicOnly,
         bind: "127.0.0.1:0".parse().unwrap(),
         mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -759,6 +762,7 @@ fn quic_native34_rotw_warlock_and_classic_channel_presence() {
     let config = Config {
         characters: Some(provider),
         rotw_enabled: true,
+        classic: None,
         policy: TransportPolicy::QuicOnly,
         bind: "127.0.0.1:0".parse().unwrap(),
         mcp_bind: "127.0.0.1:0".parse().unwrap(),

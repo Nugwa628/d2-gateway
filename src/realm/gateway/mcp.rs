@@ -82,8 +82,8 @@ impl CreatePrefSlot {
 
 struct Lobby {
     account: Arc<str>,
-    // Set when the startup ticket was issued to a verified Battle.net identity.
-    identity: Option<bncs::VerifiedIdentity>,
+    // Who had signed in when the startup ticket was issued.
+    principal: bncs::Principal,
     // Set on a QUIC stream: game joins carry their 0xE4 endpoint and requests are rate limited.
     quic: Option<Arc<Limits>>,
     listed: bool,
@@ -259,10 +259,18 @@ impl<'a> Session<'a> {
             .is_none_or(|mask| mask & ROTW_DLC_ENTITLEMENT != 0))
     }
 
+    /// Whether the device sign-in of the open lobby was ended from outside.
+    pub(super) fn ended(&self) -> bool {
+        self.lobby
+            .as_ref()
+            .and_then(|lobby| lobby.principal.gate())
+            .is_some_and(|gate| gate.is_closed())
+    }
+
     /// The verified Battle.net identity of the open lobby, if any.
     #[cfg(test)]
     pub(super) fn identity(&self) -> Option<bncs::VerifiedIdentity> {
-        self.lobby.as_ref()?.identity()
+        self.lobby.as_ref()?.principal.verified().copied()
     }
 
     pub(super) fn handle(
@@ -287,7 +295,7 @@ impl<'a> Session<'a> {
             {
                 self.lobby = Some(Lobby {
                     account: ticket.account,
-                    identity: ticket.identity,
+                    principal: ticket.principal,
                     quic: self.origin.as_ref().map(|origin| origin.limits.clone()),
                     listed: false,
                     terror: TerrorState::default(),
@@ -321,7 +329,7 @@ impl<'a> Session<'a> {
         let alt_peer_addr = None;
         let lobby = self.lobby.as_mut().ok_or_else(invalid_request)?;
         let seat = games::Seat {
-            identity: lobby.identity(),
+            principal: lobby.principal.clone(),
             conn: self.origin.as_ref().map(|origin| origin.conn.0),
             peer_addr: self.origin.as_ref().and_then(Origin::peer_addr),
             alt_peer_addr,
@@ -606,11 +614,6 @@ impl<'a> Session<'a> {
 }
 
 impl Lobby {
-    /// The Battle.net identity verified on this lobby's connection; the game-join ticket binds to it.
-    fn identity(&self) -> Option<bncs::VerifiedIdentity> {
-        self.identity
-    }
-
     fn terror_request(
         &mut self,
         request: mc::TerrorZones,
@@ -878,7 +881,7 @@ mod tests {
         fn signed_in(&mut self, account: &str) {
             self.session.lobby = Some(Lobby {
                 account: account.into(),
-                identity: None,
+                principal: bncs::Principal::Unverified,
                 quic: None,
                 listed: false,
                 terror: TerrorState::default(),
@@ -1651,7 +1654,7 @@ mod tests {
         });
         let lobby = peer.session.lobby.as_mut().unwrap();
         lobby.quic = Some(Arc::new(Limits::default()));
-        lobby.identity = Some(bncs::VerifiedIdentity {
+        lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
             user_hash: USER,
             entitlements: 7,
         });
@@ -1851,7 +1854,7 @@ mod tests {
         });
         let lobby = peer.session.lobby.as_mut().unwrap();
         lobby.quic = Some(Arc::new(Limits::default()));
-        lobby.identity = Some(bncs::VerifiedIdentity {
+        lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
             user_hash: USER,
             entitlements: 7,
         });
