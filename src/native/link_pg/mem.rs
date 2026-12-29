@@ -122,6 +122,21 @@ fn check_game(game: &Game) -> TxResult<()> {
     Ok(())
 }
 
+fn check_lease(lease: &Lease) -> TxResult<()> {
+    let sizes = lease.device_key.as_ref().is_none_or(|key| key.len() == 32);
+    let ending = lease.seat_end_at.is_some();
+    let only_classic = lease.classic || (lease.device_key.is_none() && !ending);
+    let reason = lease.seat_end_reason;
+    if !sizes
+        || !only_classic
+        || reason.is_some() != ending
+        || reason.is_some_and(|r| !(1..=3).contains(&r))
+    {
+        return Err(TxError::Invalid("constraint violation"));
+    }
+    Ok(())
+}
+
 impl LinkStore for MemStore<'_> {
     fn auth_tick(&mut self, hub_now: Ts) -> TxResult<Ts> {
         self.state.meta.auth_watermark = self.state.meta.auth_watermark.max(hub_now);
@@ -375,6 +390,7 @@ impl LinkStore for MemStore<'_> {
     }
 
     fn insert_lease(&mut self, lease: &Lease) -> TxResult<bool> {
+        check_lease(lease)?;
         if self.state.leases.contains_key(&lease.lease_id) {
             return Ok(false);
         }
@@ -392,6 +408,7 @@ impl LinkStore for MemStore<'_> {
     }
 
     fn put_lease(&mut self, lease: &Lease) -> TxResult<()> {
+        check_lease(lease)?;
         if lease.state.live_state()
             && self.state.leases.values().any(|l| {
                 l.lease_id != lease.lease_id
@@ -471,6 +488,12 @@ impl LinkStore for MemStore<'_> {
             .filter(|l| l.state.live_state())
             .cloned()
             .collect())
+    }
+
+    fn ending_leases(&mut self) -> TxResult<Vec<Lease>> {
+        let mut rows = self.all_live_leases()?;
+        rows.retain(|l| l.seat_end_at.is_some());
+        Ok(rows)
     }
 
     fn overdue_leases(&mut self, now: Ts) -> TxResult<Vec<Lease>> {
@@ -980,8 +1003,18 @@ impl LinkStore for MemStore<'_> {
     fn dump(&mut self) -> TxResult<String> {
         let st = &*self.state;
         Ok(format!(
-            "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
-            st.games, st.groups, st.receipts, st.fences, st.leases, st.db
+            "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+            st.games,
+            st.groups,
+            st.receipts,
+            st.fences,
+            st.leases,
+            st.invites,
+            st.invited_accounts,
+            st.devices,
+            st.owner_proofs,
+            st.restore_hold,
+            st.db
         ))
     }
 }

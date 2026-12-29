@@ -1,4 +1,6 @@
 mod admin;
+mod classic;
+mod classic_pg;
 mod clocks;
 mod games;
 mod hello;

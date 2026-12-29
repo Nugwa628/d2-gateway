@@ -6,6 +6,7 @@ use super::{journal::JournalOp, model::*, store::LinkStore};
 use crate::native::sha256::sha256;
 
 pub(crate) mod admin;
+pub(crate) mod classic;
 pub(crate) mod games;
 pub(crate) mod hello;
 pub(crate) mod lease;

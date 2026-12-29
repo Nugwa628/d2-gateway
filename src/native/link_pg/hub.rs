@@ -7,7 +7,7 @@ use super::{
     journal::{Intent, Journal, JournalOp, Mirror, MirrorPolicy, Resolution, ceiling_after},
     model::*,
     store::LinkStore,
-    tx::{Ctx, Intents, Policy, admin::apply_op, end_lease, hello},
+    tx::{Ctx, Intents, Policy, admin::apply_op, classic, end_lease, hello},
 };
 
 /// A transaction boundary: commit when the body succeeds, roll back otherwise.
@@ -380,7 +380,7 @@ impl Hub {
                 game.ended_at = Some(ctx.now);
                 s.put_game(&game, false)?;
             }
-            Ok(())
+            classic::restore_classic(s, ctx.now)
         })
     }
 }

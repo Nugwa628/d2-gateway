@@ -170,18 +170,13 @@ impl PgRig {
         }
     }
 
-    /// On a connection of its own, next to the hub's.
+    /// A connection of its own, next to the hub's.
+    pub(super) fn raw(&self) -> postgres::Client {
+        self.fixture.raw()
+    }
+
     fn sql(&self, sql: &str) {
-        let config = self.fixture.config();
-        postgres::Config::new()
-            .host(&config.host)
-            .port(config.port)
-            .user(&config.user)
-            .dbname(&config.database)
-            .connect(postgres::NoTls)
-            .unwrap()
-            .batch_execute(sql)
-            .unwrap();
+        self.raw().batch_execute(sql).unwrap();
     }
 }
 

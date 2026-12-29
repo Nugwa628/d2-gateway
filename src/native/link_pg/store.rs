@@ -62,6 +62,8 @@ pub(crate) trait LinkStore {
     fn live_leases_in_state(&mut self, state: LeaseState) -> TxResult<Vec<Lease>>;
     fn all_live_leases(&mut self) -> TxResult<Vec<Lease>>;
     fn overdue_leases(&mut self, now: Ts) -> TxResult<Vec<Lease>>;
+    /// Leases in a live state whose node was asked to end the seat.
+    fn ending_leases(&mut self) -> TxResult<Vec<Lease>>;
 
     fn fence(&mut self, scope: &str) -> TxResult<Option<Fence>>;
     fn fences(&mut self, scopes: &[String]) -> TxResult<Vec<Fence>>;

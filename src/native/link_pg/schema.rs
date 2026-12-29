@@ -175,6 +175,8 @@ ALTER TABLE d2link.leases ADD COLUMN IF NOT EXISTS seat_end_at timestamptz
   CHECK (seat_end_at IS NULL OR classic IS TRUE);
 ALTER TABLE d2link.leases ADD COLUMN IF NOT EXISTS seat_end_reason smallint
   CHECK ((seat_end_reason IS NULL) = (seat_end_at IS NULL) AND seat_end_reason BETWEEN 1 AND 3);
+CREATE INDEX IF NOT EXISTS leases_ending ON d2link.leases (lease_id)
+  WHERE seat_end_at IS NOT NULL AND state IN ('offered', 'admitting', 'active', 'pending_final', 'held');
 
 CREATE TABLE IF NOT EXISTS d2link.classic_state (
   singleton boolean PRIMARY KEY CHECK (singleton),

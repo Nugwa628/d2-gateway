@@ -1133,6 +1133,15 @@ impl LinkStore for PgStore<'_, '_> {
         self.many(&sql, &[], lease_from)
     }
 
+    fn ending_leases(&mut self) -> TxResult<Vec<Lease>> {
+        let sql = format!(
+            "{} WHERE seat_end_at IS NOT NULL AND state IN {} ORDER BY lease_id",
+            LEASES.select(),
+            LeaseState::LIVE_SQL
+        );
+        self.many(&sql, &[], lease_from)
+    }
+
     fn overdue_leases(&mut self, now: Ts) -> TxResult<Vec<Lease>> {
         let sql = format!(
             "{} WHERE state IN {} AND expires_at <= d2link.from_us($1::bigint) ORDER BY lease_id FOR UPDATE",
@@ -1705,6 +1714,11 @@ impl LinkStore for PgStore<'_, '_> {
             ("save_receipts", "group_id, lease_id"),
             ("fences", "scope"),
             ("leases", "lease_id"),
+            ("invites", "invite_id"),
+            ("invited_accounts", "account_key"),
+            ("devices", "device_key"),
+            ("owner_proofs", "account_key"),
+            ("classic_state", "singleton"),
         ] {
             let rows = self.query(
                 &format!(
