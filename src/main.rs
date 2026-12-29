@@ -18,7 +18,7 @@ use std::{
 
 use d2_transport::{
     TransportPolicy,
-    udp::{canonical_ip, validate_endpoint_ip},
+    udp::{canonical_ip, check_bind_addr, validate_endpoint_ip},
 };
 use host::StopHandle;
 use native::Backend;
@@ -483,10 +483,31 @@ fn union_dev_menu_env(link: Option<&mut LinkServe>, value: Option<OsString>) -> 
     Ok(())
 }
 
+/// What a test build calls itself; `None` in every other build.
+#[cfg(feature = "rig-proof")]
+const TEST_BUILD: Option<&str> = Some(d2_tickets::rig::NOTICE);
+#[cfg(not(feature = "rig-proof"))]
+const TEST_BUILD: Option<&str> = None;
+
+fn version() -> String {
+    let version = concat!("d2-gateway ", env!("CARGO_PKG_VERSION"));
+    TEST_BUILD.map_or_else(|| version.into(), |notice| format!("{version} {notice}"))
+}
+
+/// Refuses every public listener of a test build before anything starts; the sockets check it again.
+fn check_listeners(config: &Config, link: Option<&LinkServe>) -> io::Result<()> {
+    check_bind_addr(config.bind)?;
+    if config.policy.allows_tcp() {
+        check_bind_addr(config.mcp_bind)?;
+    }
+    check_bind_addr(config.store_addr)?;
+    link.map_or(Ok(()), |link| check_bind_addr(link.bind))
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     match parse_args(env::args_os().skip(1))? {
         Command::Help => println!("{HELP}"),
-        Command::Version => println!("d2-gateway {}", env!("CARGO_PKG_VERSION")),
+        Command::Version => println!("{}", version()),
         Command::Admin(job) => cli::run_admin_dispatch(*job)?,
         Command::Migrate(options) => {
             let report = native::migrate::migrate_redb_to_pg(&options)?;
@@ -506,6 +527,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             exit_on_input_end,
             mut link,
         } => {
+            if TEST_BUILD.is_some() {
+                eprintln!("WARNING: {}", version());
+            }
+            check_listeners(&config, link.as_deref())?;
             union_dev_menu_env(link.as_deref_mut(), env::var_os(DEV_MENU_ACCOUNTS_ENV))?;
             let interrupted = stop.clone();
             let mut stopping = false;

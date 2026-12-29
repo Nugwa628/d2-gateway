@@ -557,6 +557,7 @@ fn reload_certs_disconnects_active_revoked_quic_session() {
 }
 
 #[test]
+#[cfg_attr(feature = "rig-proof", ignore = "binds the wildcard address")]
 fn link_endpoint_answers_dual_stack_d2rc_echo_probes_and_shares_key_with_gateway() {
     use crate::realm::gateway::{Config as GwConfig, IdentityPolicy, QuicConfig, Serving};
     use d2_transport::TransportPolicy;

@@ -432,6 +432,7 @@ fn an_operator_listed_address_is_offered() {
 }
 
 #[test]
+#[cfg_attr(feature = "rig-proof", ignore = "binds the wildcard address")]
 fn gateway_quic_endpoint_answers_dual_stack_d2rc_echo_probes() {
     use d2_transport::quic::{
         ClientEndpointConfig, ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,

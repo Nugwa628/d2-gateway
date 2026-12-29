@@ -32,6 +32,8 @@ rustix = { version = "=1.1.6", features = ["net", "process"] }
 
 [features]
 quic = ["d2-transport/quic", "d2-bnet/quic", "d2-link/quic"]
+# TEST ONLY: takes made-up owner proofs instead of Battle.net's and listens on loopback only.
+rig-proof = ["d2-tickets/rig-proof", "d2-transport/loopback-only"]
 
 [dev-dependencies]
 d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", features = ["client", "server"] }

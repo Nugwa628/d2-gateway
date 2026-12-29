@@ -64,11 +64,20 @@ pub(in crate::realm::gateway) struct IdentityVerifier {
 
 impl IdentityVerifier {
     /// The `bnet-crypt-vm` image bundled with the crate, the same one d2-server verifies with.
+    #[cfg(not(feature = "rig-proof"))]
     pub(in crate::realm::gateway) fn embedded() -> io::Result<Self> {
         let vm = Vm::embedded()
             .ok_or_else(|| io::Error::other("failed to load bundled bnet-crypt-vm image"))?;
         Ok(Self {
             backend: Box::new(vm),
+        })
+    }
+
+    /// A test build takes made-up proofs and no real one.
+    #[cfg(feature = "rig-proof")]
+    pub(in crate::realm::gateway) fn embedded() -> io::Result<Self> {
+        Ok(Self {
+            backend: Box::new(rig::RigVm),
         })
     }
 
@@ -144,6 +153,61 @@ impl PendingIdentity<'_> {
                 Err(_) => Err(RealmIdentityResult::BadProof),
             },
         )
+    }
+}
+
+/// TEST ONLY: made-up owner proofs (`d2_tickets::rig`) in the place of the VM.
+#[cfg(feature = "rig-proof")]
+mod rig {
+    use super::*;
+    use bnet_crypt_vm::{STATUS_INVALID, STATUS_INVALID_SIGNATURE};
+
+    pub(super) struct RigVm;
+
+    struct RigPending {
+        nonce: [u8; 32],
+        exporter: [u8; 32],
+        consumed: bool,
+    }
+
+    impl ProofBackend for RigVm {
+        /// `PendingIdentity` keeps the time limit.
+        fn challenge(
+            &self,
+            exporter: [u8; 32],
+            _ttl: Duration,
+        ) -> Option<Box<dyn PendingProof + '_>> {
+            let mut nonce = [0; 32];
+            getrandom::fill(&mut nonce).ok()?;
+            Some(Box::new(RigPending {
+                nonce,
+                exporter,
+                consumed: false,
+            }))
+        }
+    }
+
+    impl PendingProof for RigPending {
+        fn nonce(&self) -> [u8; 32] {
+            self.nonce
+        }
+
+        fn authorize(
+            &mut self,
+            proof: &[u8],
+            token: &[u8],
+            machine_hash: &[u8],
+        ) -> Result<Login, u32> {
+            if std::mem::replace(&mut self.consumed, true) {
+                return Err(STATUS_INVALID);
+            }
+            d2_tickets::rig::verify(&self.nonce, &self.exporter, proof, token, machine_hash)
+                .map(|login| Login {
+                    user_hash: login.user_hash,
+                    entitlements: login.entitlements,
+                })
+                .ok_or(STATUS_INVALID_SIGNATURE)
+        }
     }
 }
 
@@ -323,6 +387,58 @@ mod tests {
         assert_eq!(
             challenge.verify(&late).unwrap(),
             Err(RealmIdentityResult::Expired)
+        );
+    }
+
+    #[cfg(feature = "rig-proof")]
+    #[test]
+    fn a_test_build_takes_a_made_up_owner_once_per_connection() {
+        let verifier = real();
+        let made = |nonce: [u8; 32], exporter: [u8; 32]| {
+            let made = d2_tickets::rig::present("rig-one", 5, &nonce, &exporter).unwrap();
+            bc::RealmIdentityProof {
+                token: made.token,
+                machine_hash: made.machine_hash,
+                proof: made.proof,
+            }
+        };
+        let first = verifier.challenge([1; 32]).unwrap();
+        let good = made(first.nonce(), [1; 32]);
+        let login = first.verify(&good).unwrap().unwrap();
+        assert_eq!(login.user_hash, d2_tickets::rig::user_hash("rig-one"));
+        assert_eq!(login.entitlements, 5);
+        let again = verifier.challenge([1; 32]).unwrap();
+        assert_eq!(
+            again.verify(&good).unwrap(),
+            Err(RealmIdentityResult::BadProof)
+        );
+        let relayed = verifier.challenge([2; 32]).unwrap();
+        let elsewhere = made(relayed.nonce(), [1; 32]);
+        assert_eq!(
+            relayed.verify(&elsewhere).unwrap(),
+            Err(RealmIdentityResult::BadProof)
+        );
+    }
+
+    /// Without the feature a made-up owner is nobody.
+    #[cfg(not(feature = "rig-proof"))]
+    #[test]
+    fn a_normal_build_refuses_the_made_up_owners_of_the_test_realm() {
+        let mut token = b"RIGP\x01".to_vec();
+        token.extend_from_slice(&5u32.to_le_bytes());
+        token.extend_from_slice(b"\x07rig-one");
+        let presented = bc::RealmIdentityProof {
+            token,
+            machine_hash: [0x52; 20],
+            proof: vec![0; PROOF_SIZE],
+        };
+        assert_eq!(
+            real()
+                .challenge([1; 32])
+                .unwrap()
+                .verify(&presented)
+                .unwrap(),
+            Err(RealmIdentityResult::BadProof)
         );
     }
 

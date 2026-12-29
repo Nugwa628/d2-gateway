@@ -39,7 +39,10 @@ use d2_bnet::{
     mcp_client::McpClient,
     wire::WireError,
 };
-use d2_transport::{PeerStream, TransportPolicy, udp::validate_endpoint_ip};
+use d2_transport::{
+    PeerStream, TransportPolicy,
+    udp::{check_bind_addr, validate_endpoint_ip},
+};
 
 const MAX_CONNECTIONS: usize = 256;
 const INCOMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -496,6 +499,8 @@ impl Serving {
         config.validate()?;
         let tcp = if config.policy.allows_tcp() {
             let (bind, mcp) = config.tcp_binds()?;
+            check_bind_addr(bind.into())?;
+            check_bind_addr(mcp.into())?;
             let bncs = TcpListener::bind(bind)?;
             let mcp = TcpListener::bind(mcp)?;
             bncs.set_nonblocking(true)?;
