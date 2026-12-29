@@ -1130,6 +1130,7 @@ mod quic {
             data_hash: None,
             editions: 0b111,
             dev_menu_accounts: BTreeSet::new(),
+            classic: None,
         };
         let hub_identity = Identity::generate_self_signed(&["hub.test".into()]).unwrap();
         let runtime = LinkRuntime::start(&link_serve, service.link(), hub_identity, 1, &stop)

@@ -59,6 +59,11 @@ impl Link<'_> {
         self.hub.run(self.backend, body)
     }
 
+    /// The hub's authorization clock, as a transaction sees it.
+    pub(crate) fn now(&mut self) -> TxResult<Ts> {
+        self.run(|_, c| Ok(c.now))
+    }
+
     /// Read through the store under the full protocol (authorization tick included).
     pub(crate) fn read<T>(
         &mut self,

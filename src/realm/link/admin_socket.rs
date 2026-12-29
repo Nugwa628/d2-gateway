@@ -20,7 +20,10 @@ use std::{
 use serde_json::{Value, json};
 
 pub(crate) use super::cli::MaintenanceAction;
-use super::{LinkHub, cli::LiveCmd};
+use super::{
+    LinkHub,
+    cli::{ClassicCmd, LiveCmd},
+};
 use crate::{
     host::StopHandle,
     native::link_pg::{
@@ -144,6 +147,7 @@ pub(super) fn encode(cmd: &LiveCmd) -> Value {
         LiveCmd::Maintenance(MaintenanceAction::Pause) => json!({"cmd": "maintenance_pause"}),
         LiveCmd::Maintenance(MaintenanceAction::Resume) => json!({"cmd": "maintenance_resume"}),
         LiveCmd::Maintenance(MaintenanceAction::Status) => json!({"cmd": "maintenance_status"}),
+        LiveCmd::Classic(cmd) => cmd.encode(),
     }
 }
 
@@ -173,8 +177,40 @@ pub(super) fn decode(request: &Value) -> Option<LiveCmd> {
         "maintenance_pause" => LiveCmd::Maintenance(MaintenanceAction::Pause),
         "maintenance_resume" => LiveCmd::Maintenance(MaintenanceAction::Resume),
         "maintenance_status" => LiveCmd::Maintenance(MaintenanceAction::Status),
-        _ => return None,
+        _ => LiveCmd::Classic(ClassicCmd::decode(request)?),
     })
+}
+
+/// Commit the command, then end the sessions and seats it ends.
+fn execute_classic(hub: &LinkHub, cmd: &ClassicCmd) -> Result<String, String> {
+    if hub.classic_policy().is_none()
+        && let Some(refusal) = cmd.needs_switch()
+    {
+        return Err(refusal.to_owned());
+    }
+    let mut done = hub
+        .link()
+        .with(|link| cmd.run(link))
+        .map_err(|error| error.to_string())??;
+    if let Some(log) = &done.log {
+        eprintln!("link admin: {}", log.replace('\n', "; "));
+    }
+    if let Some(realm) = hub.classic_realm() {
+        realm.enforce(&done.ended);
+    }
+    if matches!(cmd, ClassicCmd::Status) {
+        let nodes = hub.online_nodes();
+        done.message.push_str(&if hub.classic_policy().is_some() {
+            format!(
+                "\n--classic-seats is on, {} of {} linked node(s) take 1.14d seats",
+                nodes.iter().filter(|node| node.classic_seats).count(),
+                nodes.len()
+            )
+        } else {
+            "\n--classic-seats is off".to_owned()
+        });
+    }
+    Ok(done.message)
 }
 
 /// Commit the command, then carry a revocation out on the live links.
@@ -209,6 +245,7 @@ pub(super) fn execute(hub: &LinkHub, cmd: &LiveCmd) -> Result<String, String> {
             };
             return Ok(reply.to_owned());
         }
+        LiveCmd::Classic(cmd) => return execute_classic(hub, cmd),
         LiveCmd::NodeRevoke { .. }
         | LiveCmd::HostingRevoke { .. }
         | LiveCmd::HostingRestore { .. }
@@ -330,6 +367,7 @@ fn unconfirmed_hint(cmd: &LiveCmd) -> &'static str {
         LiveCmd::NodeRevoke { .. } | LiveCmd::Broadcast { .. } | LiveCmd::Maintenance(_) => {
             "verify gateway state before retrying"
         }
+        LiveCmd::Classic(cmd) => cmd.unconfirmed_hint(),
     }
 }
 

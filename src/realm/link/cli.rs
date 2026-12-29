@@ -8,6 +8,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     num::{NonZeroU16, NonZeroU32},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use d2_link::LinkBundle;
@@ -33,6 +34,11 @@ use crate::native::{
     },
     pg,
 };
+use crate::realm::gateway::ClassicPolicy;
+
+mod classic;
+
+pub(crate) use classic::ClassicCmd;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Raw<'a> = &'a mut dyn FnMut() -> std::result::Result<OsString, String>;
@@ -282,6 +288,9 @@ pub(crate) struct LinkArgs {
     data_hash: Option<[u8; 32]>,
     edition_mask: Option<u16>,
     dev_menu_accounts: BTreeSet<String>,
+    classic_seats: bool,
+    classic_invited_edition3: Option<bool>,
+    classic_owner_proof_days: Option<u16>,
 }
 
 impl LinkArgs {
@@ -342,9 +351,47 @@ impl LinkArgs {
                 self.dev_menu_accounts
                     .extend(parse_dev_menu_accounts_list(&list)?);
             }
+            "--classic-seats" if self.classic_seats => {
+                return Err("duplicate --classic-seats".into());
+            }
+            "--classic-seats" => self.classic_seats = true,
+            "--classic-invited-edition3" => {
+                let on = match text(raw()?, flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--classic-invited-edition3 must be on or off".into()),
+                };
+                set_once(&mut self.classic_invited_edition3, on, flag)?;
+            }
+            "--classic-owner-proof-days" => {
+                let days = text(raw()?, flag)?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|days| (1..=365).contains(days))
+                    .ok_or("--classic-owner-proof-days must be 1 to 365")?;
+                set_once(&mut self.classic_owner_proof_days, days, flag)?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The terms for 1.14d players; `None` is off. The sub-settings alone change nothing, so one flag turns all of it off.
+    fn classic(&self) -> Option<ClassicPolicy> {
+        if !self.classic_seats {
+            if self.classic_invited_edition3.is_some() || self.classic_owner_proof_days.is_some() {
+                eprintln!("the --classic-* settings do nothing without --classic-seats");
+            }
+            return None;
+        }
+        let mut policy = ClassicPolicy::default();
+        if let Some(allowed) = self.classic_invited_edition3 {
+            policy.invited_edition3 = allowed;
+        }
+        if let Some(days) = self.classic_owner_proof_days {
+            policy.owner_proof_max_age = Duration::from_secs(u64::from(days) * 24 * 3600);
+        }
+        Some(policy)
     }
 
     /// Validates the combination. `postgres`, `quic_identity` and `rotw_enabled` say what the rest of the command line gave.
@@ -355,7 +402,14 @@ impl LinkArgs {
         rotw_enabled: bool,
         mods_dir: Option<&Path>,
     ) -> Result<Option<LinkServe>> {
+        let classic = self.classic();
         let Some(bind) = self.bind else {
+            if classic.is_some() {
+                return Err(
+                    "--classic-seats requires --link-bind (with its QUIC lobby and required identity)"
+                        .into(),
+                );
+            }
             if self.require_identity {
                 return Err(
                     "--require-identity requires --link-bind (account bindings live in the d2link store)"
@@ -435,6 +489,7 @@ impl LinkArgs {
             data_hash: self.data_hash,
             editions,
             dev_menu_accounts: self.dev_menu_accounts,
+            classic,
         }))
     }
 }
@@ -451,6 +506,8 @@ pub(crate) struct LinkServe {
     pub data_hash: Option<[u8; 32]>,
     pub editions: u16,
     pub dev_menu_accounts: BTreeSet<String>,
+    /// `--classic-seats`: what 1.14d players may do.
+    pub classic: Option<ClassicPolicy>,
 }
 
 /// The journal's copy in a directory of its own: every entry is appended and fsynced before the hub goes on.
@@ -574,6 +631,22 @@ impl LinkRuntime {
         let hub = super::LinkHub::new(handle, link.ticket_key_dir.clone(), link.hub_config())?;
         if link.ticket_key_dir.is_none() {
             eprintln!("link: no --ticket-key-dir, no join tickets can be signed");
+        }
+        if link.classic.is_some() {
+            let status = hub
+                .link()
+                .with(|link| link.classic_status())
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            eprintln!(
+                "1.14d seats are on: {} device(s), {} open invite(s)",
+                status.devices, status.open_invites
+            );
+            if status.restore_hold {
+                eprintln!(
+                    "WARNING: after the restore no 1.14d device can sign in. Look through `d2-gateway device list`, \
+                     revoke what should not be there, then run `d2-gateway device confirm-restore`"
+                );
+            }
         }
         let hub_fp = identity.fingerprint();
         let fingerprint = d2_transport::format_fingerprint_hex(&hub_fp);
@@ -734,6 +807,7 @@ pub(crate) enum LiveCmd {
         message: String,
     },
     Maintenance(MaintenanceAction),
+    Classic(ClassicCmd),
 }
 
 /// What a [`LiveCmd`] did. `Err` tells the operator why it changed nothing.
@@ -899,6 +973,12 @@ impl LiveCmd {
                 }
                 (lines.join("\n"), Revoked::default())
             }
+            // A running gateway does not come this way: it still has sessions and seats to end.
+            Self::Classic(cmd) => {
+                return Ok(cmd
+                    .run(link)?
+                    .map(|done| (done.message, Revoked::default())));
+            }
             Self::Broadcast { .. } | Self::Maintenance(_) => {
                 return Ok(Err(
                     "broadcast and maintenance commands require a running gateway".to_owned(),
@@ -932,6 +1012,9 @@ pub(crate) fn is_admin(first: Option<&OsString>) -> bool {
             "dev-menu",
             "broadcast",
             "maintenance",
+            "invite",
+            "device",
+            "classic",
         ]
         .iter()
         .any(|group| arg == *group)
@@ -1218,7 +1301,7 @@ pub(crate) fn parse_admin_dispatch(
     }
 }
 
-/// `node|key|account|hosting|dev-menu VERB [OPTIONS]`.
+/// `node|key|account|hosting|dev-menu|invite|device|classic VERB [OPTIONS]`.
 pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<AdminJob> {
     let group = args.next().ok_or("missing command")?;
     let verb = args.next().ok_or("missing subcommand (see --help)")?;
@@ -1271,7 +1354,10 @@ pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<Ad
             account: canonical_account(&opts.required("--account")?)?,
         },
         ("dev-menu", "list") => AdminCmd::DevMenuList,
-        _ => return Err("unknown subcommand (see --help)".into()),
+        (group, verb) => match ClassicCmd::parse(group, verb, &mut opts)? {
+            Some(cmd) => AdminCmd::Live(LiveCmd::Classic(cmd)),
+            None => return Err("unknown subcommand (see --help)".into()),
+        },
     };
     let Opts {
         db,
@@ -1356,6 +1442,23 @@ pub(super) fn stage_key(link: &mut Link<'_>, dir: &Path, key_id: u8) -> Result<S
     .into())
 }
 
+fn unbind(link: &mut Link<'_>, account: &str) -> TxResult<String> {
+    Ok(match link.unbind(account)? {
+        UnbindOutcome::Unbound {
+            named_hosting_block: false,
+        } => format!("account {account} unbound from its Battle.net identity"),
+        UnbindOutcome::Unbound {
+            named_hosting_block: true,
+        } => format!(
+            "account {account} unbound from its Battle.net identity\n\
+             warning: account {account} still carries a named hosting block; any Battle.net identity it binds next will be barred from community hosting. \
+             If transferring this account to a different player, run:\n  \
+             d2-gateway hosting restore --account {account}"
+        ),
+        UnbindOutcome::NotBound => format!("account {account} had no binding"),
+    })
+}
+
 pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
     Ok(match cmd {
         AdminCmd::NodeAdd(add) => {
@@ -1393,20 +1496,7 @@ pub(crate) fn execute(link: &mut Link<'_>, cmd: &AdminCmd) -> Result<String> {
             link.key_emergency(i16::from(*key_id))?;
             format!("ticket key {key_id} marked compromised, offered seats revoked")
         }
-        AdminCmd::AccountUnbind { account } => match link.unbind(account)? {
-            UnbindOutcome::Unbound {
-                named_hosting_block: false,
-            } => format!("account {account} unbound from its Battle.net identity"),
-            UnbindOutcome::Unbound {
-                named_hosting_block: true,
-            } => format!(
-                "account {account} unbound from its Battle.net identity\n\
-                 warning: account {account} still carries a named hosting block; any Battle.net identity it binds next will be barred from community hosting. \
-                 If transferring this account to a different player, run:\n  \
-                 d2-gateway hosting restore --account {account}"
-            ),
-            UnbindOutcome::NotBound => format!("account {account} had no binding"),
-        },
+        AdminCmd::AccountUnbind { account } => unbind(link, account)?,
         AdminCmd::DevMenuGrant { account, note } => {
             let outcome = match link.dev_menu_grant(account, note.as_deref())? {
                 DevMenuGrant::Added => "added",
@@ -1479,8 +1569,17 @@ fn run_live_only(socket: &Path, cmd: &LiveCmd) -> Result<()> {
 ///
 /// Everything else runs offline: it takes the hub's session lock, so the gateway must be stopped.
 pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
+    // The devices of an unbound account may be signed in, and only the gateway itself can end that.
     #[cfg(target_os = "linux")]
-    if let AdminCmd::Live(cmd) = &job.cmd
+    let live = match &job.cmd {
+        AdminCmd::Live(cmd) => Some(cmd.clone()),
+        AdminCmd::AccountUnbind { account } => Some(LiveCmd::Classic(ClassicCmd::AccountUnbind {
+            account: account.clone(),
+        })),
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(cmd) = &live
         && let Some(message) = super::admin_socket::send(&job.journal_dir, cmd)?
     {
         println!("{message}");
