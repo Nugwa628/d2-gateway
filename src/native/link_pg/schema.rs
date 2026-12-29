@@ -167,6 +167,64 @@ CREATE INDEX IF NOT EXISTS leases_game ON d2link.leases (game_uid)
   WHERE state IN ('offered', 'admitting', 'active', 'pending_final', 'held');
 CREATE INDEX IF NOT EXISTS leases_expiry ON d2link.leases (expires_at)
   WHERE state IN ('offered', 'admitting', 'active', 'pending_final', 'held');
+-- Seats of 1.14d clients. All NULL for every other seat, and an older gateway never names these columns.
+ALTER TABLE d2link.leases ADD COLUMN IF NOT EXISTS classic boolean;
+ALTER TABLE d2link.leases ADD COLUMN IF NOT EXISTS device_key bytea
+  CHECK (device_key IS NULL OR (octet_length(device_key) = 32 AND classic IS TRUE));
+ALTER TABLE d2link.leases ADD COLUMN IF NOT EXISTS seat_end_at timestamptz
+  CHECK (seat_end_at IS NULL OR classic IS TRUE);
+ALTER TABLE d2link.leases ADD COLUMN IF NOT EXISTS seat_end_reason smallint
+  CHECK ((seat_end_reason IS NULL) = (seat_end_at IS NULL) AND seat_end_reason BETWEEN 1 AND 3);
+
+CREATE TABLE IF NOT EXISTS d2link.classic_state (
+  singleton boolean PRIMARY KEY CHECK (singleton),
+  restore_hold boolean NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS d2link.invites (
+  invite_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  code_hash bytea NOT NULL UNIQUE CHECK (octet_length(code_hash) = 32),
+  issuer text NOT NULL CHECK (char_length(issuer) BETWEEN 1 AND 64 AND issuer !~ '[[:cntrl:]]'),
+  note text CHECK (note IS NULL OR (char_length(note) BETWEEN 1 AND 200 AND note !~ '[[:cntrl:]]')),
+  for_account text CHECK (for_account ~ '^[a-z0-9_-]{1,15}$'),
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL CHECK (expires_at > created_at),
+  redeemed_at timestamptz, redeemed_by text,
+  revoked_at timestamptz,
+  CHECK ((redeemed_at IS NULL) = (redeemed_by IS NULL)),
+  CHECK (for_account IS NULL OR redeemed_by IS NULL OR redeemed_by = for_account)
+);
+
+CREATE TABLE IF NOT EXISTS d2link.invited_accounts (
+  account_key text PRIMARY KEY CHECK (account_key ~ '^[a-z0-9_-]{1,15}$'),
+  principal_id bytea NOT NULL UNIQUE CHECK (octet_length(principal_id) = 16),
+  invite_id bigint NOT NULL REFERENCES d2link.invites(invite_id),
+  created_at timestamptz NOT NULL,
+  closed_at timestamptz,
+  close_reason smallint CHECK (close_reason BETWEEN 2 AND 3),
+  CHECK ((closed_at IS NULL) = (close_reason IS NULL))
+);
+
+-- A key belongs to one account for good: a revoked one keeps its row, so it can't come back.
+CREATE TABLE IF NOT EXISTS d2link.devices (
+  device_key bytea PRIMARY KEY CHECK (octet_length(device_key) = 32),
+  device_ref bytea NOT NULL UNIQUE CHECK (octet_length(device_ref) = 8),
+  account_key text NOT NULL CHECK (account_key ~ '^[a-z0-9_-]{1,31}$'),
+  -- The Battle.net identity the device was linked under; NULL for a device of an invited account.
+  user_hash bytea CHECK (user_hash IS NULL OR octet_length(user_hash) = 32),
+  label text NOT NULL CHECK (octet_length(label) <= 32),
+  linked_at timestamptz NOT NULL,
+  last_used_at timestamptz NOT NULL,
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS devices_account ON d2link.devices (account_key);
+
+CREATE TABLE IF NOT EXISTS d2link.owner_proofs (
+  account_key text PRIMARY KEY CHECK (account_key ~ '^[a-z0-9_-]{1,31}$'),
+  user_hash bytea NOT NULL CHECK (octet_length(user_hash) = 32),
+  entitlements bigint NOT NULL CHECK (entitlements BETWEEN 0 AND 4294967295),
+  proved_at timestamptz NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS d2link.fences (
   scope text PRIMARY KEY,

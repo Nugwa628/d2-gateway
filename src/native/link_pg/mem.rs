@@ -23,6 +23,11 @@ pub(crate) struct MemState {
     pub bindings: BTreeMap<String, Binding>,
     pub dev_menu: BTreeMap<String, DevMenuAccount>,
     pub hosting_blocks: BTreeMap<HostTarget, HostingBlock>,
+    pub restore_hold: bool,
+    pub invites: BTreeMap<i64, Invite>,
+    pub invited_accounts: BTreeMap<String, InvitedAccount>,
+    pub devices: BTreeMap<DeviceKey, Device>,
+    pub owner_proofs: BTreeMap<String, OwnerProof>,
     pub keys: BTreeMap<i16, TicketKey>,
     pub key_acks: BTreeMap<(String, i16), Ts>,
     pub audit_events: BTreeMap<(String, Id16, u64), AuditEventRow>,
@@ -59,6 +64,11 @@ impl MemState {
             bindings: BTreeMap::new(),
             dev_menu: BTreeMap::new(),
             hosting_blocks: BTreeMap::new(),
+            restore_hold: false,
+            invites: BTreeMap::new(),
+            invited_accounts: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            owner_proofs: BTreeMap::new(),
             keys: BTreeMap::new(),
             key_acks: BTreeMap::new(),
             audit_events: BTreeMap::new(),
@@ -636,6 +646,146 @@ impl LinkStore for MemStore<'_> {
 
     fn delete_hosting_block(&mut self, subject: &HostTarget) -> TxResult<()> {
         self.state.hosting_blocks.remove(subject);
+        Ok(())
+    }
+
+    fn restore_hold(&mut self) -> TxResult<bool> {
+        Ok(self.state.restore_hold)
+    }
+
+    fn set_restore_hold(&mut self, hold: bool) -> TxResult<()> {
+        self.state.restore_hold = hold;
+        Ok(())
+    }
+
+    fn insert_invite(&mut self, invite: &Invite) -> TxResult<i64> {
+        let taken = |i: &Invite| i.code_hash == invite.code_hash;
+        if self.state.invites.values().any(taken) || invite.expires_at <= invite.created_at {
+            return Err(TxError::Invalid("constraint violation"));
+        }
+        let invite_id = self.state.invites.keys().last().map_or(1, |id| id + 1);
+        let row = Invite {
+            invite_id,
+            ..invite.clone()
+        };
+        self.state.invites.insert(invite_id, row);
+        Ok(invite_id)
+    }
+
+    fn update_invite(&mut self, invite: &Invite) -> TxResult<()> {
+        if invite.redeemed_at.is_some() != invite.redeemed_by.is_some() {
+            return Err(TxError::Invalid("constraint violation"));
+        }
+        let row = self
+            .state
+            .invites
+            .get_mut(&invite.invite_id)
+            .ok_or(TxError::Invalid("no such invite"))?;
+        row.redeemed_at = invite.redeemed_at;
+        row.redeemed_by = invite.redeemed_by.clone();
+        row.revoked_at = invite.revoked_at;
+        Ok(())
+    }
+
+    fn invite(&mut self, invite_id: i64) -> TxResult<Option<Invite>> {
+        Ok(self.state.invites.get(&invite_id).cloned())
+    }
+
+    fn invite_by_hash(&mut self, code_hash: &[u8; 32]) -> TxResult<Option<Invite>> {
+        let mut rows = self.state.invites.values();
+        Ok(rows.find(|i| i.code_hash == *code_hash).cloned())
+    }
+
+    fn invites(&mut self) -> TxResult<Vec<Invite>> {
+        Ok(self.state.invites.values().cloned().collect())
+    }
+
+    fn invited_account(&mut self, account_key: &str) -> TxResult<Option<InvitedAccount>> {
+        Ok(self.state.invited_accounts.get(account_key).cloned())
+    }
+
+    fn put_invited_account(&mut self, account: &InvitedAccount) -> TxResult<()> {
+        let same_principal = |a: &InvitedAccount| {
+            a.principal_id == account.principal_id && a.account_key != account.account_key
+        };
+        if self.state.invited_accounts.values().any(same_principal)
+            || !self.state.invites.contains_key(&account.invite_id)
+            || account.closed_at.is_some() != account.close_reason.is_some()
+        {
+            return Err(TxError::Invalid("constraint violation"));
+        }
+        self.state
+            .invited_accounts
+            .insert(account.account_key.clone(), account.clone());
+        Ok(())
+    }
+
+    fn device(&mut self, device_key: &DeviceKey) -> TxResult<Option<Device>> {
+        Ok(self.state.devices.get(device_key).cloned())
+    }
+
+    fn devices_of(&mut self, account_key: &str) -> TxResult<Vec<Device>> {
+        let mut rows: Vec<Device> = self
+            .state
+            .devices
+            .values()
+            .filter(|d| d.account_key == account_key)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|d| (d.linked_at, d.device_key));
+        Ok(rows)
+    }
+
+    fn live_devices(&mut self) -> TxResult<Vec<Device>> {
+        let mut rows: Vec<Device> = self
+            .state
+            .devices
+            .values()
+            .filter(|d| d.revoked_at.is_none())
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            (&a.account_key, a.linked_at, a.device_key).cmp(&(
+                &b.account_key,
+                b.linked_at,
+                b.device_key,
+            ))
+        });
+        Ok(rows)
+    }
+
+    fn insert_device(&mut self, device: &Device) -> TxResult<bool> {
+        let taken = |d: &Device| {
+            d.device_key == device.device_key || d.device_ref == device.device_ref
+        };
+        if self.state.devices.values().any(taken) {
+            return Ok(false);
+        }
+        self.state
+            .devices
+            .insert(device.device_key, device.clone());
+        Ok(true)
+    }
+
+    fn update_device(&mut self, device: &Device) -> TxResult<()> {
+        let row = self
+            .state
+            .devices
+            .get_mut(&device.device_key)
+            .ok_or(TxError::Invalid("no such device"))?;
+        row.last_used_at = device.last_used_at;
+        row.revoked_at = device.revoked_at;
+        Ok(())
+    }
+
+    fn owner_proof(&mut self, account_key: &str) -> TxResult<Option<OwnerProof>> {
+        Ok(self.state.owner_proofs.get(account_key).cloned())
+    }
+
+    fn put_owner_proof(&mut self, proof: &OwnerProof) -> TxResult<()> {
+        self.state
+            .owner_proofs
+            .insert(proof.account_key.clone(), proof.clone());
         Ok(())
     }
 

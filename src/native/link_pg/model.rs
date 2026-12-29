@@ -317,6 +317,13 @@ pub(crate) struct Lease {
     pub created_at: Ts,
     pub ended_at: Option<Ts>,
     pub end_reason: Option<i16>,
+    /// A seat of a 1.14d client.
+    pub classic: bool,
+    /// The key that proves the seat; `None` for a realm proof.
+    pub device_key: Option<Bytes>,
+    /// When the hub first had to take the player out, and why (`SeatEnd.reason`). Set once.
+    pub seat_end_at: Option<Ts>,
+    pub seat_end_reason: Option<i16>,
 }
 
 impl Lease {
@@ -421,6 +428,59 @@ pub(crate) struct DevMenuAccount {
     pub note: Option<String>,
     pub granted_at: Ts,
     pub updated_at: Ts,
+}
+
+pub(crate) type DeviceKey = [u8; 32];
+pub(crate) type DeviceRef = [u8; 8];
+
+/// A single-use invite. The code itself is never stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Invite {
+    pub invite_id: i64,
+    pub code_hash: [u8; 32],
+    pub issuer: String,
+    pub note: Option<String>,
+    /// A new device key for this invited account, instead of a new account.
+    pub for_account: Option<String>,
+    pub created_at: Ts,
+    pub expires_at: Ts,
+    pub redeemed_at: Option<Ts>,
+    pub redeemed_by: Option<String>,
+    pub revoked_at: Option<Ts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InvitedAccount {
+    pub account_key: String,
+    /// Random, never used again, kept when the player gets a new device key.
+    pub principal_id: Id16,
+    pub invite_id: i64,
+    pub created_at: Ts,
+    pub closed_at: Option<Ts>,
+    /// `SeatEnd.reason`: 2 invite revoked, 3 account closed.
+    pub close_reason: Option<i16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Device {
+    pub device_key: DeviceKey,
+    pub device_ref: DeviceRef,
+    pub account_key: String,
+    /// The identity it was linked under; `None` for a device of an invited account.
+    pub user_hash: Option<[u8; 32]>,
+    pub label: String,
+    pub linked_at: Ts,
+    pub last_used_at: Ts,
+    pub revoked_at: Option<Ts>,
+}
+
+/// The last good `0xE6` proof of an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerProof {
+    pub account_key: String,
+    pub user_hash: [u8; 32],
+    pub entitlements: u32,
+    pub proved_at: Ts,
 }
 
 /// Whom a hosting command is about.

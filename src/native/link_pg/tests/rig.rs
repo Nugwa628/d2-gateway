@@ -233,7 +233,7 @@ impl Rig for PgRig {
              DO $$ DECLARE t text; BEGIN
                FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'd2link' LOOP
                  EXECUTE format('DELETE FROM d2link.%I', t);
-                 EXECUTE format('INSERT INTO d2link.%I SELECT * FROM backup.%I', t, t);
+                 EXECUTE format('INSERT INTO d2link.%I OVERRIDING SYSTEM VALUE SELECT * FROM backup.%I', t, t);
                END LOOP;
              END $$",
         );

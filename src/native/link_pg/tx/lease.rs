@@ -216,6 +216,10 @@ pub(crate) fn t_grant(
         created_at: now,
         ended_at: None,
         end_reason: None,
+        classic: false,
+        device_key: None,
+        seat_end_at: None,
+        seat_end_reason: None,
     };
     if !s.insert_lease(&lease)? {
         s.rollback_to("grant_supersede")?;
