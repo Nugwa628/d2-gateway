@@ -16,6 +16,9 @@ use d2_transport::{
 };
 
 const MAX_KEYS: usize = 65_536;
+/// Device requests of an IPv6 /56 and a /48 together: one customer often owns that many /64 networks.
+const RATE_DEVICE_PER_V6_56: Rate = Rate::per_secs(60, 60);
+const RATE_DEVICE_PER_V6_48: Rate = Rate::per_secs(200, 60);
 
 /// Who a QUIC session belongs to. `peer` is the address at accept time, for the one-time address buckets only.
 #[derive(Clone)]
@@ -38,6 +41,8 @@ pub(super) struct Limits {
     login_account: Bucket<AccountKey>,
     // By device key: charged only after its signature was good, because the key is public.
     device: Bucket<[u8; 32]>,
+    device_v6_56: Bucket<u64>,
+    device_v6_48: Bucket<u64>,
     register_addr: Bucket<AddrKey>,
     register_conn: Bucket<ConnKey>,
     create_game: Bucket<AccountKey>,
@@ -69,6 +74,8 @@ impl Default for Limits {
             login_conn: Bucket::new(RATE_LOGIN_PER_CONN),
             login_account: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
             device: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
+            device_v6_56: Bucket::new(RATE_DEVICE_PER_V6_56),
+            device_v6_48: Bucket::new(RATE_DEVICE_PER_V6_48),
             register_addr: Bucket::new(RATE_REGISTER_PER_ADDR),
             register_conn: Bucket::new(RATE_REGISTER_PER_ADDR),
             create_game: Bucket::new(RATE_CREATE_GAME_PER_ACCOUNT),
@@ -93,10 +100,18 @@ impl Limits {
 
     /// One Redeem, Login or LinkClaim. Every one counts against the address: a connection may try many codes.
     pub(super) fn device_try(&self, origin: &Origin) -> bool {
-        // Charge both buckets, as `login` does.
+        // Charge every bucket, as `login` does.
         let by_addr = self.login_addr(origin.peer);
         let by_conn = self.login_conn.admit(ConnKey(origin.conn));
-        by_addr && by_conn
+        let by_net = match AddrKey::of(origin.peer) {
+            AddrKey::V4(_) => true,
+            AddrKey::V6Prefix64(net) => {
+                let by_56 = self.device_v6_56.admit(net >> 8);
+                let by_48 = self.device_v6_48.admit(net >> 16);
+                by_56 && by_48
+            }
+        };
+        by_addr && by_conn && by_net
     }
 
     pub(super) fn device_key(&self, key: &[u8; 32]) -> bool {
@@ -177,6 +192,31 @@ mod tests {
             .filter(|i| limits.register_addr(if i % 2 == 0 { a } else { b }))
             .count();
         assert_eq!(admitted, RATE_REGISTER_PER_ADDR.burst as usize);
+    }
+
+    #[test]
+    fn device_requests_are_counted_for_the_whole_network_of_a_customer() {
+        let admitted = |limits: &Limits, tries: u16, net: &dyn Fn(u16) -> [u16; 2]| {
+            let from = |n| {
+                let [c, d] = net(n);
+                limits.device_try(&Origin {
+                    conn: ConnId::next(),
+                    peer: std::net::Ipv6Addr::new(0x2001, 0xdb8, c, d, 0, 0, 0, 1).into(),
+                    peer_port: 0,
+                    limits: Arc::default(),
+                })
+            };
+            (0..tries).filter(|n| from(*n)).count()
+        };
+        let limits = Limits::default();
+        // A new /64 each time: first all of one /56, then all of one /48 and never the same /56.
+        let in_56 = admitted(&limits, 120, &|n| [1, n]);
+        // A few come back while a slow machine is still counting.
+        let around = |rate: Rate| (rate.burst as usize)..(rate.burst as usize + 20);
+        assert!(around(RATE_DEVICE_PER_V6_56).contains(&in_56), "{in_56}");
+        let in_48 = admitted(&limits, 256, &|n| [2, n << 8]);
+        assert!(around(RATE_DEVICE_PER_V6_48).contains(&in_48), "{in_48}");
+        assert_eq!(admitted(&limits, 1, &|_| [3, 0]), 1, "a neighbour");
     }
 
     #[test]

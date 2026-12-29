@@ -28,7 +28,10 @@ use super::{
 use crate::{
     native::{
         LinkHandle,
-        link_pg::tx::classic::{INVITED_MARKER, InviteCreated, InviteSpec, invite_code_hash},
+        link_pg::{
+            model::{Lease, LeaseState, Ts},
+            tx::classic::{INVITED_MARKER, InviteCreated, InviteSpec, invite_code_hash},
+        },
     },
     realm::RealmIdentity,
 };
@@ -146,6 +149,46 @@ impl World {
             account: account.into(),
             character: "Hero".into(),
         });
+    }
+
+    /// A seat that only the store knows, as after a restart of the gateway. It expires `left` microseconds from now.
+    fn stored_seat(&self, account: &str, device: Option<&DeviceKey>, left: i64) {
+        let row = |now: Ts| Lease {
+            lease_id: 1,
+            account_key: account.into(),
+            character_key: "hero".into(),
+            character_name: "Hero".into(),
+            stash_scope: format!("{account}:hcl"),
+            requires_stash: true,
+            owner_node: "node-a".into(),
+            lease_epoch: 1,
+            link_epoch: 1,
+            game_uid: 1,
+            offer_conn: Some(1),
+            ticket_nonce_hash: vec![1; 32],
+            identity_ref: vec![1; 16],
+            attempt_id: None,
+            taken_user_hash: None,
+            state: LeaseState::Active,
+            attached_mgen: None,
+            final_group_id: None,
+            last_save_seq: 0,
+            taken_at: Some(now),
+            unlisted_beats: 0,
+            expires_at: Ts(now.0 + left),
+            created_at: now,
+            ended_at: None,
+            end_reason: None,
+            classic: device.is_some(),
+            device_key: device.map(|key| key.public().to_vec()),
+            seat_end_at: None,
+            seat_end_reason: None,
+        };
+        let put = self.link.with(|link| {
+            let now = link.hub.auth_now().unwrap();
+            link.read(|s| s.put_lease(&row(now)))
+        });
+        put.unwrap();
     }
 
     fn unseat(&self) {
@@ -549,6 +592,30 @@ fn a_bad_signature_never_counts_against_the_key_it_names() {
 }
 
 #[test]
+fn one_key_signs_in_only_so_often_wherever_it_comes_from() {
+    let world = World::new();
+    drop(world.linked_phone(&key(1)));
+    let answers: Vec<_> = (0..14u8)
+        .map(|n| world.phone([n; 32]).ask(login(&key(1)), &key(1)))
+        .collect();
+    let welcome = signed_in(SignedInAs::Owner, "alice");
+    let good = answers.iter().filter(|a| **a == welcome).count();
+    // Its LinkClaim was the first of the ten.
+    assert!((9..12).contains(&good), "{answers:?}");
+    assert_eq!(reason(answers.last().unwrap()), Refusal::RateLimited);
+}
+
+#[test]
+fn between_the_password_and_the_proof_no_device_message_is_taken() {
+    for request in every_request() {
+        let world = World::new();
+        let mut waiting = world.peer(EXPORTER);
+        waiting.awaiting("alice");
+        assert!(waiting.step(request).is_err());
+    }
+}
+
+#[test]
 fn a_link_code_links_one_device_while_the_owner_stays_signed_in() {
     let world = World::new();
     let mut pc = world.alice();
@@ -801,6 +868,36 @@ fn while_the_phone_plays_its_owner_can_only_manage_it() {
 }
 
 #[test]
+fn a_seat_from_before_a_restart_still_holds_the_account() {
+    let world = World::new();
+    drop(world.linked_phone(&key(1)));
+    // The games of the new process know nothing of it.
+    world.stored_seat("alice", Some(&key(1)), 60_000_000);
+    let mut phone = world.phone([0x72; 32]);
+    let refused = phone.ask(login(&key(1)), &key(1));
+    assert_eq!(reason(&refused), Refusal::AccountInUse);
+    let mut pc = world.alice();
+    assert!(matches!(pc.session.phase, Phase::Managing { .. }));
+    assert!(pc.ticket().is_none());
+    // One that ran out holds nothing, also before the sweep has seen it.
+    world.stored_seat("alice", Some(&key(1)), 0);
+    assert!(pc.ticket().is_some());
+    drop(pc);
+    let back = phone.ask(login(&key(1)), &key(1));
+    assert_eq!(back, signed_in(SignedInAs::Owner, "alice"));
+}
+
+#[test]
+fn a_d2r_seat_from_before_a_restart_keeps_its_owner_out_no_more_than_today() {
+    let world = World::new();
+    drop(world.linked_phone(&key(1)));
+    world.stored_seat("alice", None, 60_000_000);
+    let mut pc = world.alice();
+    assert!(matches!(pc.session.phase, Phase::SignedIn { .. }));
+    assert!(pc.ticket().is_some());
+}
+
+#[test]
 fn of_two_managing_owners_one_wins() {
     let world = World::new();
     let _phone = world.linked_phone(&key(1));
@@ -864,6 +961,51 @@ fn a_revocation_ends_the_session_its_ticket_and_the_key() {
     let mut again = world.phone([0x73; 32]);
     let refused = again.ask(login(&key(1)), &key(1));
     assert_eq!(reason(&refused), Refusal::UnknownDevice);
+}
+
+#[test]
+fn a_revocation_in_the_middle_of_a_sign_in_wins() {
+    let world = World::new();
+    drop(world.linked_phone(&key(1)));
+    let mut phone = world.phone([0x72; 32]);
+    let device = || {
+        let devices = world.link.with(|link| link.devices("alice")).unwrap();
+        devices.into_iter().next().unwrap()
+    };
+    let mut unused = device();
+    unused.last_used_at = Ts(0);
+    let put = world
+        .link
+        .with(|link| link.read(|s| s.update_device(&unused)));
+    put.unwrap();
+    thread::scope(|scope| {
+        // The sign-in stops here after the store said yes.
+        let games = world.games.lock().unwrap();
+        let answer = scope.spawn(move || {
+            let answer = phone.ask(login(&key(1)), &key(1));
+            (
+                answer,
+                matches!(phone.peer.session.phase, Phase::SignedIn { .. }),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while device().last_used_at == Ts(0) {
+            assert!(std::time::Instant::now() < deadline, "no sign-in");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ended = world
+            .link
+            .with(|link| link.device_revoke("alice", &unused.device_ref));
+        world.classic.enforce(&ended.unwrap().unwrap());
+        drop(games);
+        let (answer, inside) = answer.join().unwrap();
+        assert_eq!(reason(&answer), Refusal::UnknownDevice);
+        assert!(!inside);
+    });
+    assert!(matches!(
+        world.alice().session.phase,
+        Phase::SignedIn { .. }
+    ));
 }
 
 #[test]

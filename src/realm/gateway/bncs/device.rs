@@ -26,7 +26,7 @@ use crate::{
     native::{
         LinkHandle,
         link_pg::{
-            TxResult,
+            TxError, TxResult,
             model::Lease,
             tx::classic::{
                 ClassicRefusal, DeviceHolder, DevicePrincipal, RedeemReq, SeatsEnded,
@@ -243,23 +243,19 @@ pub(super) enum Admission {
     InUse,
 }
 
-/// Whether every live seat of the account belongs to a device, and there is one.
-fn only_device_seats(link: &LinkHandle, account: &str) -> io::Result<bool> {
-    let leases = live_leases(link, account)?;
-    Ok(!leases.is_empty() && leases.iter().all(|by_device| *by_device))
-}
-
-/// The account's live leases; `true` for one that a device got.
+/// The account's live leases; `true` for one that a device got. After a restart only the store knows them.
 fn live_leases(link: &LinkHandle, account: &str) -> io::Result<Vec<bool>> {
     let accounts = [account.to_owned()];
-    link.with(|link| link.read(|s| s.live_leases_for(&accounts, &[])))
-        .map(|leases| {
-            leases
-                .iter()
-                .map(|lease| lease.device_key.is_some())
-                .collect()
-        })
-        .map_err(|_| io::Error::other("link store unavailable"))
+    link.with(|link| {
+        let now = link.hub.auth_now().map_err(TxError::Store)?;
+        let leases = link.read(|s| s.live_leases_for(&accounts, &[]))?;
+        Ok(leases
+            .iter()
+            .filter(|lease| lease.live(now))
+            .map(|lease| lease.device_key.is_some())
+            .collect())
+    })
+    .map_err(|_| io::Error::other("link store unavailable"))
 }
 
 /// Today's admission, except that an account that only devices hold stays manageable for its owner.
@@ -279,14 +275,16 @@ pub(super) fn admit_owner(
         Claimed::ByDevice => return Ok(Admission::HeldByDevice(account.into())),
         Claimed::No => return Ok(Admission::InUse),
     };
-    if !lock_games(games)?.account_busy(&lease)? {
-        return Ok(Admission::In(lease));
+    // The claim keeps new plans away, so whatever got a seat before this question is in the store by the next one.
+    let busy = lock_games(games)?.account_busy(&lease)?;
+    let seats = live_leases(link, &account)?;
+    if seats.contains(&true) {
+        return Ok(Admission::HeldByDevice(account.into()));
     }
-    drop(lease);
-    Ok(if only_device_seats(link, &account)? {
-        Admission::HeldByDevice(account.into())
-    } else {
+    Ok(if busy {
         Admission::InUse
+    } else {
+        Admission::In(lease)
     })
 }
 
@@ -567,6 +565,7 @@ impl<'a> Session<'a> {
         tickets: &Tickets,
         games: &Mutex<games::Games>,
     ) -> io::Result<Result<DeviceReply, DeviceRefusal>> {
+        let link = self.identity.as_ref().ok_or_else(invalid_request)?.link;
         let lease = match tickets.claim(holder.account_key.clone(), Some(gate.clone()), false)? {
             Claimed::Yes { lease, ended } => {
                 if let Some(ended) = ended {
@@ -581,9 +580,17 @@ impl<'a> Session<'a> {
             Claimed::ByDevice | Claimed::No => return Ok(Err(DeviceRefusal::AccountInUse)),
         };
         // After a Redeem a seat of the replaced key may still be ending: the realm logon waits for that.
-        if !redeemed && lock_games(games)?.account_busy(&lease)? {
+        if !redeemed
+            && (lock_games(games)?.account_busy(&lease)?
+                || !live_leases(link, &holder.account_key)?.is_empty())
+        {
             return Ok(Err(DeviceRefusal::AccountInUse));
         }
+        // A revocation since the store's verdict wins; a later one waits until this session is there to be closed.
+        let sign_in = gate.clone();
+        let Some(_change) = sign_in.enter() else {
+            return Ok(Err(DeviceRefusal::UnknownDevice));
+        };
         let channels = self.announced.as_ref().map_or(0, |a| a.channels);
         let reply = DeviceReply::SignedIn {
             principal: match holder.principal {

@@ -177,6 +177,24 @@ fn a_redemption_and_a_registration_at_once_have_one_winner() {
 
 #[test]
 #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
+fn a_redemption_meets_the_revocation_of_its_invite() {
+    let mut rig = PgRig::new();
+    let [first, second] = [1, 2].map(|code| invite(&mut rig, code).invite_id);
+    let revoking = |id: i64| -> Body<'static, InviteRevoked> {
+        Box::new(move |s, ctx| t_invite_revoke(s, ctx, id))
+    };
+    let (_, refused) = race(&mut rig, revoking(first), redeeming(1, "frodo", 0x41));
+    assert_eq!(refused, Err(ClassicRefusal::BadCode));
+    assert_eq!(kv(&mut rig, "realmd:gateway:account:frodo"), None);
+    // The other way round the revocation finds the new account and closes it.
+    let (redeemed, _) = race(&mut rig, redeeming(2, "sam", 0x42), revoking(second));
+    let key = redeemed.unwrap().holder.device_key;
+    let sign_in = rig.link(|l| l.device_sign_in(&key, MAX_AGE)).unwrap();
+    assert_eq!(sign_in, Err(ClassicRefusal::Banned));
+}
+
+#[test]
+#[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
 fn a_revocation_meets_a_grant_and_a_take() {
     let mut rig = PgRig::new();
     let holder = linked(&mut rig, "alice", 0x51);

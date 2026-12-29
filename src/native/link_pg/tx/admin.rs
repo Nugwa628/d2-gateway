@@ -919,6 +919,13 @@ pub(crate) fn apply_op(
         }
         JournalOp::AccountUnbind { account_key } => {
             s.delete_binding(account_key)?;
+            // Their keys are dead. The next owner must not see them, nor have them count against the limit.
+            for mut device in s.devices_of(account_key)? {
+                if device.revoked_at.is_none() {
+                    device.revoked_at = Some(now);
+                    s.update_device(&device)?;
+                }
+            }
         }
         JournalOp::DevMenuGrant { account_key, note } => {
             let granted_at = s

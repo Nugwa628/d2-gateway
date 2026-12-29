@@ -474,6 +474,43 @@ fn a_key_is_used_once_and_an_account_has_sixteen<R: Rig>(rig: &mut R) {
     );
 }
 
+fn an_unbound_account_starts_without_the_devices_of_its_last_owner<R: Rig>(rig: &mut R) {
+    for device in 0..MAX_DEVICES as u8 {
+        linked(rig, "alice", 0x70 + device);
+    }
+    let invited = invited(rig, 1, "frodo", 0x41);
+    rig.link(|l| l.unbind("alice")).unwrap();
+    let live = rig.link(|l| l.read(|s| s.live_devices())).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].device_key, invited.device_key);
+    assert!(
+        rig.link(|l| l.devices("alice"))
+            .unwrap()
+            .iter()
+            .all(|d| d.revoked_at.is_some())
+    );
+    // The same identity within the same microsecond: no key comes back, and there is room for new ones.
+    bind(rig, "alice");
+    prove(rig, "alice", 5);
+    assert_eq!(sign_in(rig, 0x70), Err(ClassicRefusal::UnknownDevice));
+    assert_eq!(
+        link_device(rig, "alice", 0x70),
+        Err(ClassicRefusal::NotAllowed)
+    );
+    assert!(link_device(rig, "alice", 0x60).is_ok());
+}
+
+fn an_unbinding_leaves_a_seat_alone_until_the_device_is_revoked<R: Rig>(rig: &mut R) {
+    let holder = linked(rig, "alice", 0x51);
+    let (s, g) = table(rig, &holder, "Iris");
+    let seat = seated(rig, &s, g, &holder, "Iris");
+    rig.link(|l| l.unbind("alice")).unwrap();
+    assert_eq!(lease(rig, seat.lease_id), seat);
+    let ended = revoke(rig, &holder).unwrap();
+    assert_eq!(ended.leases[0].lease_id, seat.lease_id);
+    assert!(lease(rig, seat.lease_id).seat_end_at.is_some());
+}
+
 fn unbinding_ends_a_device_for_good<R: Rig>(rig: &mut R) {
     let gone = Err(ClassicRefusal::UnknownDevice);
     // Bound to someone else within the same microsecond: only the identity tells.
@@ -1009,6 +1046,8 @@ scenarios!(
     linking_needs_a_bound_owner_with_a_fresh_proof,
     a_key_is_used_once_and_an_account_has_sixteen,
     unbinding_ends_a_device_for_good,
+    an_unbound_account_starts_without_the_devices_of_its_last_owner,
+    an_unbinding_leaves_a_seat_alone_until_the_device_is_revoked,
     a_grant_checks_the_device_in_its_own_transaction,
     a_grant_refuses_a_device_that_is_no_longer_valid,
     an_invited_player_sits_on_the_operators_nodes_only,
