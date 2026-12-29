@@ -641,12 +641,6 @@ impl LinkRuntime {
                 "1.14d seats are on: {} device(s), {} open invite(s)",
                 status.devices, status.open_invites
             );
-            if status.restore_hold {
-                eprintln!(
-                    "WARNING: after the restore no 1.14d device can sign in. Look through `d2-gateway device list`, \
-                     revoke what should not be there, then run `d2-gateway device confirm-restore`"
-                );
-            }
         }
         let hub_fp = identity.fingerprint();
         let fingerprint = d2_transport::format_fingerprint_hex(&hub_fp);
