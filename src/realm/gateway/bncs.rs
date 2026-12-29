@@ -51,6 +51,8 @@ pub(super) use tickets::Tickets;
 
 const CHANNEL: &str = "Diablo II USA-1";
 const INVALID_VERSION: u32 = 0x101;
+/// The most texts a 1.14d client takes in one profile; it asks for three.
+const MAX_PROFILE_TEXTS: usize = 64;
 
 fn random_word() -> io::Result<u32> {
     getrandom::u32().map_err(|_| io::Error::other("gateway randomness unavailable"))
@@ -625,6 +627,18 @@ impl<'a> Session<'a> {
                 }
                 return chat::handle_command(&self.chat, seat.id(), account, &request.text);
             }
+            // What the lobby of 1.14d sends on its own. Games are made over MCP, so the advert only needs its yes.
+            (SignedIn { .. }, Client::StartAdvEx3(_)) if self.announced.is_some() => {
+                bs::StartAdvEx3 { status: 0 }.into()
+            }
+            (SignedIn { .. }, Client::ReadUserData(request)) if self.announced.is_some() => {
+                empty_profile(&request)?.into()
+            }
+            (SignedIn { .. }, Client::CheckAd(_) | Client::WriteUserData(_))
+                if self.announced.is_some() =>
+            {
+                return Ok(Vec::new());
+            }
             // A game ending leaves the account signed in for the next MCP handoff.
             (
                 SignedIn { .. },
@@ -721,6 +735,21 @@ fn realms(realm: &str) -> bs::QueryRealms2 {
             description: "Local realm".into(),
         }],
     }
+}
+
+/// The realm keeps no profile texts. The client waits for an answer with the counts and the id of its request.
+fn empty_profile(request: &bc::ReadUserData) -> io::Result<bs::ReadUserData> {
+    let texts = request.accounts.len().saturating_mul(request.keys.len());
+    if texts > MAX_PROFILE_TEXTS {
+        return Err(invalid_request());
+    }
+    let count = |names: &[String]| u32::try_from(names.len()).map_err(|_| invalid_request());
+    Ok(bs::ReadUserData {
+        num_accounts: count(&request.accounts)?,
+        num_keys: count(&request.keys)?,
+        request_id: request.request_id,
+        values: vec![String::new(); texts],
+    })
 }
 
 /// Why a realm logon gets no ticket, whoever holds the account.

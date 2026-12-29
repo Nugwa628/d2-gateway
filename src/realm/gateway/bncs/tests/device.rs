@@ -24,7 +24,7 @@ use d2_tickets::{DeviceKey, ProofBinding};
 use d2_transport::ConnId;
 
 use super::{
-    identity::{ALICE, BOB, ENTITLEMENTS, EXPORTER, code},
+    identity::{ALICE, BOB, EXPORTER, code},
     *,
 };
 use crate::{
@@ -37,7 +37,7 @@ use crate::{
     },
     realm::RealmIdentity,
 };
-use fake::{FakeVm, memory_link, present};
+use fake::{FakeVm, memory_link};
 
 /// One realm with the switch on. Its connections share accounts, games, codes and limits.
 struct World {
@@ -747,25 +747,7 @@ fn codes_expire_and_are_forgotten_and_never_come_back() {
 #[test]
 fn an_announced_owner_is_a_1_14d_player_and_hosts_nothing() {
     let world = World::new();
-    let mut pc = world.peer(EXPORTER);
-    let server = pc.connect();
-    pc.announce();
-    assert_eq!(pc.register("alice", VERIFIER), bs::account_create::OK);
-    let replies = pc
-        .send(bc::LogonResponse2 {
-            account: "alice".into(),
-            client_token: CLIENT,
-            server_token: server,
-            password_proof: hash::password_proof(CLIENT, server, &VERIFIER),
-        })
-        .unwrap();
-    let Some(Server::RealmIdentityProof(bs::RealmIdentityProof::Challenge { challenge })) =
-        replies.last()
-    else {
-        panic!("expected the challenge")
-    };
-    let proof = present(challenge, EXPORTER, ALICE, ENTITLEMENTS);
-    assert_eq!(code(&pc.step(proof).unwrap()), RealmIdentityResult::Ok);
+    let mut pc = classic_owner(&world);
     let startup = pc.ticket().unwrap();
     assert!(matches!(
         pc.redeems(&startup),
@@ -1053,4 +1035,112 @@ fn a_new_key_for_an_invited_account_replaces_the_old_one_at_once() {
     assert!(found.peer.ticket().is_none(), "the old seat ends first");
     world.unseat();
     assert!(found.peer.ticket().is_some());
+}
+
+/// Alice at a 1.14d client with her own D2R files.
+fn classic_owner(world: &World) -> Peer {
+    let mut peer = world.peer(EXPORTER);
+    let server = peer.connect();
+    peer.announce();
+    let _ = peer.register("alice", VERIFIER);
+    let replies = peer.send(bc::LogonResponse2 {
+        account: "alice".into(),
+        client_token: CLIENT,
+        server_token: server,
+        password_proof: hash::password_proof(CLIENT, server, &VERIFIER),
+    });
+    let Ok(
+        [
+            _,
+            Server::RealmIdentityProof(bs::RealmIdentityProof::Challenge { challenge }),
+        ],
+    ) = replies.as_deref()
+    else {
+        panic!("expected the challenge")
+    };
+    let step = peer.prove(challenge, EXPORTER, ALICE).unwrap();
+    assert_eq!(code(&step), RealmIdentityResult::Ok);
+    peer
+}
+
+/// `0x1C` as `BnSend.cpp` writes it after a game was made: five numbers, the name, the password and an empty text.
+fn advert() -> Client {
+    let body = [&[0; 20][..], b"Arena\0", b"\0", b"\0"].concat();
+    let advert = Client::decode(0x1C, &body).unwrap();
+    assert!(matches!(&advert, Client::StartAdvEx3(sent) if sent.game_name == "Arena"));
+    advert
+}
+
+fn profile_request(keys: usize) -> bc::ReadUserData {
+    bc::ReadUserData {
+        request_id: 1,
+        accounts: vec!["alice".into()],
+        keys: vec!["profile\\sex".into(); keys],
+    }
+}
+
+fn lobby_messages() -> [Client; 4] {
+    [
+        advert(),
+        bc::CheckAd::default().into(),
+        profile_request(3).into(),
+        bc::WriteUserData::default().into(),
+    ]
+}
+
+#[test]
+fn the_lobby_of_a_1_14d_client_stays_open_after_it_made_a_game() {
+    let world = World::new();
+    let seats: [fn(&World) -> Peer; 2] = [classic_owner, |world| world.linked_phone(&key(1)).peer];
+    for sign_in in seats {
+        let mut peer = sign_in(&world);
+        let reply = peer.one(advert());
+        assert_eq!(reply, bs::StartAdvEx3 { status: 0 }.into());
+        assert_eq!(reply.encode_body().unwrap(), [0; 4]);
+        assert!(peer.send(bc::CheckAd::default()).unwrap().is_empty());
+        assert!(peer.send(bc::WriteUserData::default()).unwrap().is_empty());
+        let Server::ReadUserData(profile) = peer.one(profile_request(3)) else {
+            panic!("expected the profile")
+        };
+        assert_eq!(
+            (profile.num_accounts, profile.num_keys, profile.request_id),
+            (1, 3, 1)
+        );
+        assert_eq!(profile.values, [""; 3]);
+        // The answer never grows with the product of two counts.
+        assert!(peer.send(profile_request(65)).is_err());
+        assert!(matches!(peer.one(bc::Ping { cookie: 5 }), Server::Ping(_)));
+        assert!(matches!(
+            peer.one(bc::EnterChat::default()),
+            Server::EnterChat(_)
+        ));
+        let startup = peer.ticket().expect("a ticket for the realm");
+        assert!(peer.redeems(&startup).is_some());
+    }
+}
+
+#[test]
+fn only_a_signed_in_1_14d_client_gets_an_answer_to_its_lobby_messages() {
+    let world = World::new();
+    for message in lobby_messages() {
+        // The switch is off, or on and a D2R client signed in.
+        let mut off = world.peer_from(EXPORTER, IpAddr::from([203, 0, 113, 1]));
+        let nonce = off.awaiting("alice");
+        off.prove(&nonce, EXPORTER, ALICE).unwrap();
+        assert!(off.step(message.clone()).is_err(), "{message:?}");
+        drop(off);
+        assert!(world.alice().step(message.clone()).is_err(), "{message:?}");
+
+        // Announced, but not signed in.
+        let mut early = world.phone(EXPORTER);
+        assert!(early.peer.step(message).is_err());
+    }
+
+    let _phone = world.linked_phone(&key(1));
+    world.seat("alice");
+    let mut managing = classic_owner(&world);
+    assert!(matches!(managing.session.phase, Phase::Managing { .. }));
+    for message in lobby_messages() {
+        assert!(managing.send(message).unwrap().is_empty());
+    }
 }
