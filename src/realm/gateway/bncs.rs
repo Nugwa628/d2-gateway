@@ -588,7 +588,10 @@ impl<'a> Session<'a> {
                 return chat::handle_command(&self.chat, seat.id(), account, &request.text);
             }
             // A game ending leaves the account signed in for the next MCP handoff.
-            (SignedIn { .. }, Client::LeaveGame(_) | Client::Other { .. }) => {
+            (
+                SignedIn { .. },
+                Client::LeaveGame(_) | Client::DeviceAuth(_) | Client::Other { .. },
+            ) => {
                 return Ok(Vec::new());
             }
             (

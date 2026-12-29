@@ -874,6 +874,8 @@ impl LiveSession {
             | ControlFrame::HeartbeatAck(_)
             | ControlFrame::Request(_)
             | ControlFrame::SeatOffer(_)
+            | ControlFrame::ClassicSeatOffer(_)
+            | ControlFrame::SeatTakeDevice(_)
             | ControlFrame::SeatClaimAck { .. }
             | ControlFrame::SeatTakeAck { .. }
             | ControlFrame::SeatAbortAck { .. }
