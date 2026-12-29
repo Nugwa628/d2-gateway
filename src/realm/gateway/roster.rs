@@ -3,7 +3,7 @@
 
 mod native34;
 #[cfg(test)]
-mod native34_tests;
+pub(super) mod native34_tests;
 
 pub(super) use native34::{FLAG_ROTW, WARLOCK};
 

@@ -39,6 +39,8 @@ use crate::{
 };
 use d2_save::d2r::game_version;
 
+mod classic;
+
 const ADVERTISED: &str = "203.0.113.7";
 
 fn hero() -> Selected {

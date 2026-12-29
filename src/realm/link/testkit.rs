@@ -1,7 +1,7 @@
 //! A hub over the in-memory `d2link` store with virtual time, enrolled nodes and seeded realm data, shared by the link and gateway tests.
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -12,7 +12,10 @@ use std::{
 use d2_bnet::mcp_client::char_flags;
 use d2_link::{
     SeatRecord,
-    control::{self as ctl, ControlFrame, CreateGameRequest, HeldLease, LocalSeatState, SeatOffer},
+    control::{
+        self as ctl, ClassicSeatOffer, ControlFrame, CreateGameRequest, EDITION_MASK_CLASSIC_SEATS,
+        HeldLease, LocalSeatState, SeatOffer,
+    },
 };
 use d2_realm::GsEndpoint;
 use d2_save::{
@@ -36,11 +39,13 @@ use crate::native::{
         tx::{
             Policy, Session,
             admin::NodeSpec,
+            classic::{DeviceHolder, InviteCreated, InviteSpec, RedeemReq, invite_code_hash},
             games::{OpenOutcome, ReserveOutcome, ReserveReq},
-            lease::{ClaimOutcome, GrantOutcome, GrantReq, TakeOutcome},
+            lease::{ClaimOutcome, ClassicSeat, GrantOutcome, GrantReq, TakeOutcome},
         },
     },
 };
+use crate::realm::gateway::{ClassicPolicy, ClassicRealm};
 
 pub(crate) const T0: Ts = Ts(1_700_000_000_000_000);
 pub(crate) const MODE: &str = "hcl";
@@ -53,7 +58,9 @@ pub(crate) struct Rig {
     pub(crate) hub: LinkHub,
     pub(crate) clock: ManualClock,
     pub(crate) keys: tempfile::TempDir,
-    pub(crate) _journal: tempfile::TempDir,
+    journal: tempfile::TempDir,
+    mirror: MemMirror,
+    classic: OnceLock<Arc<ClassicRealm>>,
 }
 
 impl Rig {
@@ -70,32 +77,54 @@ impl Rig {
         )
         .unwrap();
         let clock = ManualClock::new(T0);
-        let mut backend = MemBackend {
-            state: MemState::new(Namespace::Native34, [9; 16]),
-        };
-        let hub = Hub::start(
-            &mut backend,
-            Settings {
-                dir: journal.path().to_owned(),
-                mirror: Box::new(MemMirror::default()),
-                clock: Box::new(clock.clone()),
-                policy: Policy::REMOTE,
-                restore_generation: None,
-            },
-        )
-        .unwrap();
-        let hub = LinkHub::new(
-            LinkHandle::in_memory(hub, backend),
-            Some(keys.path().to_owned()),
-            config,
-        )
-        .unwrap();
+        let mirror = MemMirror::default();
+        let state = MemState::new(Namespace::Native34, [9; 16]);
         Self {
-            hub,
+            hub: start_hub(state, &journal, &mirror, &clock, &keys, config),
             clock,
             keys,
-            _journal: journal,
+            journal,
+            mirror,
+            classic: OnceLock::new(),
         }
+    }
+
+    /// The gateway stops and starts again without `--classic-seats`, on the same database and journal.
+    /// The connections must be gone: the old hub holds the journal while anybody uses it.
+    pub(crate) fn restarted_without_the_switch(mut self) -> Self {
+        let state = self
+            .hub
+            .link()
+            .with_mem(|_, backend| backend.state.clone())
+            .unwrap();
+        self.classic = OnceLock::new();
+        drop(self.hub);
+        self.hub = start_hub(
+            state,
+            &self.journal,
+            &self.mirror,
+            &self.clock,
+            &self.keys,
+            HubConfig::default(),
+        );
+        self
+    }
+
+    /// A gateway that runs with `--classic-seats`.
+    pub(crate) fn classic() -> Self {
+        Self::new().switched_on(ClassicPolicy::default())
+    }
+
+    pub(crate) fn switched_on(self, policy: ClassicPolicy) -> Self {
+        let realm = self
+            .classic
+            .get_or_init(|| Arc::new(ClassicRealm::new(policy)));
+        self.hub.attach_classic(realm).unwrap();
+        self
+    }
+
+    pub(crate) fn realm(&self) -> &Arc<ClassicRealm> {
+        self.classic.get().expect("the switch is on")
     }
 
     pub(crate) fn link<T>(&self, body: impl FnOnce(&mut Link<'_>) -> T) -> T {
@@ -200,6 +229,27 @@ impl Rig {
     }
 }
 
+fn start_hub(
+    state: MemState,
+    journal: &tempfile::TempDir,
+    mirror: &MemMirror,
+    clock: &ManualClock,
+    keys: &tempfile::TempDir,
+    config: HubConfig,
+) -> LinkHub {
+    let mut backend = MemBackend { state };
+    let settings = Settings {
+        dir: journal.path().to_owned(),
+        mirror: Box::new(mirror.clone()),
+        clock: Box::new(clock.clone()),
+        policy: Policy::REMOTE,
+        restore_generation: None,
+    };
+    let hub = Hub::start(&mut backend, settings).unwrap();
+    let handle = LinkHandle::in_memory(hub, backend);
+    LinkHub::new(handle, Some(keys.path().to_owned()), config).unwrap()
+}
+
 pub(crate) fn endpoint(fp: u8) -> GsEndpoint {
     GsEndpoint {
         player_hosted: false,
@@ -236,6 +286,8 @@ pub(crate) struct Node {
     pub(crate) nonce: u8,
     pub(crate) generation: u64,
     pub(crate) incarnation: Id16,
+    /// The edition mask of its `Hello`, the announcement of 1.14d seats included.
+    pub(crate) editions: u16,
 }
 
 pub(crate) struct Conn {
@@ -286,7 +338,13 @@ impl Node {
             nonce: boot,
             generation: 0,
             incarnation: ZERO_ID,
+            editions: 0b111,
         }
+    }
+
+    pub(crate) fn announcing(mut self) -> Self {
+        self.editions |= EDITION_MASK_CLASSIC_SEATS;
+        self
     }
 
     pub(crate) fn hello(
@@ -303,7 +361,7 @@ impl Node {
             protocol: 1,
             data_hash: [0; 32],
             manifest: [0; 32],
-            edition_mask: 0b111,
+            edition_mask: self.editions,
             boot_id: [self.boot; 16],
             hello_nonce: [nonce; 16],
             attempt_no: attempt,
@@ -354,8 +412,16 @@ impl Conn {
 
 /// An enrolled node that is up with its first boot.
 pub(crate) fn up(rig: &Rig, id: &str, gsid: i32, fp: u8, boot: u8) -> (Node, Conn) {
-    rig.enroll(id, gsid, fp);
-    let mut node = Node::new(id, fp, boot);
+    up_node(rig, gsid, Node::new(id, fp, boot))
+}
+
+/// [`up`] for a node that announces 1.14d seats.
+pub(crate) fn up_classic(rig: &Rig, id: &str, gsid: i32, fp: u8, boot: u8) -> (Node, Conn) {
+    up_node(rig, gsid, Node::new(id, fp, boot).announcing())
+}
+
+fn up_node(rig: &Rig, gsid: i32, mut node: Node) -> (Node, Conn) {
+    rig.enroll(&node.id, gsid, node.fp);
     let (conn, _) = node.connect(rig);
     // The rate limit separates two fresh boots of one node.
     rig.secs(11);
@@ -517,6 +583,92 @@ pub(crate) fn seat(
     rig.lease(lease.lease_id)
 }
 
+// ---- 1.14d players -------------------------------------------------------------------------------------------------
+
+fn device_key(tag: u8) -> [u8; 32] {
+    d2_tickets::DeviceKey::from_seed(&[tag; 32]).public()
+}
+
+/// An invited account whose device has the key of the seed `[tag; 32]`.
+pub(crate) fn invited(rig: &Rig, account: &str, tag: u8) -> DeviceHolder {
+    let code_hash = invite_code_hash(&[tag; 10]);
+    let spec = InviteSpec {
+        code_hash,
+        issuer: "operator".into(),
+        note: None,
+        ttl: Duration::from_secs(3600),
+        for_account: None,
+    };
+    let created = rig.link(|l| l.invite_create(&spec)).unwrap();
+    assert!(matches!(created, InviteCreated::Created(_)));
+    let request = RedeemReq {
+        code_hash,
+        account: account.to_owned(),
+        device_key: device_key(tag),
+        label: "Pocket".into(),
+        principal_id: [tag; 16],
+    };
+    rig.link(|l| l.redeem(&request)).unwrap().unwrap().holder
+}
+
+/// A phone with the key of the seed `[tag; 32]`, linked to `account` of [`USER`] whose last proof showed `entitlements`.
+pub(crate) fn linked(rig: &Rig, account: &str, tag: u8, entitlements: u32) -> DeviceHolder {
+    rig.link(|l| l.bind(account, USER)).unwrap();
+    assert!(
+        rig.link(|l| l.record_owner_proof(account, USER, entitlements))
+            .unwrap()
+    );
+    let max_age = ClassicPolicy::default().owner_proof_max_age;
+    rig.link(|l| l.device_link(account, device_key(tag), "Phone", max_age))
+        .unwrap()
+        .unwrap()
+}
+
+pub(crate) fn by_device(holder: &DeviceHolder) -> ClassicSeat {
+    ClassicSeat::Device {
+        key: holder.device_key,
+        proof_max_age: ClassicPolicy::default().owner_proof_max_age,
+    }
+}
+
+/// A granted 1.14d seat that nobody claimed yet. The ticket nonce is `[conn; 16]`.
+pub(crate) fn classic_offer(
+    rig: &Rig,
+    node: &Node,
+    game_uid: i64,
+    (account, name): (&str, &str),
+    identity_ref: Id16,
+    seat: &ClassicSeat,
+    conn: u8,
+) -> Lease {
+    seed_character(rig, account, name);
+    let key_id = i16::from(
+        rig.hub
+            .active_signing_key()
+            .unwrap_or_else(|| rig.rotate_key()),
+    );
+    let session = node.session();
+    rig.link(|l| l.ack_key(&session, key_id)).unwrap();
+    let request = GrantReq {
+        node_id: node.id.clone(),
+        expected_link_epoch: session.generation,
+        key_id,
+        account: account.to_owned(),
+        character: name.to_owned(),
+        stash_mode: MODE.to_owned(),
+        requires_stash: true,
+        game_uid,
+        offer_conn: Some(i64::from(conn)),
+        ticket_nonce_hash: sha256(&[conn; 16]).to_vec(),
+        identity_ref,
+    };
+    let (outcome, _) = rig.link(|l| l.grant_classic(&request, seat)).unwrap();
+    let GrantOutcome::Granted { lease, .. } = outcome else {
+        panic!("grant refused: {outcome:?}")
+    };
+    lease
+}
+
 // ---- a simulated game node -----------------------------------------------------------------------------------
 
 /// What a game node did, as the hub saw it.
@@ -524,6 +676,7 @@ pub(crate) fn seat(
 pub(crate) struct Seen {
     pub(crate) creates: Vec<CreateGameRequest>,
     pub(crate) offers: Vec<(SeatOffer, SeatRecord)>,
+    pub(crate) classic_offers: Vec<(ClassicSeatOffer, SeatRecord)>,
     pub(crate) punch_hints: Vec<d2_link::PunchHint>,
 }
 
@@ -612,12 +765,20 @@ impl Sim {
                                 }));
                             }
                         }
-                        Outbound::Offer {
-                            frame: ControlFrame::SeatOffer(offer),
-                            record,
-                        } => {
+                        Outbound::Offer { frame, record } => {
                             let decoded = SeatRecord::decode(&record).unwrap();
-                            lock(&seen).offers.push((offer.clone(), decoded));
+                            let offer = match frame {
+                                ControlFrame::SeatOffer(offer) => {
+                                    lock(&seen).offers.push((offer.clone(), decoded));
+                                    offer
+                                }
+                                ControlFrame::ClassicSeatOffer(classic) => {
+                                    let offer = classic.offer.clone();
+                                    lock(&seen).classic_offers.push((classic, decoded));
+                                    offer
+                                }
+                                other => panic!("no offer: {other:?}"),
+                            };
                             Self::wait(&script, "offer");
                             let ok = lock(&script).ack;
                             let _ = conn.handler.on_frame(ControlFrame::SeatOfferAck {

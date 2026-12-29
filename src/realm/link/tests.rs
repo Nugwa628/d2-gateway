@@ -4569,5 +4569,6 @@ fn resolve_hub_addrs_fails_closed_when_public_endpoint_cannot_resolve() {
     assert!(cli::resolve_hub_addrs(None, "0.0.0.0:6114".parse().unwrap()).is_empty());
 }
 
+mod classic;
 #[cfg(feature = "quic")]
 mod quic;

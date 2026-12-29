@@ -119,7 +119,7 @@ fn fixture(request: &mc::CharCreate) -> D2rSave {
     fixture_with_edition(request, game_version::WARLOCK)
 }
 
-fn factory(request: &mc::CharCreate, edition: u8, _: u32) -> Option<Vec<u8>> {
+pub(in crate::realm::gateway) fn factory(request: &mc::CharCreate, edition: u8, _: u32) -> Option<Vec<u8>> {
     fixture_with_edition(request, edition)
         .encode_native(&Empty)
         .ok()
@@ -150,7 +150,7 @@ fn inspect_save(save: D2rSave) -> Option<Inspected> {
     })
 }
 
-fn inspect(bytes: &[u8]) -> Option<Inspected> {
+pub(in crate::realm::gateway) fn inspect(bytes: &[u8]) -> Option<Inspected> {
     inspect_save(D2rSave::parse_native(bytes, &Empty).ok()?)
 }
 
@@ -160,7 +160,7 @@ fn inspect_extended(bytes: &[u8]) -> Option<Inspected> {
 
 // Stand-in for a class-aware encoder. Exercise the public decoder's documented
 // class + 1 field without requiring a newer protocol crate to run these tests.
-fn fixture_encoder(summary: &CharacterSummary, count: u16) -> WireResult<CBytes> {
+pub(in crate::realm::gateway) fn fixture_encoder(summary: &CharacterSummary, count: u16) -> WireResult<CBytes> {
     let mut base = summary.clone();
     base.class = 0;
     let mut encoded = encode_character(&base, count)?;
@@ -168,7 +168,7 @@ fn fixture_encoder(summary: &CharacterSummary, count: u16) -> WireResult<CBytes>
     Ok(encoded)
 }
 
-fn native(encode_d2r: Option<Encoder>) -> Profile<'static> {
+pub(in crate::realm::gateway) fn native(encode_d2r: Option<Encoder>) -> Profile<'static> {
     Profile::Native34 {
         inspect: &inspect,
         starter: Some(&factory),

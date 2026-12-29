@@ -946,6 +946,7 @@ mod tests {
     };
     use std::net::SocketAddr;
 
+    mod classic;
     mod link;
 
     struct Peer {
