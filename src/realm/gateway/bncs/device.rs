@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddrV4,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,7 @@ use crate::{
         LinkHandle,
         link_pg::{
             TxResult,
+            model::Lease,
             tx::classic::{
                 ClassicRefusal, DeviceHolder, DevicePrincipal, RedeemReq, SeatsEnded,
                 invite_code_hash,
@@ -35,6 +36,8 @@ use crate::{
     },
     realm::gateway::{games, lock_games},
 };
+
+type EndSeats = dyn Fn(&[Lease]) + Send + Sync;
 
 const LINK_CODE_TTL: Duration = Duration::from_secs(MAX_LINK_CODE_SECS as u64);
 
@@ -53,6 +56,8 @@ pub(crate) fn ref_text(device: &[u8; 8]) -> String {
 pub(crate) struct ClassicRealm {
     pub policy: ClassicPolicy,
     codes: LinkCodes,
+    /// Asks the nodes to let the players of these leases go.
+    end_seats: OnceLock<Box<EndSeats>>,
     sessions: Mutex<HashMap<[u8; 32], Vec<Weak<SessionGate>>>>,
 }
 
@@ -61,6 +66,7 @@ impl ClassicRealm {
         Self {
             policy,
             codes: LinkCodes::default(),
+            end_seats: OnceLock::new(),
             sessions: Mutex::default(),
         }
     }
@@ -91,6 +97,14 @@ impl ClassicRealm {
     /// Never call it with the locks of games or tickets held.
     pub(crate) fn enforce(&self, ended: &SeatsEnded) {
         self.end_sessions(&ended.devices);
+        if let Some(end_seats) = self.end_seats.get() {
+            end_seats(&ended.leases);
+        }
+    }
+
+    /// How `enforce` reaches the nodes; the first caller, the hub, stays.
+    pub(crate) fn on_ended_seats(&self, end_seats: Box<EndSeats>) {
+        let _ = self.end_seats.set(end_seats);
     }
 
     /// End every session of these devices, after their revocation is stored. When this returns, no change of theirs is

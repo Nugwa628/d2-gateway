@@ -50,6 +50,7 @@ const INCOMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
 // A final reply on a QUIC stream must reach the peer before the stream is dropped.
 const FINAL_DRAIN: Duration = Duration::from_secs(2);
 
+pub(crate) use bncs::{ClassicPolicy, ClassicRealm};
 #[cfg(feature = "quic")]
 pub use quic::QuicConfig;
 #[cfg(feature = "quic")]
