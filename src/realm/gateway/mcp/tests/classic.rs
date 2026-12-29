@@ -229,6 +229,45 @@ fn edition_3_needs_a_proof_the_owners_last_proof_or_the_operators_word() {
 }
 
 #[test]
+fn a_phone_without_the_dlc_plays_no_edition_3_hero_that_is_there_already() {
+    let rig = Rig::classic();
+    let (_node, mut conn) = up_classic(&rig, "node-a", 3, 0x11, 1);
+    let key = rig.rotate_key();
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let _sim = Sim::start(conn);
+    let with = device(linked(&rig, "alice", 0xD1, 5));
+    let without = device(linked(&rig, "alice", 0xD2, 1));
+    let (mut peer, _service) = realm(&rig);
+    peer.plays_as("alice", &with);
+    assert_eq!(peer.makes(IRIS, 1, roster::FLAG_ROTW), result::OK);
+    let image = image_as(IRIS.as_bytes(), 1, game_version::WARLOCK, 0);
+    seed_character_as(&rig, "alice", IRIS, "e3:sc", image);
+    // The same request from both phones, first to make the game and then to join it.
+    for (phone, expected) in [(&without, result::LOGON_FAILED), (&with, result::OK)] {
+        peer.plays_as("alice", phone);
+        assert_eq!(peer.picks(IRIS), result::OK);
+        let Server::CreateGame(reply) = peer.one(create_game()) else {
+            panic!("a CreateGame answer")
+        };
+        assert_eq!(reply.result, expected);
+    }
+    for (phone, expected) in [(&without, result::LOGON_FAILED), (&with, result::OK)] {
+        peer.plays_as("alice", phone);
+        assert_eq!(peer.picks(IRIS), result::OK);
+        let join = mc::JoinGame {
+            request_id: 63,
+            game_name: "Arena".into(),
+            password: String::new(),
+        };
+        let replies = peer.send(join).unwrap();
+        let Some(Server::JoinGame(reply)) = replies.last() else {
+            panic!("a JoinGame answer")
+        };
+        assert_eq!(reply.result, expected);
+    }
+}
+
+#[test]
 fn an_ended_sign_in_changes_no_hero_and_starts_no_game() {
     let rig = Rig::classic();
     let guest = device(invited(&rig, "frodo", 0xD1));

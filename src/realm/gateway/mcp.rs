@@ -888,9 +888,15 @@ impl Lobby {
             Client::JoinGame(request) => {
                 let joined = match selected {
                     Ok(hero) => {
+                        let gate = seat.principal.gate().cloned();
                         let joined =
                             games.join(&hero, &request, rotw_allowed, self.quic.is_some(), seat)?;
                         if joined.reply.result == result::OK {
+                            // The sign-in may have ended since the game let the seat go.
+                            let _change = match &gate {
+                                Some(gate) => Some(gate.enter().ok_or_else(signed_out)?),
+                                None => None,
+                            };
                             self.selection
                                 .as_mut()
                                 .expect("refreshed selection")

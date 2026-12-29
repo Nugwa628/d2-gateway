@@ -411,9 +411,18 @@ impl Gateway {
                             return Ok(());
                         }
                         let request = McpClient::decode(frame.id, frame.body).map_err(malformed)?;
-                        for reply in
-                            mcp.handle(request, &mut store, &self.tickets, &self.games, &self.chat)?
-                        {
+                        let replies = mcp.handle(
+                            request,
+                            &mut store,
+                            &self.tickets,
+                            &self.games,
+                            &self.chat,
+                        )?;
+                        // Nor does a revoked device hear an answer that was on its way.
+                        if mcp.ended() {
+                            return Ok(());
+                        }
+                        for reply in replies {
                             let body = reply.encode_body().map_err(malformed)?;
                             stream.write_all(&mcp_frame(reply.id(), &body).map_err(malformed)?)?;
                         }

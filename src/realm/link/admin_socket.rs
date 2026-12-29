@@ -197,6 +197,9 @@ fn execute_classic(hub: &LinkHub, cmd: &ClassicCmd) -> Result<String, String> {
     }
     if let Some(realm) = hub.classic_realm() {
         realm.enforce(&done.ended);
+    } else {
+        // Without the switch nobody is signed in, but a seat from before may still be open.
+        hub.end_seats(&done.ended.leases);
     }
     if matches!(cmd, ClassicCmd::Status) {
         let nodes = hub.online_nodes();

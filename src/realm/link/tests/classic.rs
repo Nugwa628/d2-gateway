@@ -1370,6 +1370,29 @@ mod live {
     }
 
     #[test]
+    fn a_live_revocation_reaches_the_node_also_without_the_switch() {
+        let rig = Rig::new();
+        let (node, conn) = up_classic(&rig, "node-a", 3, 0x11, 1);
+        let game = open_game(&rig, &node, 1);
+        let phone = invited(&rig, "frodo", PHONE);
+        let identity = phone.principal.identity_ref();
+        let seat = by_device(&phone);
+        let offer = classic_offer(&rig, &node, game, ("frodo", "Iris"), identity, &seat, 1);
+        conn.inbox.drain();
+        with_socket(&rig, |ask| {
+            let said = ask(ClassicCmd::DeviceRevoke {
+                account: "frodo".into(),
+                device: phone.device_ref,
+            });
+            assert!(said.is_ok(), "{said:?}");
+        });
+        // The offer is over, so no sweep will ever speak of it.
+        assert_eq!(rig.lease(offer.lease_id).state, LeaseState::Released);
+        let end = seat_end(&offer, SeatEndReason::DeviceRevoked);
+        assert_eq!(frames(conn.inbox.drain()), [end]);
+    }
+
+    #[test]
     fn a_gateway_without_the_switch_makes_no_invite_and_unbinds_nobody_while_it_runs() {
         let rig = Rig::new();
         linked(&rig, "alice", PHONE, 5);
