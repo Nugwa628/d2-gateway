@@ -614,7 +614,7 @@ pub(crate) fn t_seat_ends(s: &mut dyn LinkStore, ctx: &mut Ctx<'_>) -> TxResult<
     Ok(due)
 }
 
-fn age(now: Ts, at: Ts) -> Duration {
+pub(crate) fn age(now: Ts, at: Ts) -> Duration {
     Duration::from_micros(u64::try_from(now.0.saturating_sub(at.0)).unwrap_or(0))
 }
 

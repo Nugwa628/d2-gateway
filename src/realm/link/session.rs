@@ -34,9 +34,10 @@ use crate::native::link_pg::{
     model::{AuditAlertRow, AuditEventRow, Id16, Node, Refusal, Ts, refuse},
     tx::{
         Session,
+        classic::age,
         games::{CloseOutcome, GameVerdict as StoredVerdict, OpenOutcome},
         hello::{HelloOutcome, Welcome},
-        lease::{AbortOutcome, ClaimOutcome, KeyAckOutcome, TakeOutcome},
+        lease::{AbortOutcome, ClaimOutcome, DeviceTake, EntOutcome, KeyAckOutcome, TakeOutcome},
         owns,
         soj::{self, SojPosition},
     },
@@ -422,6 +423,10 @@ pub(crate) struct LiveSession {
     meta: Mutex<NodeMeta>,
     observed_addr: Mutex<Option<SocketAddr>>,
     cert_sha256: [u8; 32],
+    /// Bit 15 of its `Hello`.
+    announced_classic: bool,
+    /// When this link was welcomed, on the hub's clock.
+    up_since: Option<Ts>,
     endpoint: Mutex<GsEndpoint>,
     acked: Mutex<BTreeSet<u8>>,
     audit: Mutex<AuditState>,
@@ -454,6 +459,15 @@ impl LiveSession {
         self.cert_sha256
     }
 
+    /// Whether the forms of a 1.14d seat may be used on this link: both sides have them switched on.
+    pub(super) fn classic_seats(&self) -> bool {
+        self.announced_classic && self.hub.classic_policy().is_some()
+    }
+
+    pub(super) fn up_for(&self, now: Ts) -> Option<Duration> {
+        self.up_since.map(|since| age(now, since))
+    }
+
     pub(super) fn update_meta(&self, node: &Node) {
         let mut meta = lock(&self.meta);
         meta.region = node.region.clone();
@@ -483,6 +497,7 @@ impl LiveSession {
             label: meta.label,
             host_name: meta.host_name,
             observed_addr: *lock(&self.observed_addr),
+            classic_seats: self.classic_seats(),
         }
     }
 
@@ -739,22 +754,7 @@ impl LiveSession {
                     attempt_id,
                     verdict,
                 };
-                if self
-                    .hub
-                    .config()
-                    .expected_manifest
-                    .is_some_and(|expected| expected != negotiated_manifest)
-                {
-                    // A player on another mod build never takes the seat.
-                    let aborted =
-                        self.tx(|l| l.abort_seat(&self.session, lease, epoch, &attempt_id));
-                    if let Err(error @ TxError::Refuse(_)) = aborted {
-                        return self.fail(error);
-                    }
-                    self.send(ack(SeatTakeVerdict::Lost));
-                    return Flow::Continue;
-                }
-                let result = self.tx(|l| {
+                self.take_seat(lease, epoch, &attempt_id, &negotiated_manifest, ack, |l| {
                     l.take(
                         &self.session,
                         lease,
@@ -763,13 +763,30 @@ impl LiveSession {
                         &user_hash,
                         entitlements,
                     )
-                });
-                self.answer(result, |out| {
-                    self.send(ack(match out {
-                        TakeOutcome::Active => SeatTakeVerdict::Active,
-                        TakeOutcome::Lost => SeatTakeVerdict::Lost,
-                        TakeOutcome::IdentityMismatch => SeatTakeVerdict::IdentityMismatch,
-                    }));
+                })
+            }
+            ControlFrame::SeatTakeDevice(take) => {
+                let Some(policy) = self.hub.classic_policy().filter(|_| self.announced_classic)
+                else {
+                    return self.close(Close::Lpro);
+                };
+                let (lease, epoch) = (int!(take.lease_id), int!(take.lease_epoch));
+                let ack = |verdict| ControlFrame::SeatTakeAck {
+                    lease_id: take.lease_id,
+                    lease_epoch: take.lease_epoch,
+                    attempt_id: take.attempt_id,
+                    verdict,
+                };
+                let request = DeviceTake {
+                    lease_id: lease,
+                    epoch,
+                    attempt_id: take.attempt_id,
+                    identity_ref: take.identity_ref,
+                    device_key: take.device_key,
+                };
+                let manifest = &take.negotiated_manifest;
+                self.take_seat(lease, epoch, &take.attempt_id, manifest, ack, |l| {
+                    l.take_device(&self.session, &request, policy.owner_proof_max_age)
                 })
             }
             ControlFrame::SeatAbort {
@@ -807,7 +824,14 @@ impl LiveSession {
                 let (lease, epoch) = (int!(lease_id), int!(lease_epoch));
                 let result = self.tx(|l| l.entitlements(&self.session, lease, epoch, bits));
                 // A seat that is already gone has nothing to store: there is no reply frame.
-                self.answer(result, |_| ())
+                self.answer(result, |out| {
+                    if out == EntOutcome::DeviceSeat {
+                        eprintln!(
+                            "link node {} reported entitlements for the device seat {lease}, not stored",
+                            self.node_id()
+                        );
+                    }
+                })
             }
             ControlFrame::Events { events } => {
                 self.hub.push_lobby(LobbyEvent::RawEvents {
@@ -875,7 +899,6 @@ impl LiveSession {
             | ControlFrame::Request(_)
             | ControlFrame::SeatOffer(_)
             | ControlFrame::ClassicSeatOffer(_)
-            | ControlFrame::SeatTakeDevice(_)
             | ControlFrame::SeatClaimAck { .. }
             | ControlFrame::SeatTakeAck { .. }
             | ControlFrame::SeatAbortAck { .. }
@@ -888,6 +911,39 @@ impl LiveSession {
             | ControlFrame::PunchHint(_)
             | ControlFrame::GoodbyeAck => self.close(Close::Lpro),
         }
+    }
+
+    /// Answer a take. A player on another mod build never gets the seat.
+    fn take_seat(
+        &self,
+        lease: i64,
+        epoch: i64,
+        attempt_id: &Id16,
+        negotiated_manifest: &[u8; 32],
+        ack: impl Fn(SeatTakeVerdict) -> ControlFrame,
+        take: impl FnOnce(&mut Link<'_>) -> TxResult<TakeOutcome>,
+    ) -> Flow {
+        if self
+            .hub
+            .config()
+            .expected_manifest
+            .is_some_and(|expected| expected != *negotiated_manifest)
+        {
+            let aborted = self.tx(|l| l.abort_seat(&self.session, lease, epoch, attempt_id));
+            if let Err(error @ TxError::Refuse(_)) = aborted {
+                return self.fail(error);
+            }
+            self.send(ack(SeatTakeVerdict::Lost));
+            return Flow::Continue;
+        }
+        let result = self.tx(take);
+        self.answer(result, |out| {
+            self.send(ack(match out {
+                TakeOutcome::Active => SeatTakeVerdict::Active,
+                TakeOutcome::Lost => SeatTakeVerdict::Lost,
+                TakeOutcome::IdentityMismatch => SeatTakeVerdict::IdentityMismatch,
+            }));
+        })
     }
 
     /// The realm's sale ledger as the node reads it: `seq` is the sale number the answer covers.
@@ -1416,6 +1472,8 @@ impl Handler {
             }),
             observed_addr: Mutex::new(self.observed_addr),
             cert_sha256: fingerprint,
+            announced_classic: hello.accepts_classic_seats(),
+            up_since: self.hub.auth_now(),
             endpoint: Mutex::new(normalize_endpoint(hello.endpoint.clone(), tier)),
             acked: Mutex::new(acked),
             audit: Mutex::new(AuditState {

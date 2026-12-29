@@ -10,7 +10,7 @@ use d2_save::{
     layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
 };
 
-pub(super) const WARLOCK: u8 = 7;
+pub(in crate::realm::gateway) const WARLOCK: u8 = 7;
 /// Native 3.4 flag (bit 13 of `CharCreate.flags` and the 14-bit `CharacterSummary.flags`) marking
 /// Reign of the Warlock (edition 3) characters on `CHARCREATE` and `CHARLIST2` so clients
 /// distinguish edition 2 (Expansion, `FLAG_EXPANSION` without `FLAG_ROTW`) from edition 3

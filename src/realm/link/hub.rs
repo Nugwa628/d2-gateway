@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -15,10 +15,11 @@ use std::{
 
 use d2_link::SeatRecord;
 use d2_link::control::{
-    ControlFrame, LinkEvent, PunchHint, REQUEST_KIND_CREATE_GAME, RpcBody, SeatOffer,
+    ClassicSeatOffer, ControlFrame, LinkEvent, PunchHint, REQUEST_KIND_CREATE_GAME, RpcBody,
+    SeatEnd, SeatEndReason, SeatOffer,
 };
 use d2_realm::GsEndpoint;
-use d2_tickets::{SignedTicket, TicketBody, TicketError};
+use d2_tickets::{SeatTicketBody, SignedSeatTicket, SignedTicket, TicketBody, TicketError};
 
 use super::{
     keys::Keys,
@@ -30,12 +31,17 @@ use crate::{
         LinkHandle,
         link_pg::{
             TxError, TxResult,
-            model::{Game, Id16, Lease, Node},
-            tx::{admin::Revoked, games::SnapshotEntry, hello::SweepReport},
+            model::{Game, Id16, Lease, Node, Ts},
+            tx::{
+                admin::Revoked,
+                classic::{SeatEndDue, age, seat_end_overdue},
+                games::SnapshotEntry,
+                hello::SweepReport,
+            },
         },
         sha256::sha256,
     },
-    realm::gateway::chat::ChatHub,
+    realm::gateway::{ClassicPolicy, ClassicRealm, chat::ChatHub},
 };
 
 /// Why a swept or revoked lease is announced to its owner node (`LeaseRevoked.reason`).
@@ -46,6 +52,8 @@ const SWEEP_EVERY: Duration = Duration::from_secs(1);
 const GC_EVERY: Duration = Duration::from_secs(3600);
 const CERT_SYNC_EVERY: Duration = Duration::from_secs(10);
 const MAINTENANCE_TICK: Duration = Duration::from_millis(250);
+/// How often a node hears `SeatEnd` for a seat it still holds.
+const SEAT_END_EVERY: Duration = Duration::from_secs(10);
 
 /// How a sale block on a `D2SG` seat maps onto the realm's sale ledger (the wire carries only id and count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +133,7 @@ impl HubConfig {
         {
             return Err("mod manifest mismatch");
         }
-        if hello.edition_mask & self.supported_editions == 0 {
+        if hello.editions() & self.supported_editions == 0 {
             return Err("no supported edition");
         }
         Ok(())
@@ -180,6 +188,8 @@ pub(crate) struct OnlineNode {
     pub label: String,
     pub host_name: String,
     pub observed_addr: Option<SocketAddr>,
+    /// It announced the forms of a 1.14d seat, and this gateway has them switched on.
+    pub classic_seats: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -335,6 +345,15 @@ struct PublicInfo {
     addrs: Vec<SocketAddr>,
 }
 
+/// What `--classic-seats` adds to the hub. A hub without it sends and takes none of the 1.14d forms.
+struct Classic {
+    policy: ClassicPolicy,
+    /// The gateway owns the realm, and the realm holds this hub.
+    realm: Weak<ClassicRealm>,
+    /// The link generation that got the last `SeatEnd` for a lease and epoch, and when.
+    told: Mutex<BTreeMap<(i64, i64), (i64, Ts)>>,
+}
+
 struct Inner {
     link: LinkHandle,
     config: HubConfig,
@@ -350,6 +369,7 @@ struct Inner {
     reach_echo_key: [u8; 32],
     chat: ChatHub,
     maintenance_mode: Arc<AtomicBool>,
+    classic: OnceLock<Classic>,
     #[cfg(feature = "quic")]
     allowlist: d2_transport::quic::NodeCertAllowlist,
 }
@@ -381,6 +401,7 @@ impl LinkHub {
             reach_echo_key,
             chat: ChatHub::default(),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
+            classic: OnceLock::new(),
             #[cfg(feature = "quic")]
             allowlist: d2_transport::quic::NodeCertAllowlist::new(),
         }));
@@ -426,6 +447,33 @@ impl LinkHub {
     #[cfg(feature = "quic")]
     pub(crate) fn allowlist(&self) -> d2_transport::quic::NodeCertAllowlist {
         self.0.allowlist.clone()
+    }
+
+    /// Switch the 1.14d seats on, once, before the gateway takes players.
+    pub(crate) fn attach_classic(&self, realm: &Arc<ClassicRealm>) -> io::Result<()> {
+        let classic = Classic {
+            policy: realm.policy,
+            realm: Arc::downgrade(realm),
+            told: Mutex::default(),
+        };
+        self.0
+            .classic
+            .set(classic)
+            .map_err(|_| io::Error::other("the hub already has its 1.14d realm"))?;
+        let hub = self.clone();
+        realm.on_ended_seats(Box::new(move |leases| hub.end_seats(leases)));
+        Ok(())
+    }
+
+    /// The operator's terms for 1.14d seats; `None` while the switch is off.
+    pub(crate) fn classic_policy(&self) -> Option<ClassicPolicy> {
+        self.0.classic.get().map(|classic| classic.policy)
+    }
+
+    /// The sessions of 1.14d devices, while the gateway runs with the switch on.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn classic_realm(&self) -> Option<Arc<ClassicRealm>> {
+        self.0.classic.get()?.realm.upgrade()
     }
 
     /// The hub's authorization clock in Unix microseconds, if the link store is reachable.
@@ -595,6 +643,15 @@ impl LinkHub {
         body: &TicketBody,
     ) -> Result<SignedTicket, TicketError> {
         self.read_keys().sign(key_id, body)
+    }
+
+    /// The ticket of a 1.14d seat.
+    pub(crate) fn sign_seat_ticket(
+        &self,
+        key_id: u8,
+        body: &SeatTicketBody,
+    ) -> Result<SignedSeatTicket, TicketError> {
+        self.read_keys().sign_seat(key_id, body)
     }
 
     pub(crate) fn public_keys(&self) -> Vec<d2_tickets::PublicKeyEntry> {
@@ -820,12 +877,49 @@ impl LinkHub {
         timeout: Duration,
     ) -> io::Result<bool> {
         let live = self.online(node_id)?;
+        let seat = (offer.lease_id, offer.lease_epoch);
+        self.offer(&live, seat, ControlFrame::SeatOffer(offer), record, timeout)
+    }
+
+    /// [`LinkHub::send_seat_offer`] for a 1.14d seat, only to a node that takes them on its present link.
+    pub(crate) fn send_classic_offer(
+        &self,
+        node_id: &str,
+        offer: ClassicSeatOffer,
+        record: SeatRecord,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        let live = self.online(node_id)?;
+        if !live.classic_seats() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the node takes no 1.14d seats",
+            ));
+        }
+        let seat = (offer.offer.lease_id, offer.offer.lease_epoch);
+        self.offer(
+            &live,
+            seat,
+            ControlFrame::ClassicSeatOffer(offer),
+            record,
+            timeout,
+        )
+    }
+
+    fn offer(
+        &self,
+        live: &LiveSession,
+        (lease, epoch): (u64, u64),
+        frame: ControlFrame,
+        record: SeatRecord,
+        timeout: Duration,
+    ) -> io::Result<bool> {
         let record = record
             .encode()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        let lease = i64::try_from(offer.lease_id).unwrap_or(i64::MAX);
-        let epoch = i64::try_from(offer.lease_epoch).unwrap_or(i64::MAX);
-        let key = (node_id.to_owned(), live.generation(), lease, epoch);
+        let lease = i64::try_from(lease).unwrap_or(i64::MAX);
+        let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+        let key = (live.node_id().to_owned(), live.generation(), lease, epoch);
         let slot = Slot::new();
         {
             let mut waiters = lock(&self.0.waiters);
@@ -837,10 +931,7 @@ impl LinkHub {
             }
             waiters.offers.insert(key.clone(), Arc::clone(&slot));
         }
-        let queued = live.try_push(Outbound::Offer {
-            frame: ControlFrame::SeatOffer(offer),
-            record,
-        });
+        let queued = live.try_push(Outbound::Offer { frame, record });
         let result = if queued {
             slot.wait(timeout)
         } else {
@@ -899,6 +990,96 @@ impl LinkHub {
         }
     }
 
+    /// The link that holds `lease` now, if its node is up with it.
+    fn holder(&self, lease: &Lease) -> Option<Arc<LiveSession>> {
+        self.session(&lease.owner_node)
+            .filter(|live| live.generation() == lease.link_epoch)
+    }
+
+    /// Ask the node to let these players go, right after a revocation is stored. The sweep repeats it while a seat lives.
+    pub(crate) fn end_seats(&self, leases: &[Lease]) {
+        let Some(now) = self.auth_now() else {
+            return;
+        };
+        for lease in leases {
+            let reason = lease
+                .seat_end_reason
+                .and_then(|code| u8::try_from(code).ok())
+                .and_then(|code| SeatEndReason::from_code(code).ok());
+            if let (Some(reason), Some(live)) = (reason, self.holder(lease)) {
+                self.send_seat_end(&live, lease, reason, now);
+            }
+        }
+    }
+
+    fn send_seat_end(&self, live: &LiveSession, lease: &Lease, reason: SeatEndReason, now: Ts) {
+        let Some(classic) = self.0.classic.get() else {
+            return;
+        };
+        let end = SeatEnd {
+            lease_id: super::convert::uint(lease.lease_id),
+            lease_epoch: super::convert::uint(lease.lease_epoch),
+            reason,
+        };
+        if lease.classic && live.classic_seats() && live.try_send(ControlFrame::SeatEnd(end)) {
+            lock(&classic.told).insert(
+                (lease.lease_id, lease.lease_epoch),
+                (live.generation(), now),
+            );
+        }
+    }
+
+    /// Remind the nodes of the seats they still have to end, and take a seat from a node that had its chance.
+    fn sweep_seat_ends(&self) -> TxResult<()> {
+        let Some(classic) = self.0.classic.get() else {
+            return Ok(());
+        };
+        let (now, due) = self.0.link.with(|l| {
+            let due = l.seat_ends()?;
+            Ok((l.hub.auth_now().map_err(TxError::Store)?, due))
+        })?;
+        lock(&classic.told).retain(|&(id, epoch), _| {
+            due.iter()
+                .any(|end| (end.lease.lease_id, end.lease.lease_epoch) == (id, epoch))
+        });
+        for SeatEndDue {
+            lease,
+            reason,
+            since,
+        } in due
+        {
+            let live = self.holder(&lease);
+            let link_up = live.as_ref().and_then(|live| live.up_for(now));
+            if seat_end_overdue(since, link_up) {
+                let ended = self
+                    .0
+                    .link
+                    .with(|l| l.seat_end_revoke(lease.lease_id, lease.lease_epoch, link_up))?;
+                if let Some(ended) = ended {
+                    eprintln!(
+                        "link node {} did not end seat {} in time, it is revoked",
+                        ended.owner_node, ended.lease_id
+                    );
+                    self.notify_lease_revoked(&ended, REVOKE_EXPIRED);
+                }
+                continue;
+            }
+            let Some(live) = live else {
+                continue;
+            };
+            let told = lock(&classic.told)
+                .get(&(lease.lease_id, lease.lease_epoch))
+                .copied();
+            let again = told.is_none_or(|(generation, at)| {
+                generation != live.generation() || age(now, at) >= SEAT_END_EVERY
+            });
+            if again {
+                self.send_seat_end(&live, &lease, reason, now);
+            }
+        }
+        Ok(())
+    }
+
     // ---- maintenance -------------------------------------------------------------------------------------------
 
     /// One sweep: expire overdue leases and reservations, and tell the owning nodes.
@@ -907,6 +1088,7 @@ impl LinkHub {
         for lease in &ended {
             self.notify_lease_revoked(lease, REVOKE_EXPIRED);
         }
+        self.sweep_seat_ends()?;
         Ok(report)
     }
 

@@ -6,8 +6,8 @@ use std::{
 };
 
 use d2_tickets::{
-    KeyRing, KeyState as TicketKeyState, PublicKeyEntry, SignedTicket, SigningKeyPair, TicketBody,
-    TicketError,
+    KeyRing, KeyState as TicketKeyState, PublicKeyEntry, SeatTicketBody, SignedSeatTicket,
+    SignedTicket, SigningKeyPair, TicketBody, TicketError,
 };
 
 use crate::native::link_pg::model::{KeyState, TicketKey};
@@ -127,10 +127,22 @@ impl Keys {
 
     /// Sign with the active key; a ticket for any other key id is refused.
     pub(crate) fn sign(&self, key_id: u8, body: &TicketBody) -> Result<SignedTicket, TicketError> {
-        let ring = self.ring.as_ref().ok_or(TicketError::NoActiveKey)?;
-        if ring.active_key_id() != Some(key_id) {
-            return Err(TicketError::NoActiveKey);
-        }
-        ring.sign(body)
+        self.active(key_id)?.sign(body)
+    }
+
+    /// [`Keys::sign`] for the ticket of a 1.14d seat.
+    pub(crate) fn sign_seat(
+        &self,
+        key_id: u8,
+        body: &SeatTicketBody,
+    ) -> Result<SignedSeatTicket, TicketError> {
+        self.active(key_id)?.sign_seat(body)
+    }
+
+    fn active(&self, key_id: u8) -> Result<&KeyRing, TicketError> {
+        self.ring
+            .as_ref()
+            .filter(|ring| ring.active_key_id() == Some(key_id))
+            .ok_or(TicketError::NoActiveKey)
     }
 }

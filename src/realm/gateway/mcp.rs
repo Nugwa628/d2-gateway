@@ -20,7 +20,7 @@ use super::{
     limits::{Limits, Origin},
     lock_games, roster,
 };
-use crate::realm::store::Store;
+use crate::{native::link_pg::tx::classic::DevicePrincipal, realm::store::Store};
 #[cfg(feature = "quic")]
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -259,6 +259,34 @@ impl<'a> Session<'a> {
             .is_none_or(|mask| mask & ROTW_DLC_ENTITLEMENT != 0))
     }
 
+    /// Whether `who` may have heroes and games of Reign of the Warlock.
+    fn rotw_allowed(
+        profile: roster::Profile<'_>,
+        rotw_enabled: bool,
+        store: &mut Store,
+        games: &Mutex<games::Games>,
+        account: &str,
+        who: &bncs::Principal,
+    ) -> io::Result<bool> {
+        match who {
+            bncs::Principal::Unverified
+            | bncs::Principal::Owner(_)
+            | bncs::Principal::ClassicOwner { .. } => {
+                Self::account_rotw_allowed(profile, rotw_enabled, store, account)
+            }
+            bncs::Principal::Device(device) => Ok(rotw_enabled
+                && match device.holder.principal {
+                    // What the owner's last proof showed, as in the ticket. An account without a record says nothing.
+                    DevicePrincipal::Linked { entitlements, .. } => {
+                        entitlements & ROTW_DLC_ENTITLEMENT != 0
+                    }
+                    DevicePrincipal::Invited { .. } => lock_games(games)?
+                        .classic_policy()
+                        .is_some_and(|policy| policy.invited_edition3),
+                }),
+        }
+    }
+
     /// Whether the device sign-in of the open lobby was ended from outside.
     pub(super) fn ended(&self) -> bool {
         self.lobby
@@ -336,6 +364,11 @@ impl<'a> Session<'a> {
         };
         let profile = self.profile;
         let rotw_enabled = self.rotw_enabled;
+        // Whoever ends a device's sign-in waits for this change. A game waits for its node, so it asks the gate itself.
+        let _change = match seat.principal.gate() {
+            Some(gate) if !asks_node(&message) => Some(gate.enter().ok_or_else(signed_out)?),
+            Some(_) | None => None,
+        };
         let account = &lobby.account;
         let reply: Server = match message {
             Client::Motd(_) => ms::Motd {
@@ -373,8 +406,14 @@ impl<'a> Session<'a> {
                         },
                     })]);
                 }
-                let rotw_allowed =
-                    Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
+                let rotw_allowed = Self::rotw_allowed(
+                    profile,
+                    rotw_enabled,
+                    store,
+                    games,
+                    account,
+                    &lobby.principal,
+                )?;
                 let mut held = lock_games(games)?;
                 Server::TerrorZones(if held.is_linked() {
                     // Link mode never holds the lobby across a node round trip.
@@ -419,10 +458,22 @@ impl<'a> Session<'a> {
                 .into()
             }
             Client::CharCreate(request) => {
-                let rotw_allowed =
-                    Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
+                let rotw_allowed = Self::rotw_allowed(
+                    profile,
+                    rotw_enabled,
+                    store,
+                    games,
+                    account,
+                    &lobby.principal,
+                )?;
                 let mut games = lock_games(games)?;
-                let created = if games.name_busy(&request.name)? {
+                let created = if lobby.principal.classic()
+                    && request.character_class == u32::from(roster::WARLOCK)
+                {
+                    ms::CharCreate {
+                        result: result::CHAR_INVALID_NAME,
+                    }
+                } else if games.name_busy(&request.name)? {
                     ms::CharCreate {
                         result: result::CHAR_EXISTS,
                     }
@@ -437,7 +488,11 @@ impl<'a> Session<'a> {
             }
             Client::CharDelete(request) => {
                 let mut games = lock_games(games)?;
-                let deleted = if games.name_busy(&request.name)? {
+                let deleted = if games.name_busy(&request.name)?
+                    || lobby.principal.classic()
+                        && profile.entries(store, account)?.iter().any(|hero| {
+                            hero.name.eq_ignore_ascii_case(&request.name) && !lobby.plays(hero)
+                        }) {
                     ms::CharDelete {
                         request_id: request.request_id,
                         result: result::CHAR_DELETE_NOT_FOUND,
@@ -462,7 +517,11 @@ impl<'a> Session<'a> {
             }
             Client::CharLogon(request) => {
                 lobby.selection = None;
-                let (reply, hero) = profile.logon(store, account, &request)?;
+                let (mut reply, mut hero) = profile.logon(store, account, &request)?;
+                if hero.as_ref().is_some_and(|hero| !lobby.plays(hero)) {
+                    reply.result = result::LOGON_FAILED;
+                    hero = None;
+                }
                 match hero {
                     Some(hero) => {
                         let blob = profile.character_statstring(&hero.summary, 1)?.0;
@@ -569,8 +628,14 @@ impl<'a> Session<'a> {
                 }
                 // Serialize roster mutations with the ownership check and the
                 // backend request, including requests from other connections.
-                let rotw_allowed =
-                    Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
+                let rotw_allowed = Self::rotw_allowed(
+                    profile,
+                    rotw_enabled,
+                    store,
+                    games,
+                    account,
+                    &lobby.principal,
+                )?;
                 let mut held = lock_games(games)?;
                 if held.is_linked() {
                     // Link mode never holds the lobby across a node round trip.
@@ -614,6 +679,11 @@ impl<'a> Session<'a> {
 }
 
 impl Lobby {
+    /// The 1.14d client has no class 7. Such a hero stays in the list and is left alone.
+    fn plays(&self, hero: &roster::Character) -> bool {
+        !(self.principal.classic() && hero.summary.class == roster::WARLOCK)
+    }
+
     fn terror_request(
         &mut self,
         request: mc::TerrorZones,
@@ -665,7 +735,8 @@ impl Lobby {
                         });
                     }
                     match self.refresh(store, profile)? {
-                        Ok(hero) if self.terror.matches(&hero) => games.create_with_preference(
+                        Ok(hero) if self.terror.matches(&hero) => games.create_as(
+                            &self.principal,
                             &hero,
                             &game,
                             Some(enabled),
@@ -706,6 +777,9 @@ impl Lobby {
         let Some(hero) = hero else {
             return Ok(Err(reply.result));
         };
+        if !self.plays(&hero) {
+            return Ok(Err(result::LOGON_FAILED));
+        }
         if hero.name != selection.name || !selection.accepts(hero.revision)? {
             return Ok(Err(result::CHAR_NOT_FOUND));
         }
@@ -795,7 +869,8 @@ impl Lobby {
             }
             .into(),
             Client::CreateGame(request) => match selected {
-                Ok(hero) => games.create_with_preference(
+                Ok(hero) => games.create_as(
+                    &self.principal,
                     &hero,
                     &request,
                     None,
@@ -841,6 +916,20 @@ impl Lobby {
         };
         Ok(vec![reply])
     }
+}
+
+/// A request that waits for a node, which must never hold up the end of a sign-in.
+fn asks_node(message: &Client) -> bool {
+    matches!(
+        message,
+        Client::CreateGame(_)
+            | Client::JoinGame(_)
+            | Client::TerrorZones(mc::TerrorZones::Create { .. })
+    )
+}
+
+fn signed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the sign-in has ended")
 }
 
 fn invalid_request() -> io::Error {
