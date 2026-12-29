@@ -881,6 +881,7 @@ impl LiveSession {
             | ControlFrame::SeatAbortAck { .. }
             | ControlFrame::SaveReceipt(_)
             | ControlFrame::LeaseRevoked { .. }
+            | ControlFrame::SeatEnd(_)
             | ControlFrame::SojAnswer { .. }
             | ControlFrame::KeysUpdate { .. }
             | ControlFrame::Drain { .. }
