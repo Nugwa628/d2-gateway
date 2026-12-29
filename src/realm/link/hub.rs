@@ -345,13 +345,12 @@ struct PublicInfo {
     addrs: Vec<SocketAddr>,
 }
 
-/// What `--classic-seats` adds to the hub. A hub without it sends and takes none of the 1.14d forms.
+/// What `--classic-seats` adds to the hub. A hub without it gives out no 1.14d seat; it only brings those from before
+/// the switch went off to their end.
 struct Classic {
     policy: ClassicPolicy,
     /// The gateway owns the realm, and the realm holds this hub.
     realm: Weak<ClassicRealm>,
-    /// The link generation that got the last `SeatEnd` for a lease and epoch, and when.
-    told: Mutex<BTreeMap<(i64, i64), (i64, Ts)>>,
 }
 
 struct Inner {
@@ -370,6 +369,8 @@ struct Inner {
     chat: ChatHub,
     maintenance_mode: Arc<AtomicBool>,
     classic: OnceLock<Classic>,
+    /// The link generation that got the last `SeatEnd` for a lease and epoch, and when.
+    seat_ends_told: Mutex<BTreeMap<(i64, i64), (i64, Ts)>>,
     #[cfg(feature = "quic")]
     allowlist: d2_transport::quic::NodeCertAllowlist,
 }
@@ -402,6 +403,7 @@ impl LinkHub {
             chat: ChatHub::default(),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
             classic: OnceLock::new(),
+            seat_ends_told: Mutex::default(),
             #[cfg(feature = "quic")]
             allowlist: d2_transport::quic::NodeCertAllowlist::new(),
         }));
@@ -454,7 +456,6 @@ impl LinkHub {
         let classic = Classic {
             policy: realm.policy,
             realm: Arc::downgrade(realm),
-            told: Mutex::default(),
         };
         self.0
             .classic
@@ -1013,16 +1014,13 @@ impl LinkHub {
     }
 
     fn send_seat_end(&self, live: &LiveSession, lease: &Lease, reason: SeatEndReason, now: Ts) {
-        let Some(classic) = self.0.classic.get() else {
-            return;
-        };
         let end = SeatEnd {
             lease_id: super::convert::uint(lease.lease_id),
             lease_epoch: super::convert::uint(lease.lease_epoch),
             reason,
         };
-        if lease.classic && live.classic_seats() && live.try_send(ControlFrame::SeatEnd(end)) {
-            lock(&classic.told).insert(
+        if lease.classic && live.announced_classic() && live.try_send(ControlFrame::SeatEnd(end)) {
+            lock(&self.0.seat_ends_told).insert(
                 (lease.lease_id, lease.lease_epoch),
                 (live.generation(), now),
             );
@@ -1031,14 +1029,11 @@ impl LinkHub {
 
     /// Remind the nodes of the seats they still have to end, and take a seat from a node that had its chance.
     fn sweep_seat_ends(&self) -> TxResult<()> {
-        let Some(classic) = self.0.classic.get() else {
-            return Ok(());
-        };
         let (now, due) = self.0.link.with(|l| {
             let due = l.seat_ends()?;
             Ok((l.hub.auth_now().map_err(TxError::Store)?, due))
         })?;
-        lock(&classic.told).retain(|&(id, epoch), _| {
+        lock(&self.0.seat_ends_told).retain(|&(id, epoch), _| {
             due.iter()
                 .any(|end| (end.lease.lease_id, end.lease.lease_epoch) == (id, epoch))
         });
@@ -1067,7 +1062,7 @@ impl LinkHub {
             let Some(live) = live else {
                 continue;
             };
-            let told = lock(&classic.told)
+            let told = lock(&self.0.seat_ends_told)
                 .get(&(lease.lease_id, lease.lease_epoch))
                 .copied();
             let again = told.is_none_or(|(generation, at)| {

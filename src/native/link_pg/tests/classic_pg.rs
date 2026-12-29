@@ -217,7 +217,7 @@ fn a_revocation_meets_a_grant_and_a_take() {
         claim(&mut rig, &s, &offer, 1);
         let (take, session) = (take_req(&offer, &holder), s.clone());
         let taking: Body<'static, TakeOutcome> =
-            Box::new(move |s, ctx| t_take_device(s, ctx, &session, &take, MAX_AGE));
+            Box::new(move |s, ctx| t_take_device(s, ctx, &session, &take, Some(MAX_AGE)));
         let (taken, ended) = if take_first {
             race(&mut rig, taking, revoke_of(&holder))
         } else {

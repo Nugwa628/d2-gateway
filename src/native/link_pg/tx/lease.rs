@@ -477,12 +477,13 @@ pub(crate) struct DeviceTake {
 }
 
 /// T-TAKE for a seat that a device key proved. It never writes entitlements or an identity hash.
+/// Without a `proof_max_age` the realm takes no new device seat; a repeat for an active one is still answered.
 pub(crate) fn t_take_device(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     session: &Session,
     take: &DeviceTake,
-    proof_max_age: Duration,
+    proof_max_age: Option<Duration>,
 ) -> TxResult<TakeOutcome> {
     let node = p_session(s, session)?;
     let Some(mut lease) = s.lease(take.lease_id)? else {
@@ -502,12 +503,16 @@ pub(crate) fn t_take_device(
     if lease.state != LeaseState::Admitting {
         return Ok(TakeOutcome::Lost);
     }
-    let still_theirs = same_seat
-        && lease.seat_end_at.is_none()
-        && valid_device(s, ctx.now, &take.device_key, proof_max_age)?.is_ok_and(|holder| {
-            holder.account_key == lease.account_key
-                && holder.principal.identity_ref() == take.identity_ref
-        });
+    let holder = match proof_max_age {
+        Some(max_age) if same_seat && lease.seat_end_at.is_none() => {
+            valid_device(s, ctx.now, &take.device_key, max_age)?.ok()
+        }
+        _ => None,
+    };
+    let still_theirs = holder.is_some_and(|holder| {
+        holder.account_key == lease.account_key
+            && holder.principal.identity_ref() == take.identity_ref
+    });
     if !still_theirs {
         end_lease(s, ctx, &mut lease, EndState::Revoked)?;
         return Ok(TakeOutcome::IdentityMismatch);

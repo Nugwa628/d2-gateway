@@ -169,7 +169,7 @@ pub(super) fn take_req(lease: &Lease, holder: &DeviceHolder) -> DeviceTake {
 }
 
 fn take_device<R: Rig>(rig: &mut R, s: &Session, take: &DeviceTake) -> TakeOutcome {
-    rig.link(|l| l.take_device(s, take, MAX_AGE)).unwrap()
+    rig.link(|l| l.take_device(s, take, Some(MAX_AGE))).unwrap()
 }
 
 /// An open game on an operator's node and a hero for the holder.

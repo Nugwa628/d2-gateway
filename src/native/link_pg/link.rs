@@ -149,7 +149,7 @@ impl Link<'_> {
         &mut self,
         session: &Session,
         take: &DeviceTake,
-        proof_max_age: Duration,
+        proof_max_age: Option<Duration>,
     ) -> TxResult<TakeOutcome> {
         self.run(|s, c| lease::t_take_device(s, c, session, take, proof_max_age))
     }

@@ -459,7 +459,12 @@ impl LiveSession {
         self.cert_sha256
     }
 
-    /// Whether the forms of a 1.14d seat may be used on this link: both sides have them switched on.
+    /// Whether the node knows the forms of a 1.14d seat.
+    pub(super) fn announced_classic(&self) -> bool {
+        self.announced_classic
+    }
+
+    /// Whether a new 1.14d seat may go to this node: both sides have them switched on.
     pub(super) fn classic_seats(&self) -> bool {
         self.announced_classic && self.hub.classic_policy().is_some()
     }
@@ -766,11 +771,20 @@ impl LiveSession {
                 })
             }
             ControlFrame::SeatTakeDevice(take) => {
-                let Some(policy) = self.hub.classic_policy().filter(|_| self.announced_classic)
-                else {
-                    return self.close(Close::Lpro);
-                };
                 let (lease, epoch) = (int!(take.lease_id), int!(take.lease_epoch));
+                let max_age = self.hub.classic_policy().map(|p| p.owner_proof_max_age);
+                if !self.announced_classic {
+                    return self.close(Close::Lpro);
+                }
+                if max_age.is_none() {
+                    // Closing the link over a seat from before the switch went off would hit every player of the node.
+                    match self.tx(|l| l.read(|s| s.lease(lease))) {
+                        Ok(Some(row))
+                            if row.owner_node == self.node_id() && row.device_key.is_some() => {}
+                        Ok(_) => return self.close(Close::Lpro),
+                        Err(error) => return self.fail(error),
+                    }
+                }
                 let ack = |verdict| ControlFrame::SeatTakeAck {
                     lease_id: take.lease_id,
                     lease_epoch: take.lease_epoch,
@@ -786,7 +800,7 @@ impl LiveSession {
                 };
                 let manifest = &take.negotiated_manifest;
                 self.take_seat(lease, epoch, &take.attempt_id, manifest, ack, |l| {
-                    l.take_device(&self.session, &request, policy.owner_proof_max_age)
+                    l.take_device(&self.session, &request, max_age)
                 })
             }
             ControlFrame::SeatAbort {
