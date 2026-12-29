@@ -427,17 +427,25 @@ mod tests {
         let mut token = b"RIGP\x01".to_vec();
         token.extend_from_slice(&5u32.to_le_bytes());
         token.extend_from_slice(b"\x07rig-one");
+        let verifier = real();
+        let challenge = verifier.challenge([1; 32]).unwrap();
+        // What `d2_tickets::rig::present` would make for this challenge.
+        let made = crate::native::sha256::Sha256::new()
+            .chain(b"d2-rig-proof/v1\0")
+            .chain(&challenge.nonce())
+            .chain(&[1; 32])
+            .chain(&crate::native::sha256::sha256(&token))
+            .chain(&[0x52; 20])
+            .finalize();
+        let mut proof = vec![0; PROOF_SIZE];
+        proof[..32].copy_from_slice(&made);
         let presented = bc::RealmIdentityProof {
             token,
             machine_hash: [0x52; 20],
-            proof: vec![0; PROOF_SIZE],
+            proof,
         };
         assert_eq!(
-            real()
-                .challenge([1; 32])
-                .unwrap()
-                .verify(&presented)
-                .unwrap(),
+            challenge.verify(&presented).unwrap(),
             Err(RealmIdentityResult::BadProof)
         );
     }
