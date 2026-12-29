@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! `0xE8`: device sign-ins, link codes, revocation and the owner's takeover (PRINCIPAL.md sections 5, 8 and 9).
 
 use std::{

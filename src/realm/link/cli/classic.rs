@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! The operator's commands for 1.14d players: invites, devices, invited accounts and the state of the switch.
 
 use std::time::Duration;

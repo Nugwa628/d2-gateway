@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! 1.14d seats on the node link (PRINCIPAL.md sections 7 and 9): the announcement, takes by a device key and the end of
 //! one player's seat. Another player sits in the same game and loses nothing.
 

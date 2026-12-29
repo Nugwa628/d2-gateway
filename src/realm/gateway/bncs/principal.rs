@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Who a lobby connection is, from the sign-in to the game ticket, and the gate that ends a device's sessions.
 
 use std::{

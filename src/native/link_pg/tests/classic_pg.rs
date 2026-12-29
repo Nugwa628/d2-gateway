@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Invites and devices on PostgreSQL alone: two sessions at once, the constraints, and databases of an older gateway.
 
 use std::{

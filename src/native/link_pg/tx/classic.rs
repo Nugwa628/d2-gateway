@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Invited accounts and linked devices of 1.14d players: invites, device keys, owner proofs and the end of their seats.
 
 use std::time::Duration;

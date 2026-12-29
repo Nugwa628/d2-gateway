@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Games and joins of 1.14d players (PRINCIPAL.md sections 7 to 9): what the ticket allows, on which nodes they play, and
 //! that nothing starts or is handed out after a sign-in has ended.
 

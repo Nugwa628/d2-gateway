@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! `0xE8`: 1.14d clients that announce themselves, sign in with a device key and are linked, listed and revoked by an owner.
 
 use std::{

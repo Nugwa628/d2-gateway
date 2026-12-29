@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Heroes and games of 1.14d players over MCP: class 7 is not theirs, edition 3 has rules of its own, and nothing of an
 //! ended sign-in goes through.
 
