@@ -589,6 +589,9 @@ impl Serving {
         let classic = config
             .classic
             .map(|policy| Arc::new(bncs::ClassicRealm::new(policy)));
+        if let (Some(classic), Some(hub)) = (&classic, &config.link_hub) {
+            hub.attach_classic(classic)?;
+        }
         if classic.is_some()
             && identity
                 .link
