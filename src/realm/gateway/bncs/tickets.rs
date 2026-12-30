@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddrV4,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -33,6 +36,40 @@ struct Pending {
 pub(in crate::realm::gateway) struct McpTicket {
     pub account: Arc<str>,
     pub principal: Principal,
+    pub liveness: Arc<SessionLiveness>,
+}
+
+/// What the connections of one sign-in know about whether its BNCS peer is still there.
+#[derive(Debug, Default)]
+pub(in crate::realm::gateway) struct SessionLiveness {
+    probe_now: AtomicBool,
+    dead: AtomicBool,
+}
+
+impl SessionLiveness {
+    fn request_probe(&self) {
+        self.probe_now.store(true, Ordering::Release);
+    }
+
+    /// Whether a probe was asked for, clearing the request.
+    pub(super) fn take_probe(&self) -> bool {
+        self.probe_now.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
+
+    /// Whether the BNCS peer left a ping unanswered.
+    pub(in crate::realm::gateway) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+}
+
+/// The hold of one BNCS connection on its account.
+pub(in crate::realm::gateway) struct BncsLease {
+    pub account: Arc<str>,
+    pub liveness: Arc<SessionLiveness>,
 }
 
 type TicketKey = ([u32; 2], [u32; 12]);
@@ -43,6 +80,7 @@ struct Account {
     bncs: Weak<str>,
     mcp: Option<Weak<str>>,
     releasing: bool,
+    liveness: Arc<SessionLiveness>,
 }
 
 impl Account {
@@ -114,7 +152,7 @@ impl<C: ClaimBackend> Tickets<C> {
     }
 
     /// Only called with the canonical account returned by a successful proof.
-    pub(super) fn reserve(&self, account: String) -> io::Result<Option<Arc<str>>> {
+    pub(super) fn reserve(&self, account: String) -> io::Result<Option<BncsLease>> {
         let mut state = self.lock()?;
         if let Some(owner) = state.accounts.get(&account) {
             // A local relogin can reuse our non-reentrant backend claim. The
@@ -128,16 +166,31 @@ impl<C: ClaimBackend> Tickets<C> {
         // A ticket can cross a BNCS disconnect, but never a new login. If
         // startup won the race, its live MCP lease already blocked us above.
         state.pending.retain(|_, entry| entry.account != account);
-        let lease = Arc::<str>::from(account.as_str());
+        let lease = BncsLease {
+            account: Arc::from(account.as_str()),
+            liveness: Arc::default(),
+        };
         state.accounts.insert(
             account,
             Account {
-                bncs: Arc::downgrade(&lease),
+                bncs: Arc::downgrade(&lease.account),
                 mcp: None,
                 releasing: false,
+                liveness: lease.liveness.clone(),
             },
         );
         Ok(Some(lease))
+    }
+
+    /// Asks the BNCS connection that holds `account` to ping its peer soon. It takes nothing from it.
+    pub(super) fn nudge_probe(&self, account: &str) -> io::Result<()> {
+        if let Some(owner) = self.lock()?.accounts.get(account)
+            && !owner.releasing
+            && owner.bncs.strong_count() != 0
+        {
+            owner.liveness.request_probe();
+        }
+        Ok(())
     }
 
     /// The event thread is the sole reconciler. Lock games before tickets so
@@ -279,6 +332,7 @@ impl<C: ClaimBackend> Tickets<C> {
         Some(McpTicket {
             account: lease,
             principal,
+            liveness: owner.liveness.clone(),
         })
     }
 }
@@ -323,7 +377,7 @@ mod tests {
         first.reconcile(games.lock().unwrap())?;
         assert!(peer.reserve("local".into())?.is_none());
         let stale = first
-            .issue(&owner, 12, address, None, None)?
+            .issue(&owner.account, 12, address, None, None)?
             .startup(true)
             .unwrap();
         drop(owner);
@@ -332,7 +386,7 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         assert!(first.consume(&stale, None).is_none());
         let startup = first
-            .issue(&owner, 13, address, None, None)?
+            .issue(&owner.account, 13, address, None, None)?
             .startup(false)
             .unwrap();
         drop(owner);
@@ -363,7 +417,7 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = first
-            .issue(&owner, 12, address, None, None)?
+            .issue(&owner.account, 12, address, None, None)?
             .startup(true)
             .unwrap();
         drop(owner);
@@ -392,7 +446,7 @@ mod tests {
         let owner = first.reserve("local".into())?.unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = first
-            .issue(&owner, 12, address, None, None)?
+            .issue(&owner.account, 12, address, None, None)?
             .startup(true)
             .unwrap();
         let lobby = first.consume(&startup, None).unwrap();
@@ -427,7 +481,9 @@ mod tests {
         let tickets = Tickets::default();
         let address = "127.0.0.1:6100".parse().unwrap();
         let account = tickets.reserve("local".into()).unwrap().unwrap();
-        let reply = tickets.issue(&account, 12, address, None, None).unwrap();
+        let reply = tickets
+            .issue(&account.account, 12, address, None, None)
+            .unwrap();
         let startup = reply.startup(true).unwrap();
         let mut wrong = startup.clone();
         wrong.unique_name = Some("other".into());
@@ -454,7 +510,7 @@ mod tests {
         assert!(tickets.consume(&startup, None).is_none());
 
         let expired = tickets
-            .issue(&account, 12, address, None, None)
+            .issue(&account.account, 12, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -478,12 +534,14 @@ mod tests {
         };
         let tickets = Tickets::default().requiring_identity(true);
         let account = tickets.reserve("local".into()).unwrap().unwrap();
-        let refused = tickets.issue(&account, 12, address, None, None).unwrap();
+        let refused = tickets
+            .issue(&account.account, 12, address, None, None)
+            .unwrap();
         assert_eq!(refused.mcp_status, bs::realm_logon::UNAVAILABLE);
         assert!(refused.ticket.is_none() && tickets.lock().unwrap().pending.is_empty());
 
         let startup = tickets
-            .issue(&account, 13, address, None, Some(identity))
+            .issue(&account.account, 13, address, None, Some(identity))
             .unwrap()
             .startup(false)
             .unwrap();
@@ -496,7 +554,7 @@ mod tests {
         let mut open = Tickets::default();
         let account = open.reserve("local".into()).unwrap().unwrap();
         let startup = open
-            .issue(&account, 14, address, None, None)
+            .issue(&account.account, 14, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -516,13 +574,13 @@ mod tests {
                 .unwrap()
         };
         let first = tickets.reserve("local".into()).unwrap().unwrap();
-        let old = issue(&first);
-        let current = issue(&first);
+        let old = issue(&first.account);
+        let current = issue(&first.account);
         assert!(tickets.consume(&old, None).is_none());
         drop(first);
         let next = tickets.reserve("local".into()).unwrap().unwrap();
         assert!(tickets.consume(&current, None).is_none());
-        let fresh = issue(&next);
+        let fresh = issue(&next.account);
         assert_eq!(
             tickets.consume(&fresh, None).map(|t| t.account).as_deref(),
             Some("local")
@@ -537,7 +595,7 @@ mod tests {
         let address = "127.0.0.1:6100".parse().unwrap();
         let owner = tickets.reserve("local".into()).unwrap().unwrap();
         let startup = tickets
-            .issue(&owner, 12, address, None, None)
+            .issue(&owner.account, 12, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();
@@ -565,7 +623,7 @@ mod tests {
         let account = tickets.reserve("local".into()).unwrap().unwrap();
         let address = "127.0.0.1:6100".parse().unwrap();
         let startup = tickets
-            .issue(&account, 12, address, None, None)
+            .issue(&account.account, 12, address, None, None)
             .unwrap()
             .startup(false)
             .unwrap();

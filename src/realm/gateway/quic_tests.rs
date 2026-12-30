@@ -2,8 +2,12 @@
 
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, UdpSocket},
     num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -19,7 +23,7 @@ use d2_transport::{
     quic::{CongestionControl, Identity},
 };
 
-use super::{Config, QuicConfig, Serving};
+use super::{Config, QuicConfig, Serving, bncs::LivenessConfig};
 use crate::{
     host::StopHandle,
     realm::{
@@ -34,7 +38,11 @@ const GAME_PORT: u16 = 4000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_FINGERPRINT: [u8; 32] = [0x6b; 32];
 
+const IN_USE: &str = "Account already in use.";
+
 struct Lobby {
+    // The TCP BNCS listener, if the policy opens one.
+    tcp: Option<SocketAddr>,
     // Keeps the native store alive for the gateway.
     _service: Box<dyn std::any::Any>,
     store: SocketAddr,
@@ -55,13 +63,27 @@ impl Lobby {
     }
 
     fn with_bind(bind: SocketAddr, advertise: Vec<IpAddr>) -> Self {
+        Self::serve(TransportPolicy::QuicOnly, bind, advertise, None)
+    }
+
+    fn with_liveness(policy: TransportPolicy, liveness: LivenessConfig) -> Self {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        Self::serve(policy, bind, Vec::new(), Some(liveness))
+    }
+
+    fn serve(
+        policy: TransportPolicy,
+        bind: SocketAddr,
+        advertise: Vec<IpAddr>,
+        liveness: Option<LivenessConfig>,
+    ) -> Self {
         let service = crate::native::test_service();
         let store = service.address();
         let config = Config {
             characters: None,
             rotw_enabled: true,
             classic: None,
-            policy: TransportPolicy::QuicOnly,
+            policy,
             bind,
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
             store_addr: store,
@@ -70,20 +92,27 @@ impl Lobby {
             game_port: NonZeroU16::new(GAME_PORT).unwrap(),
             realm: REALM.into(),
             advertise,
-            quic: Some(QuicConfig {
+            quic: policy.allows_quic().then(|| QuicConfig {
                 identity: Identity::generate_self_signed(&["gateway.test".into()]).unwrap(),
                 threads: 1,
                 congestion: CongestionControl::Cubic,
             }),
         };
         let stop = StopHandle::default();
-        let serving = Serving::bind(config, stop.clone()).unwrap();
-        let (addr, fingerprint) = {
-            let quic = serving.quic();
+        let mut serving = Serving::bind(config, stop.clone()).unwrap();
+        if let Some(liveness) = liveness {
+            Arc::get_mut(&mut serving.shared).unwrap().liveness = liveness;
+        }
+        let tcp = serving
+            .tcp
+            .as_ref()
+            .map(|(bncs, _)| bncs.local_addr().unwrap());
+        let (addr, fingerprint) = serving.quic.as_ref().map_or((bind, [0; 32]), |quic| {
             (quic.local_addr().unwrap(), quic.fingerprint())
-        };
+        });
         let reach_echo_key = serving.reach_echo_key();
         Self {
+            tcp,
             _service: Box::new(service),
             store,
             addr,
@@ -100,6 +129,12 @@ impl Lobby {
             .with_trust(ServerTrust::Pinned {
                 fingerprint: self.fingerprint,
             });
+        config.timeout = TIMEOUT;
+        config
+    }
+
+    fn tcp_client(&self) -> ClientConfig {
+        let mut config = ClientConfig::new(self.tcp.unwrap()).with_policy(TransportPolicy::Tcp);
         config.timeout = TIMEOUT;
         config
     }
@@ -498,4 +533,202 @@ fn gateway_quic_endpoint_answers_dual_stack_d2rc_echo_probes() {
         ECHO_DEFAULT_MAX_AGE_SECS,
         ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
     ));
+}
+
+fn short_liveness(ping_timeout: Duration) -> LivenessConfig {
+    LivenessConfig {
+        ping_interval: Duration::from_millis(200),
+        ping_timeout,
+        probe_cooldown: Duration::from_millis(100),
+    }
+}
+
+fn refused_as_in_use(bncs: &mut BncsSession, name: &str) -> bool {
+    match bncs.logon(name, "fixture-secret") {
+        Ok(()) => false,
+        Err(RealmError::Refused { info, .. }) if info.as_deref() == Some(IN_USE) => true,
+        Err(error) => panic!("logon: {error:?}"),
+    }
+}
+
+/// Logs on again and again until the gateway gives the account up.
+fn logon_once_released(config: ClientConfig, name: &str, within: Duration) -> BncsSession {
+    let deadline = Instant::now() + within;
+    let mut attempts = 0;
+    let mut bncs = BncsSession::connect(config.clone()).unwrap();
+    while refused_as_in_use(&mut bncs, name) {
+        assert!(
+            Instant::now() < deadline,
+            "the account is still held after {within:?}"
+        );
+        thread::sleep(Duration::from_millis(700));
+        attempts += 1;
+        // A connection may try five logons a minute.
+        if bncs.is_quic() && attempts % 4 == 0 {
+            bncs = BncsSession::connect(config.clone()).unwrap();
+        }
+    }
+    bncs
+}
+
+/// A UDP relay to one client that can go dark, like the machine behind it losing power.
+struct Relay {
+    addr: SocketAddr,
+    dark: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Relay {
+    fn start(server: SocketAddr) -> Self {
+        let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+        back.connect(server).unwrap();
+        front.set_nonblocking(true).unwrap();
+        back.set_nonblocking(true).unwrap();
+        let addr = front.local_addr().unwrap();
+        let dark = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = thread::spawn({
+            let (dark, stop) = (dark.clone(), stop.clone());
+            move || {
+                let mut datagram = [0; 65_536];
+                let mut client = None;
+                while !stop.load(Ordering::Acquire) {
+                    let mut idle = true;
+                    if let Ok((n, from)) = front.recv_from(&mut datagram) {
+                        client = Some(from);
+                        idle = false;
+                        if !dark.load(Ordering::Acquire) {
+                            let _ = back.send(&datagram[..n]);
+                        }
+                    }
+                    if let Ok(n) = back.recv(&mut datagram) {
+                        idle = false;
+                        if let Some(client) = client
+                            && !dark.load(Ordering::Acquire)
+                        {
+                            let _ = front.send_to(&datagram[..n], client);
+                        }
+                    }
+                    if idle {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            dark,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_client_that_vanishes_in_the_lobby_releases_its_account() {
+    let lobby = Lobby::with_liveness(
+        TransportPolicy::QuicOnly,
+        short_liveness(Duration::from_millis(600)),
+    );
+    let relay = Relay::start(lobby.addr);
+    let mut config = ClientConfig::new(relay.addr)
+        .with_policy(TransportPolicy::QuicOnly)
+        .with_trust(ServerTrust::Pinned {
+            fingerprint: lobby.fingerprint,
+        });
+    config.timeout = TIMEOUT;
+    let mut first = BncsSession::connect(config).unwrap();
+    first.create_account("crash1", "fixture-secret").unwrap();
+    first.logon("crash1", "fixture-secret").unwrap();
+    let granted = ticket(&mut first);
+    let (mut mcp, _) = open_mcp(&first, &granted);
+    assert!(mcp.char_list2(8).unwrap().is_empty());
+    // No CONNECTION_CLOSE ever reaches the gateway.
+    relay.dark.store(true, Ordering::Release);
+    let mut second = logon_once_released(lobby.client(), "crash1", Duration::from_secs(5));
+    let granted = ticket(&mut second);
+    let (mut mcp, _) = open_mcp(&second, &granted);
+    assert!(mcp.char_list2(8).unwrap().is_empty());
+}
+
+#[test]
+fn a_live_client_keeps_its_account_against_every_second_logon() {
+    let lobby = Lobby::with_liveness(
+        TransportPolicy::QuicOnly,
+        short_liveness(Duration::from_secs(1)),
+    );
+    let mut first = login(&lobby, "alive1");
+    let granted = ticket(&mut first);
+    let (mut mcp, _) = open_mcp(&first, &granted);
+    let config = lobby.client();
+    // Eight logons over four seconds, more than three whole ping and timeout cycles.
+    let contender = thread::spawn(move || {
+        for _ in 0..2 {
+            let mut bncs = BncsSession::connect(config.clone()).unwrap();
+            for _ in 0..4 {
+                assert!(refused_as_in_use(&mut bncs, "alive1"), "double login");
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
+    let mut listed = Instant::now();
+    while !contender.is_finished() {
+        first.pump(Duration::from_millis(20)).unwrap();
+        if listed.elapsed() >= Duration::from_millis(500) {
+            assert!(mcp.char_list2(8).unwrap().is_empty());
+            listed = Instant::now();
+        }
+    }
+    contender.join().unwrap();
+    first.ping().unwrap();
+    assert!(mcp.char_list2(8).unwrap().is_empty());
+    assert!(!first.quic_conn().unwrap().is_closed());
+}
+
+#[test]
+fn a_tcp_liveness_timeout_takes_the_lobby_connection_with_it() {
+    let lobby = Lobby::with_liveness(
+        TransportPolicy::Tcp,
+        short_liveness(Duration::from_millis(600)),
+    );
+    let mut first = BncsSession::connect(lobby.tcp_client()).unwrap();
+    first.create_account("halfopen1", "fixture-secret").unwrap();
+    first.logon("halfopen1", "fixture-secret").unwrap();
+    let granted = first.logon_realm(REALM).unwrap();
+    let mut mcp = McpSession::connect(&granted, first.config()).unwrap();
+    assert!(mcp.char_list2(8).unwrap().is_empty());
+    // Both sockets stay open and nothing reads or answers the BNCS one.
+    let _second = logon_once_released(lobby.tcp_client(), "halfopen1", Duration::from_secs(5));
+    assert!(mcp.char_list2(8).is_err());
+}
+
+#[test]
+fn a_clean_bncs_disconnect_leaves_the_ticket_and_the_lobby_alone() {
+    let lobby = Lobby::with_liveness(
+        TransportPolicy::Tcp,
+        short_liveness(Duration::from_millis(600)),
+    );
+    let mut first = BncsSession::connect(lobby.tcp_client()).unwrap();
+    first.create_account("eof1", "fixture-secret").unwrap();
+    first.logon("eof1", "fixture-secret").unwrap();
+    let granted = first.logon_realm(REALM).unwrap();
+    let config = first.config().clone();
+    drop(first);
+    thread::sleep(Duration::from_millis(200));
+    let mut mcp = McpSession::connect(&granted, &config).unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    assert!(mcp.char_list2(8).unwrap().is_empty());
+    let mut second = BncsSession::connect(lobby.tcp_client()).unwrap();
+    assert!(refused_as_in_use(&mut second, "eof1"));
 }

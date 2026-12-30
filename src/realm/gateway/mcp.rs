@@ -84,6 +84,8 @@ struct Lobby {
     account: Arc<str>,
     // Who had signed in when the startup ticket was issued.
     principal: bncs::Principal,
+    // Shared with the BNCS connection that signed in.
+    liveness: Arc<bncs::SessionLiveness>,
     // Set on a QUIC stream: game joins carry their 0xE4 endpoint and requests are rate limited.
     quic: Option<Arc<Limits>>,
     listed: bool,
@@ -279,11 +281,11 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Whether the sign-in of the open lobby was ended from outside.
+    /// Whether the sign-in of the open lobby was ended from outside, or its BNCS peer is gone.
     pub(super) fn ended(&self) -> bool {
         self.lobby
             .as_ref()
-            .is_some_and(|lobby| lobby.principal.ended())
+            .is_some_and(|lobby| lobby.principal.ended() || lobby.liveness.is_dead())
     }
 
     /// The verified Battle.net identity of the open lobby, if any.
@@ -315,6 +317,7 @@ impl<'a> Session<'a> {
                 self.lobby = Some(Lobby {
                     account: ticket.account,
                     principal: ticket.principal,
+                    liveness: ticket.liveness,
                     quic: self.origin.as_ref().map(|origin| origin.limits.clone()),
                     listed: false,
                     terror: TerrorState::default(),
@@ -1006,6 +1009,7 @@ mod tests {
             self.session.lobby = Some(Lobby {
                 account: account.into(),
                 principal: bncs::Principal::Unverified,
+                liveness: Arc::default(),
                 quic: None,
                 listed: false,
                 terror: TerrorState::default(),

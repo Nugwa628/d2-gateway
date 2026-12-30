@@ -187,14 +187,15 @@ impl Game {
                 result::JOIN_EXPANSION_TO_CLASSIC
             });
         }
-        if self.edition != selected.edition {
-            return Err(result::JOIN_WRONG_TYPE);
-        }
         if diff & flags::HARDCORE != 0 {
             return Err(result::JOIN_WRONG_TYPE);
         }
         if diff & flags::LADDER != 0 {
             return Err(result::JOIN_LADDER_MISMATCH);
+        }
+        // Not JOIN_WRONG_TYPE: clients show that one as a Hardcore mismatch.
+        if self.edition != selected.edition {
+            return Err(result::LOGON_FAILED);
         }
         if self.level.abs_diff(selected.level) > self.settings.level_difference {
             return Err(result::JOIN_LEVEL);
@@ -1682,6 +1683,51 @@ mod tests {
             game.eligible(&other, VANILLA_MAX_CHARACTER_LEVEL),
             Err(result::JOIN_LEVEL)
         );
+    }
+
+    #[test]
+    fn an_edition_mismatch_is_not_reported_as_a_hardcore_mismatch() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        let max = VANILLA_MAX_CHARACTER_LEVEL;
+        let hero = |edition, flags| Selected {
+            edition,
+            flags,
+            ..selected()
+        };
+        let game = |host: &Selected| Game::new(1, Ipv4Addr::LOCALHOST, host, &create(), 1);
+        let base = flags::EXPANSION | flags::LADDER;
+        for (host, joiner) in [(WARLOCK, EXPANSION), (EXPANSION, WARLOCK)] {
+            let game = game(&hero(host, base));
+            let same = hero(host, base);
+            assert_eq!(game.eligible(&same, max), Ok(()));
+            assert!(game.visible(&same, max));
+            let other = hero(joiner, base);
+            assert_eq!(game.eligible(&other, max), Err(result::LOGON_FAILED));
+            assert_eq!(game.authorize(&other, "", max), Err(result::LOGON_FAILED));
+            assert!(!game.visible(&other, max));
+            for edition in [host, joiner] {
+                assert_eq!(
+                    game.eligible(&hero(edition, base ^ flags::HARDCORE), max),
+                    Err(result::JOIN_WRONG_TYPE)
+                );
+                assert_eq!(
+                    game.eligible(&hero(edition, base ^ flags::LADDER), max),
+                    Err(result::JOIN_LADDER_MISMATCH)
+                );
+            }
+        }
+        for edition in [EXPANSION, WARLOCK] {
+            let classic = hero(CLASSIC, base ^ flags::EXPANSION);
+            let expansion = hero(edition, base);
+            assert_eq!(
+                game(&expansion).eligible(&classic, max),
+                Err(result::JOIN_CLASSIC_TO_EXPANSION)
+            );
+            assert_eq!(
+                game(&classic).eligible(&expansion, max),
+                Err(result::JOIN_EXPANSION_TO_CLASSIC)
+            );
+        }
     }
 
     #[test]

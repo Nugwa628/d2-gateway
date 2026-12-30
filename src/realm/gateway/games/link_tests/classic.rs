@@ -273,6 +273,30 @@ fn an_operator_can_keep_1_14d_players_out_of_edition_3() {
 }
 
 #[test]
+fn a_1_14d_expansion_hero_is_kept_out_of_an_edition_3_game_without_a_hardcore_message() {
+    let r = Realm::one();
+    let guest = guest(&r.rig);
+    assert_eq!(r.create(&pc(), "Arena"), result::OK);
+    let expansion = Selected {
+        edition: d2_save::d2r::game_version::EXPANSION,
+        ..hero_of(&guest)
+    };
+    let seat = Seat {
+        principal: guest.clone(),
+        conn: Some(7),
+        peer_addr: None,
+        alt_peer_addr: None,
+    };
+    let refused = Access::Shared(&r.games)
+        .join(&expansion, &join_req("Arena", ""), true, true, &seat)
+        .unwrap();
+    assert_eq!(refused.reply.result, result::LOGON_FAILED);
+    assert!(refused.endpoint.is_none());
+    r.untouched();
+    assert_eq!(r.join(&guest, "Arena").reply.result, result::OK);
+}
+
+#[test]
 fn a_failed_1_14d_join_never_falls_back_to_the_native_form() {
     let r = Realm::one();
     let guest = guest(&r.rig);

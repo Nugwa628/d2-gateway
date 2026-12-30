@@ -306,7 +306,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
     let service = crate::native::test_service();
     let mut peer = Peer::new(service.address());
     let server = 0x1010;
-    let account = peer.tickets.reserve("local".into()).unwrap().unwrap();
+    let BncsLease { account, liveness } = peer.tickets.reserve("local".into()).unwrap().unwrap();
     let (seat, outbox, channel_epoch) = peer.session.chat.register(&account);
     peer.session.phase = Phase::SignedIn {
         tokens: Tokens {
@@ -319,6 +319,7 @@ fn signed_in_session_reopens_mcp_and_chat_after_a_game() {
         outbox,
         channel_epoch,
         principal: Principal::Unverified,
+        heartbeat: Heartbeat::new(liveness),
     };
     let Server::NewsInfo(news) = peer.one(bc::NewsInfo::default()) else {
         panic!()
@@ -391,7 +392,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
     let service = crate::native::test_service();
     let mut peer = Peer::new(service.address());
     let server = 0x1010;
-    let account = peer.tickets.reserve("local".into())?.unwrap();
+    let BncsLease { account, liveness } = peer.tickets.reserve("local".into())?.unwrap();
     let address = "127.0.0.1:6100".parse().unwrap();
     let startup = peer
         .tickets
@@ -411,6 +412,7 @@ fn surviving_bncs_cannot_replace_mcp_during_direct_play() -> io::Result<()> {
         outbox,
         channel_epoch,
         principal: Principal::Unverified,
+        heartbeat: Heartbeat::new(liveness),
     };
     let host = GsRecord {
         ip: [127, 0, 0, 1],
@@ -633,7 +635,7 @@ mod quic {
         let service = crate::native::test_service();
         let limits = Arc::new(Limits::default());
         let mut peer = Peer::quic(service.address(), &limits, "198.51.100.77");
-        let account = peer.tickets.reserve("talker".into()).unwrap().unwrap();
+        let BncsLease { account, liveness } = peer.tickets.reserve("talker".into()).unwrap().unwrap();
         let (seat, outbox, channel_epoch) = peer.session.chat.register(&account);
         peer.session.phase = Phase::SignedIn {
             tokens: Tokens {
@@ -646,6 +648,7 @@ mod quic {
             outbox,
             channel_epoch,
             principal: Principal::Unverified,
+            heartbeat: Heartbeat::new(liveness),
         };
         let line = || bc::ChatCommand {
             text: "hello".into(),
@@ -660,7 +663,7 @@ mod quic {
         assert_eq!(event.event_id, bs::chat_event::ERROR);
         // The same account on another connection shares the bucket.
         let mut other = Peer::quic(service.address(), &limits, "198.51.100.78");
-        let account = other.tickets.reserve("Talker".into()).unwrap().unwrap();
+        let BncsLease { account, liveness } = other.tickets.reserve("Talker".into()).unwrap().unwrap();
         let (seat, outbox, channel_epoch) = other.session.chat.register(&account);
         other.session.phase = Phase::SignedIn {
             tokens: Tokens {
@@ -673,6 +676,7 @@ mod quic {
             outbox,
             channel_epoch,
             principal: Principal::Unverified,
+            heartbeat: Heartbeat::new(liveness),
         };
         assert_eq!(other.send(line()).unwrap().len(), 1);
     }
@@ -1606,4 +1610,162 @@ fn join_channel_rejects_whitespace_only_names_while_empty_uses_default() {
     assert_eq!(ch.event_id, ev::CHANNEL);
     assert_eq!(ch.text(), CHANNEL);
     assert_eq!(show.event_id, ev::SHOW_USER);
+}
+
+/// Signs `name` in on `peer`.
+fn sign_in(peer: &mut Peer, name: &str) {
+    let server = peer.connect();
+    assert_eq!(peer.register(name, VERIFIER), bs::account_create::OK);
+    assert_eq!(peer.logon(name, server, &VERIFIER), bs::logon::OK);
+}
+
+fn pinged(action: LivenessAction) -> u32 {
+    let LivenessAction::SendPing(ping) = action else {
+        panic!("expected a server ping")
+    };
+    assert_ne!(ping.cookie, 0);
+    ping.cookie
+}
+
+fn idle(action: LivenessAction) -> bool {
+    matches!(action, LivenessAction::Idle)
+}
+
+fn liveness(peer: &Peer) -> Arc<SessionLiveness> {
+    let Phase::SignedIn { heartbeat, .. } = &peer.session.phase else {
+        panic!("not signed in")
+    };
+    heartbeat.liveness.clone()
+}
+
+#[test]
+fn a_silent_session_is_pinged_and_its_pong_is_consumed() {
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    let interval = LivenessConfig::default().ping_interval;
+    assert!(idle(peer.session.liveness_step(Instant::now() + interval)));
+    let before = Instant::now();
+    sign_in(&mut peer, "local");
+    assert!(idle(
+        peer.session
+            .liveness_step(before + interval - Duration::from_millis(1))
+    ));
+    let due = Instant::now() + interval;
+    let first = pinged(peer.session.liveness_step(due));
+    assert!(idle(peer.session.liveness_step(due)));
+    let before = Instant::now();
+    assert!(peer.send(bc::Ping { cookie: first }).unwrap().is_empty());
+    assert!(idle(
+        peer.session
+            .liveness_step(before + interval - Duration::from_millis(1))
+    ));
+    let second = pinged(peer.session.liveness_step(Instant::now() + interval));
+    assert_ne!(first, second);
+}
+
+#[test]
+fn a_ping_of_the_client_is_still_echoed_and_counts_as_life() {
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    sign_in(&mut peer, "local");
+    let config = LivenessConfig::default();
+    let due = Instant::now() + config.ping_interval;
+    let server = pinged(peer.session.liveness_step(due));
+    let cookie = server ^ 0x55;
+    assert_eq!(
+        peer.one(bc::Ping { cookie }),
+        Server::Ping(bs::Ping { cookie })
+    );
+    // The pong that follows is still taken, and the earlier ping can no longer time out.
+    assert!(peer.send(bc::Ping { cookie: server }).unwrap().is_empty());
+    assert_ne!(
+        server,
+        pinged(peer.session.liveness_step(due + config.ping_timeout))
+    );
+    assert!(!liveness(&peer).is_dead());
+}
+
+#[test]
+fn a_pong_that_follows_another_frame_is_not_bounced_back() {
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    sign_in(&mut peer, "local");
+    let config = LivenessConfig::default();
+    let due = Instant::now() + config.ping_interval;
+    let cookie = pinged(peer.session.liveness_step(due));
+    assert!(peer.send(bc::KeepAlive {}).unwrap().is_empty());
+    assert!(idle(peer.session.liveness_step(
+        due + config.ping_timeout - config.ping_interval
+    )));
+    assert!(peer.send(bc::Ping { cookie }).unwrap().is_empty());
+    // Only once: the cookie is an ordinary one afterwards.
+    assert_eq!(peer.send(bc::Ping { cookie }).unwrap().len(), 1);
+}
+
+#[test]
+fn an_unanswered_ping_ends_the_sign_in() {
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    sign_in(&mut peer, "local");
+    let config = LivenessConfig::default();
+    let liveness = liveness(&peer);
+    let due = Instant::now() + config.ping_interval;
+    pinged(peer.session.liveness_step(due));
+    let late = due + config.ping_timeout;
+    assert!(idle(
+        peer.session.liveness_step(late - Duration::from_millis(1))
+    ));
+    assert!(!liveness.is_dead());
+    assert!(matches!(
+        peer.session.liveness_step(late),
+        LivenessAction::TimedOut
+    ));
+    assert!(liveness.is_dead());
+}
+
+#[test]
+fn a_contended_logon_brings_the_ping_forward_but_not_past_the_cooldown() {
+    let service = crate::native::test_service();
+    let mut holder = Peer::new(service.address());
+    let before = Instant::now();
+    sign_in(&mut holder, "local");
+    let signed_in = Instant::now();
+    let mut other = Peer {
+        tickets: holder.tickets.clone(),
+        games: holder.games.clone(),
+        ..Peer::new(service.address())
+    };
+    let server = other.connect();
+    let cooldown = LivenessConfig::default().probe_cooldown;
+    let mut contend = || assert_eq!(other.logon("local", server, &VERIFIER), bs::logon::CLOSED);
+    assert!(idle(holder.session.liveness_step(signed_in + cooldown)));
+    contend();
+    // A logon right after the sign-in waits out the cooldown, and the request is kept until then.
+    assert!(idle(
+        holder
+            .session
+            .liveness_step(before + cooldown - Duration::from_millis(1))
+    ));
+    let cookie = pinged(holder.session.liveness_step(signed_in + cooldown));
+    // A logon while that ping is out asks for nothing more.
+    contend();
+    assert!(idle(holder.session.liveness_step(signed_in + cooldown)));
+    let before = Instant::now();
+    assert!(holder.send(bc::Ping { cookie }).unwrap().is_empty());
+    assert!(idle(
+        holder.session.liveness_step(Instant::now() + cooldown)
+    ));
+    for _ in 0..3 {
+        contend();
+    }
+    assert!(idle(
+        holder
+            .session
+            .liveness_step(before + cooldown - Duration::from_millis(1))
+    ));
+    assert_ne!(
+        cookie,
+        pinged(holder.session.liveness_step(Instant::now() + cooldown))
+    );
+    assert!(!liveness(&holder).is_dead());
 }

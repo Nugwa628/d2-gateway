@@ -187,6 +187,7 @@ struct Gateway {
     // Some when the realm takes 1.14d clients.
     classic: Option<ClassicPolicy>,
     sign_ins: SignIns,
+    liveness: bncs::LivenessConfig,
     #[cfg(feature = "quic")]
     reach_echo_key: [u8; 32],
     stop: StopHandle,
@@ -242,7 +243,7 @@ fn lock_games(games: &Mutex<games::Games>) -> io::Result<MutexGuard<'_, games::G
 }
 
 impl Gateway {
-    /// Runs one lobby stream to its end; a QUIC stream is finished and drained so its final reply arrives.
+    /// Runs one lobby stream to its end; a QUIC stream that ends well is drained so its final reply arrives.
     fn session(
         &self,
         mut stream: PeerStream,
@@ -250,7 +251,8 @@ impl Gateway {
         origin: Option<limits::Origin>,
     ) -> io::Result<()> {
         let result = self.serve_stream(&mut stream, protocol, origin);
-        if stream.is_quic() {
+        // A failed stream has no peer to flush to, and draining it would only delay the close.
+        if result.is_ok() && stream.is_quic() {
             let _ = stream.finish_and_drain(FINAL_DRAIN);
         }
         result
@@ -292,7 +294,8 @@ impl Gateway {
             Some(origin) => bncs::Session::quic(origin.clone()).with_chat(self.chat.clone()),
             None => bncs::Session::with_runtime(self.limits.clone(), self.chat.clone()),
         }
-        .with_profile(profile);
+        .with_profile(profile)
+        .with_liveness(self.liveness);
         if let Some(verifier) = self.identity.as_deref() {
             bncs = bncs.requiring_identity(bncs::IdentityGate {
                 exporter: stream.channel_binding(),
@@ -343,6 +346,18 @@ impl Gateway {
                 let outbox = bncs.drain_outbox();
                 if !outbox.is_empty() {
                     write_bncs(stream, outbox)?;
+                }
+                match bncs.liveness_step(Instant::now()) {
+                    bncs::LivenessAction::Idle => {}
+                    bncs::LivenessAction::SendPing(ping) => {
+                        write_bncs(stream, vec![ping.into()])?;
+                    }
+                    bncs::LivenessAction::TimedOut => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "lobby peer unresponsive",
+                        ));
+                    }
                 }
             }
             let size = match stream.read(&mut block) {
@@ -622,6 +637,7 @@ impl Serving {
                 .as_ref()
                 .map(|hub| hub.sign_ins().clone())
                 .unwrap_or_default(),
+            liveness: bncs::LivenessConfig::default(),
             #[cfg(feature = "quic")]
             reach_echo_key,
             stop,

@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::Receiver,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use d2_bnet::{
@@ -46,7 +46,8 @@ use identity::{IDENTITY_TIMEOUT, PendingIdentity};
 pub(super) use identity::{IdentityGate, IdentityVerifier, VerifiedIdentity};
 pub(crate) use principal::{ClassicPolicy, SignIns};
 pub(super) use principal::{ClassicSession, OwnerSession, Principal, SessionGate};
-pub(super) use tickets::Tickets;
+use tickets::BncsLease;
+pub(super) use tickets::{SessionLiveness, Tickets};
 
 const ACCOUNT_CLOSED: &str = "Account closed.";
 const UNAVAILABLE: &str = "Realm temporarily unavailable.";
@@ -54,9 +55,95 @@ const CHANNEL: &str = "Diablo II USA-1";
 const INVALID_VERSION: u32 = 0x101;
 /// The most texts a 1.14d client takes in one profile; it asks for three.
 const MAX_PROFILE_TEXTS: usize = 64;
+/// The cookie of a connection's first server ping; each later one counts up.
+const FIRST_PING_COOKIE: u32 = 0x4c49_5601;
 
 fn random_word() -> io::Result<u32> {
     getrandom::u32().map_err(|_| io::Error::other("gateway randomness unavailable"))
+}
+
+/// When a signed-in BNCS peer is pinged and when it counts as gone.
+#[derive(Clone, Copy)]
+pub(super) struct LivenessConfig {
+    /// Silence before the gateway sends SID_PING.
+    pub ping_interval: Duration,
+    /// How long that ping may stay unanswered.
+    pub ping_timeout: Duration,
+    /// Silence before a contended logon brings the ping forward, so logons cannot flood a live session.
+    pub probe_cooldown: Duration,
+}
+
+impl Default for LivenessConfig {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(10),
+            ping_timeout: Duration::from_secs(10),
+            probe_cooldown: Duration::from_secs(2),
+        }
+    }
+}
+
+pub(super) enum LivenessAction {
+    Idle,
+    SendPing(bs::Ping),
+    TimedOut,
+}
+
+/// The liveness probe of one signed-in connection.
+struct Heartbeat {
+    liveness: Arc<SessionLiveness>,
+    last_activity: Instant,
+    // The cookie and send time of the ping that is out.
+    pending_ping: Option<(u32, Instant)>,
+    // Outlives `pending_ping`: a pong may arrive after another frame, and echoing it would bounce it for ever.
+    probe_cookie: Option<u32>,
+    next_cookie: u32,
+}
+
+impl Heartbeat {
+    fn new(liveness: Arc<SessionLiveness>) -> Self {
+        Self {
+            liveness,
+            last_activity: Instant::now(),
+            pending_ping: None,
+            probe_cookie: None,
+            next_cookie: FIRST_PING_COOKIE,
+        }
+    }
+
+    /// Any frame shows that the peer is there.
+    fn heard(&mut self) {
+        self.last_activity = Instant::now();
+        self.pending_ping = None;
+    }
+
+    /// Whether `cookie` answers our own ping; such a pong is taken once and not echoed.
+    fn take_pong(&mut self, cookie: u32) -> bool {
+        self.probe_cookie.take_if(|sent| *sent == cookie).is_some()
+    }
+
+    fn step(&mut self, config: LivenessConfig, now: Instant) -> LivenessAction {
+        if let Some((_, sent)) = self.pending_ping {
+            // The ping that is out answers any request for one.
+            self.liveness.take_probe();
+            if now.saturating_duration_since(sent) < config.ping_timeout {
+                return LivenessAction::Idle;
+            }
+            self.liveness.mark_dead();
+            return LivenessAction::TimedOut;
+        }
+        let idle = now.saturating_duration_since(self.last_activity);
+        let asked = idle >= config.probe_cooldown && self.liveness.take_probe();
+        if !asked && idle < config.ping_interval {
+            return LivenessAction::Idle;
+        }
+        self.liveness.take_probe();
+        let cookie = self.next_cookie;
+        self.next_cookie = cookie.wrapping_add(1).max(1);
+        self.pending_ping = Some((cookie, now));
+        self.probe_cookie = Some(cookie);
+        LivenessAction::SendPing(bs::Ping { cookie })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +162,7 @@ enum Phase<'a> {
     /// Password accepted; only the connection-bound 0xE6 proof may follow.
     AwaitingIdentity {
         tokens: Tokens,
-        account: Arc<str>,
+        lease: BncsLease,
         pending: PendingIdentity<'a>,
         deadline: Instant,
         gate: Arc<SessionGate>,
@@ -89,6 +176,7 @@ enum Phase<'a> {
         outbox: Receiver<chat::OutboxMessage>,
         channel_epoch: Arc<AtomicU64>,
         principal: Principal,
+        heartbeat: Heartbeat,
     },
     /// The connection is closing; nothing more is accepted.
     Closed,
@@ -133,6 +221,7 @@ pub(super) struct Session<'a> {
     classic: Option<ClassicPolicy>,
     announced: Option<Announced>,
     login_tried: bool,
+    liveness: LivenessConfig,
 }
 
 impl<'a> Session<'a> {
@@ -156,6 +245,7 @@ impl<'a> Session<'a> {
             classic: None,
             announced: None,
             login_tried: false,
+            liveness: LivenessConfig::default(),
         }
     }
 
@@ -179,6 +269,18 @@ impl<'a> Session<'a> {
         Self {
             enroll: Some(enroll),
             ..self
+        }
+    }
+
+    pub(super) fn with_liveness(self, liveness: LivenessConfig) -> Self {
+        Self { liveness, ..self }
+    }
+
+    /// The ping to send now, or the verdict that the signed-in peer is gone.
+    pub(super) fn liveness_step(&mut self, now: Instant) -> LivenessAction {
+        match &mut self.phase {
+            Phase::SignedIn { heartbeat, .. } => heartbeat.step(self.liveness, now),
+            _ => LivenessAction::Idle,
         }
     }
 
@@ -283,6 +385,9 @@ impl<'a> Session<'a> {
         if self.ended() {
             self.phase = Phase::Closed;
         }
+        if let Phase::SignedIn { heartbeat, .. } = &mut self.phase {
+            heartbeat.heard();
+        }
         match (&self.phase, &message) {
             (Phase::Closed, _) => Err(invalid_request()),
             (Phase::AwaitingIdentity { .. }, Client::EnrollCommunityNode(_)) => {
@@ -316,7 +421,8 @@ impl<'a> Session<'a> {
     }
 
     /// The account's session begins: chat, realm logons and everything after them.
-    fn open(&mut self, tokens: Tokens, account: Arc<str>, principal: Principal) {
+    fn open(&mut self, tokens: Tokens, lease: BncsLease, principal: Principal) {
+        let BncsLease { account, liveness } = lease;
         let (seat, outbox, channel_epoch) = self.chat.register(&account);
         self.phase = Phase::SignedIn {
             tokens,
@@ -326,6 +432,7 @@ impl<'a> Session<'a> {
             outbox,
             channel_epoch,
             principal,
+            heartbeat: Heartbeat::new(liveness),
         };
     }
 
@@ -346,11 +453,11 @@ impl<'a> Session<'a> {
     fn sign_in(
         &mut self,
         tokens: Tokens,
-        account: Arc<str>,
+        lease: BncsLease,
         gate: Arc<SessionGate>,
     ) -> io::Result<Vec<Server>> {
         let Some(identity) = &self.identity else {
-            self.open(tokens, account, Principal::Unverified);
+            self.open(tokens, lease, Principal::Unverified);
             return Ok(Vec::new());
         };
         let exporter = identity.exporter.ok_or_else(invalid_request)?;
@@ -360,7 +467,7 @@ impl<'a> Session<'a> {
         };
         self.phase = Phase::AwaitingIdentity {
             tokens,
-            account,
+            lease,
             pending,
             deadline: Instant::now() + IDENTITY_TIMEOUT,
             gate,
@@ -379,7 +486,7 @@ impl<'a> Session<'a> {
         }
         let Phase::AwaitingIdentity {
             tokens,
-            account,
+            lease,
             pending,
             gate,
             ..
@@ -395,7 +502,7 @@ impl<'a> Session<'a> {
         // The proof is spent: a binding failure closes the connection without a verdict.
         let bound = identity
             .link
-            .with(|link| link.bind(&account, verified.user_hash))
+            .with(|link| link.bind(&lease.account, verified.user_hash))
             .map_err(|_| io::Error::other("identity binding unavailable"))?;
         match bound {
             BindOutcome::BoundToAnother => {
@@ -403,7 +510,8 @@ impl<'a> Session<'a> {
             }
             BindOutcome::Bound(ended) if !ended.nodes.is_empty() => {
                 eprintln!(
-                    "link: account {account} may not host, revoked the node(s) of its identity: {}",
+                    "link: account {} may not host, revoked the node(s) of its identity: {}",
+                    lease.account,
                     ended.nodes.join(",")
                 );
                 if let Some(enroll) = self.enroll {
@@ -419,7 +527,7 @@ impl<'a> Session<'a> {
             identity: verified,
             gate,
         };
-        self.open(tokens, account, Principal::Owner(owner));
+        self.open(tokens, lease, Principal::Owner(owner));
         Ok(Step::replies(vec![
             bs::RealmIdentityProof::Result {
                 code: RealmIdentityResult::Ok,
@@ -440,10 +548,17 @@ impl<'a> Session<'a> {
         use Phase::*;
         let reply: Server = match (&mut self.phase, message) {
             (_, Client::KeepAlive(_)) => return Ok(Vec::new()),
-            (_, Client::Ping(ping)) => bs::Ping {
-                cookie: ping.cookie,
+            (phase, Client::Ping(ping)) => {
+                if let SignedIn { heartbeat, .. } = phase
+                    && heartbeat.take_pong(ping.cookie)
+                {
+                    return Ok(Vec::new());
+                }
+                bs::Ping {
+                    cookie: ping.cookie,
+                }
+                .into()
             }
-            .into(),
             (Connected, Client::AuthInfo(info)) => self.challenge(info)?.into(),
             (Challenge { server, expected }, Client::AuthCheck(check)) => {
                 let accepted = expected.as_ref().is_some_and(|answer| {
@@ -673,8 +788,8 @@ impl<'a> Session<'a> {
             }
             None => None,
         };
-        let account = match admit(tickets, games, account) {
-            Ok(Some(account)) => account,
+        let lease = match admit(tickets, games, account) {
+            Ok(Some(lease)) => lease,
             Ok(None) => return Ok(vec![logon_refused("Account already in use.")]),
             Err(_) => return Ok(vec![logon_refused(UNAVAILABLE)]),
         };
@@ -689,9 +804,9 @@ impl<'a> Session<'a> {
             let Some(_change) = gate.enter() else {
                 return Ok(vec![logon_refused(ACCOUNT_CLOSED)]);
             };
-            self.open(tokens, account, Principal::Classic(classic));
+            self.open(tokens, lease, Principal::Classic(classic));
         } else {
-            replies.append(&mut self.sign_in(tokens, account, gate)?);
+            replies.append(&mut self.sign_in(tokens, lease, gate)?);
         }
         Ok(replies)
     }
@@ -760,13 +875,17 @@ fn admit(
     tickets: &Tickets,
     games: &Mutex<games::Games>,
     account: String,
-) -> io::Result<Option<Arc<str>>> {
+) -> io::Result<Option<BncsLease>> {
     // Hold the account across the game check without holding the ticket mutex
     // during store I/O. A game reservation may outlive both lobby connections.
-    let Some(lease) = tickets.reserve(account)? else {
+    let Some(lease) = tickets.reserve(account.clone())? else {
+        // A holder in no game may be gone: have it pinged, and refuse this logon all the same.
+        if !lock_games(games)?.account_busy(&account)? {
+            tickets.nudge_probe(&account)?;
+        }
         return Ok(None);
     };
-    if lock_games(games)?.account_busy(&lease)? {
+    if lock_games(games)?.account_busy(&lease.account)? {
         return Ok(None);
     }
     Ok(Some(lease))
