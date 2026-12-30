@@ -90,6 +90,8 @@ pub(crate) struct HubConfig {
     pub ingest_total: usize,
     /// Accounts the operator allows to use the dev menu in addition to `d2link.dev_menu_accounts` (canonical keys).
     pub dev_menu_accounts: BTreeSet<String>,
+    /// The only accounts whose 1.14d seats may get the `dev-menu` channel (canonical keys).
+    pub classic_dev_menu_accounts: BTreeSet<String>,
 }
 
 impl Default for HubConfig {
@@ -108,6 +110,7 @@ impl Default for HubConfig {
             ingest_per_node: 2,
             ingest_total: 8,
             dev_menu_accounts: BTreeSet::new(),
+            classic_dev_menu_accounts: BTreeSet::new(),
         }
     }
 }
@@ -549,6 +552,14 @@ impl LinkHub {
         self.0
             .config
             .dev_menu_accounts
+            .contains(account_key.trim().to_ascii_lowercase().as_str())
+    }
+
+    /// Whether the operator's list allows a 1.14d seat of `account_key` the dev menu.
+    pub(crate) fn classic_dev_menu_listed(&self, account_key: &str) -> bool {
+        self.0
+            .config
+            .classic_dev_menu_accounts
             .contains(account_key.trim().to_ascii_lowercase().as_str())
     }
 

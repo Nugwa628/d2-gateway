@@ -1932,6 +1932,7 @@ fn link_flags_need_link_mode_and_its_prerequisites() {
         &["--data-hash", MANIFEST],
         &["--edition-mask", "3"],
         &["--dev-menu-accounts", "devone"],
+        &["--classic-dev-menu-accounts", "devone"],
         &["--restore-recovery", "--restore-generation", "2"],
     ] {
         assert!(parse(orphan).is_err(), "{orphan:?}");
@@ -2197,6 +2198,48 @@ fn dev_menu_accounts_flag_is_repeatable_and_reaches_the_hub_config() {
     );
     for bad in ["bad name", "a;b", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
         assert!(with(&["--dev-menu-accounts", bad]).is_err(), "{bad}");
+    }
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn classic_dev_menu_accounts_flag_is_its_own_repeatable_list_and_empty_by_default() {
+    let base = [
+        "--link-bind",
+        "127.0.0.1:6114",
+        "--link-journal-dir",
+        "j",
+        "--link-journal-mirror",
+        "m",
+        "--manifest-sha256",
+        MANIFEST,
+    ];
+    let with = |extra: &[&str]| {
+        let args = [&base[..], extra].concat();
+        parse_link(&args, true).map(|serve| serve.unwrap())
+    };
+    let flag = "--classic-dev-menu-accounts";
+    let none = with(&["--classic-seats", "--dev-menu-accounts", "devone"]).unwrap();
+    assert!(none.classic_dev_menu_accounts.is_empty());
+    assert!(none.hub_config().classic_dev_menu_accounts.is_empty());
+    let serve = with(&[
+        "--classic-seats",
+        flag,
+        " DevOne , acct-two ",
+        flag,
+        "devone,,third",
+    ])
+    .unwrap();
+    let expected: std::collections::BTreeSet<String> = ["acct-two", "devone", "third"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(serve.hub_config().classic_dev_menu_accounts, expected);
+    assert!(serve.dev_menu_accounts.is_empty());
+    // Without the seats it only warns.
+    assert!(with(&[flag, "devone"]).is_ok());
+    for bad in ["bad name", "a;b", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        assert!(with(&[flag, bad]).is_err(), "{bad}");
     }
 }
 

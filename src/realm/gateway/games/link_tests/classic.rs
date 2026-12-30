@@ -288,6 +288,91 @@ fn a_failed_1_14d_join_never_falls_back_to_the_native_form() {
     assert_eq!(r.join(&guest, "Arena").reply.result, result::OK);
 }
 
+// ---- the dev menu channel ----------------------------------------------------------------------------------------------
+
+fn dev_menu_bit() -> u32 {
+    d2_tickets::seat_channel_bit("dev-menu").unwrap()
+}
+
+fn classic_dev_menu_config() -> HubConfig {
+    HubConfig {
+        classic_dev_menu_accounts: ["alice".to_owned(), "frodo".to_owned()].into(),
+        ..HubConfig::default()
+    }
+}
+
+/// The channels of the seat `who` gets, after checking that the node was offered the same and no developer flag is set.
+fn seated_channels(r: &Realm, who: &Principal) -> u32 {
+    assert_eq!(r.create(&pc(), "Arena"), result::OK);
+    let joined = r.join(who, "Arena");
+    assert_eq!(joined.reply.result, result::OK, "{who:?}");
+    let ticket = r.verified(&joined, 0);
+    assert!(!ticket.body().dev_menu, "{who:?}");
+    let grant = ticket.grant().expect("a v2 ticket");
+    let (_, offers) = r.offers();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(&offers[0].grant, grant);
+    grant.capabilities.mod_channels
+}
+
+#[test]
+fn a_listed_1_14d_account_gets_the_dev_menu_channel_only_when_it_asks_and_policy_allows() {
+    let bit = dev_menu_bit();
+    let all = SEAT_CHANNELS_KNOWN;
+    let cases = [
+        (all, all, all),
+        (all, bit | 0b11, bit | 0b11),
+        (all, 0b11, 0b11),
+        (all & !bit, all, all & !bit),
+    ];
+    for (allowed, asked, granted) in cases {
+        let policy = ClassicPolicy {
+            channels: allowed,
+            ..ClassicPolicy::default()
+        };
+        let rig = Rig::with(classic_dev_menu_config()).switched_on(policy);
+        let r = Realm::new(rig, &[true]);
+        let who = guest_with(&r.rig, asked);
+        let seated = seated_channels(&r, &who);
+        assert_eq!(seated, granted, "{allowed:#x} {asked:#x}");
+    }
+}
+
+#[test]
+fn an_unlisted_1_14d_account_never_gets_the_dev_menu_channel() {
+    for who in [phone, guest] {
+        let r = Realm::one();
+        r.rig.link(|l| l.bind("alice", USER)).unwrap();
+        let who = who(&r.rig);
+        let channels = seated_channels(&r, &who);
+        assert_eq!(channels, SEAT_CHANNELS_KNOWN & !dev_menu_bit(), "{who:?}");
+    }
+}
+
+#[test]
+fn the_d2r_dev_menu_lists_do_not_open_the_1_14d_channel() {
+    for who in [phone, guest] {
+        let rig = dev_menu_rig().switched_on(ClassicPolicy::default());
+        let r = Realm::new(rig, &[true]);
+        r.rig.link(|l| l.dev_menu_grant("alice", None)).unwrap();
+        r.rig.link(|l| l.dev_menu_grant("frodo", None)).unwrap();
+        r.rig.link(|l| l.bind("alice", USER)).unwrap();
+        let who = who(&r.rig);
+        assert_eq!(seated_channels(&r, &who) & dev_menu_bit(), 0, "{who:?}");
+    }
+}
+
+#[test]
+fn the_1_14d_list_gives_a_d2r_player_no_developer_menu() {
+    let rig = Rig::with(classic_dev_menu_config()).switched_on(ClassicPolicy::default());
+    let r = Realm::new(rig, &[true]);
+    r.rig.link(|l| l.bind("alice", USER)).unwrap();
+    assert_eq!(r.create(&pc(), "Arena"), result::OK);
+    let joined = r.join(&pc(), "Arena");
+    assert_eq!(joined.reply.result, result::OK);
+    assert!(!r.verified(&joined, 0).body().dev_menu);
+}
+
 // ---- nodes ---------------------------------------------------------------------------------------------------------
 
 #[test]

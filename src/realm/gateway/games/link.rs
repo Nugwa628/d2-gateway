@@ -27,6 +27,7 @@ use d2_tickets::{
     FLAG_HARDCORE, FLAG_LADDER, SEAT_CAP_EDITION3_WITHOUT_DLC, SeatCapabilities, SeatGrant,
     SeatProofKind, SeatTicketBody, TICKET_TTL_MS, TicketBody, account_ref_from_key,
     encode_character_name, encode_node_id, generate_nonce, identity_ref_from_user_hash, nonce_hash,
+    seat_channel_bit,
 };
 use d2_transport::{
     JoinReach,
@@ -1465,7 +1466,7 @@ struct JoinPlan {
     punch_peer: Option<SocketAddr>,
 }
 
-/// What a ticket allows beyond the seat itself. A 1.14d seat has no developer menu.
+/// What a ticket allows beyond the seat itself. A 1.14d seat never has the developer flag, only the `dev-menu` channel.
 enum Limits {
     Native { dev_menu: bool },
     Classic(SeatGrant),
@@ -1566,12 +1567,18 @@ impl JoinPlan {
                 session_key,
                 capabilities,
                 ..
-            } => Limits::Classic(SeatGrant {
-                principal: d2_tickets::Principal::Classic,
-                proof: SeatProofKind::SessionKey(*session_key),
-                capabilities: *capabilities,
-                entitlements: 0,
-            }),
+            } => {
+                let mut capabilities = *capabilities;
+                if !hub.classic_dev_menu_listed(&hero.account) {
+                    capabilities.mod_channels &= !seat_channel_bit("dev-menu").unwrap_or_default();
+                }
+                Limits::Classic(SeatGrant {
+                    principal: d2_tickets::Principal::Classic,
+                    proof: SeatProofKind::SessionKey(*session_key),
+                    capabilities,
+                    entitlements: 0,
+                })
+            }
         };
         let signed = self.offer_and_sign(hero, &node, &lease, &load, nonce, limits);
         match signed {

@@ -3,6 +3,7 @@ mod native;
 mod realm;
 
 use std::{
+    collections::BTreeSet,
     env,
     error::Error,
     ffi::OsString,
@@ -92,6 +93,10 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --classic-edition3 on|off
                         Whether 1.14d players may play Reign of the Warlock games, never as a Warlock
                         (default on; without effect unless --classic-seats)
+  --classic-dev-menu-accounts LIST
+                        Comma-separated accounts allowed the dev menu on 1.14d classic seats; repeatable;
+                        default empty; also read from D2_GATEWAY_CLASSIC_DEV_MENU_ACCOUNTS (link mode;
+                        without effect unless --classic-seats)
   --restore-recovery    Start after a database restore (needs --restore-generation). Accounts closed since the
                         backup have to be closed again
   --restore-generation N
@@ -363,6 +368,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             | "--dev-menu-accounts"
             | "--classic-seats"
             | "--classic-edition3"
+            | "--classic-dev-menu-accounts"
             | "--realm-proof-bans" => {
                 link.flag(flag, &mut raw_value)?;
             }
@@ -483,22 +489,27 @@ fn stop_on_input_end(mut input: impl io::Read, stop: &StopHandle) {
 }
 
 const DEV_MENU_ACCOUNTS_ENV: &str = "D2_GATEWAY_DEV_MENU_ACCOUNTS";
+const CLASSIC_DEV_MENU_ACCOUNTS_ENV: &str = "D2_GATEWAY_CLASSIC_DEV_MENU_ACCOUNTS";
 
-/// Adds the accounts of `D2_GATEWAY_DEV_MENU_ACCOUNTS` (comma-separated, as `--dev-menu-accounts`) to link mode's list.
-fn union_dev_menu_env(link: Option<&mut LinkServe>, value: Option<OsString>) -> Result<(), String> {
+/// Adds the accounts of the variable `name` (comma-separated, as its flag takes them) to `list`; no `list` outside link mode.
+fn union_accounts_env(
+    list: Option<&mut BTreeSet<String>>,
+    name: &str,
+    value: Option<OsString>,
+) -> Result<(), String> {
     let Some(value) = value else {
         return Ok(());
     };
     let value = value
         .into_string()
-        .map_err(|_| format!("{DEV_MENU_ACCOUNTS_ENV} must be valid UTF-8"))?;
+        .map_err(|_| format!("{name} must be valid UTF-8"))?;
     if value.split(',').all(|entry| entry.trim().is_empty()) {
         return Ok(());
     }
-    let link = link.ok_or_else(|| format!("{DEV_MENU_ACCOUNTS_ENV} requires --link-bind"))?;
-    let accounts = cli::parse_dev_menu_accounts_list(&value)
-        .map_err(|error| format!("{DEV_MENU_ACCOUNTS_ENV}: {error}"))?;
-    link.dev_menu_accounts.extend(accounts);
+    let list = list.ok_or_else(|| format!("{name} requires --link-bind"))?;
+    let accounts =
+        cli::parse_dev_menu_accounts_list(&value).map_err(|error| format!("{name}: {error}"))?;
+    list.extend(accounts);
     Ok(())
 }
 
@@ -550,7 +561,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 eprintln!("WARNING: {}", version());
             }
             check_listeners(&config, link.as_deref())?;
-            union_dev_menu_env(link.as_deref_mut(), env::var_os(DEV_MENU_ACCOUNTS_ENV))?;
+            union_accounts_env(
+                link.as_deref_mut().map(|link| &mut link.dev_menu_accounts),
+                DEV_MENU_ACCOUNTS_ENV,
+                env::var_os(DEV_MENU_ACCOUNTS_ENV),
+            )?;
+            union_accounts_env(
+                link.as_deref_mut()
+                    .map(|link| &mut link.classic_dev_menu_accounts),
+                CLASSIC_DEV_MENU_ACCOUNTS_ENV,
+                env::var_os(CLASSIC_DEV_MENU_ACCOUNTS_ENV),
+            )?;
             let interrupted = stop.clone();
             let mut stopping = false;
             ctrlc::set_handler(move || {
@@ -658,8 +679,48 @@ mod tests {
             editions: 0b111,
             dev_menu_accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
             classic: None,
+            classic_dev_menu_accounts: BTreeSet::new(),
             realm_proof_bans: None,
         }
+    }
+
+    fn union_dev_menu_env(
+        link: Option<&mut LinkServe>,
+        value: Option<OsString>,
+    ) -> Result<(), String> {
+        union_accounts_env(
+            link.map(|link| &mut link.dev_menu_accounts),
+            DEV_MENU_ACCOUNTS_ENV,
+            value,
+        )
+    }
+
+    #[test]
+    fn classic_dev_menu_env_merges_into_its_own_list_in_link_mode_only() {
+        let env = |value: &str| Some(OsString::from(value));
+        let union = |list: Option<&mut BTreeSet<String>>, value| {
+            union_accounts_env(list, CLASSIC_DEV_MENU_ACCOUNTS_ENV, value)
+        };
+        let mut serve = serve_with(&["native"]);
+        serve.classic_dev_menu_accounts.insert("cli-one".into());
+        union(Some(&mut serve.classic_dev_menu_accounts), env(" , ")).unwrap();
+        union(
+            Some(&mut serve.classic_dev_menu_accounts),
+            env(" DevOne ,,cli-one"),
+        )
+        .unwrap();
+        assert_eq!(
+            serve.classic_dev_menu_accounts,
+            ["cli-one".to_owned(), "devone".to_owned()].into()
+        );
+        assert_eq!(serve.dev_menu_accounts, ["native".to_owned()].into());
+        let bad = env("ok,bad name");
+        assert!(union(Some(&mut serve.classic_dev_menu_accounts), bad).is_err());
+        union(None, env("  ")).unwrap();
+        assert_eq!(
+            union(None, env("devone")).unwrap_err(),
+            "D2_GATEWAY_CLASSIC_DEV_MENU_ACCOUNTS requires --link-bind"
+        );
     }
 
     #[test]
@@ -783,7 +844,18 @@ mod tests {
     }
 
     #[test]
+    fn classic_dev_menu_accounts_flag_needs_link_mode() {
+        let flag = "--classic-dev-menu-accounts";
+        assert!(
+            parse(&["--database", "a", flag, "devone"]).is_err(),
+            "no --link-bind"
+        );
+    }
+
+    #[test]
     fn help_and_version_need_no_store() {
+        assert!(HELP.contains("--classic-dev-menu-accounts LIST"));
+        assert!(HELP.contains(CLASSIC_DEV_MENU_ACCOUNTS_ENV));
         for flag in ["--help", "-h"] {
             assert!(matches!(parse(&[flag]), Ok(Command::Help)));
             assert!(matches!(parse(&["serve-gateway", flag]), Ok(Command::Help)));

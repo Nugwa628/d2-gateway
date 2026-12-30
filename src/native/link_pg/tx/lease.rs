@@ -80,7 +80,7 @@ pub(crate) enum GrantOutcome {
         load: Reply,
         /// Predecessor `offered` lease IDs of the same connection revoked by this grant.
         superseded: Vec<i64>,
-        /// Whether the account is on `d2link.dev_menu_accounts` at grant time.
+        /// Whether a native seat's account is on `d2link.dev_menu_accounts` at grant time; never set for a 1.14d seat.
         dev_menu: bool,
     },
     Busy(Busy),

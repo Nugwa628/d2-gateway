@@ -292,6 +292,7 @@ pub(crate) struct LinkArgs {
     dev_menu_accounts: BTreeSet<String>,
     classic_seats: bool,
     classic_edition3: Option<bool>,
+    classic_dev_menu_accounts: BTreeSet<String>,
     realm_proof_bans: Option<PathBuf>,
 }
 
@@ -353,6 +354,11 @@ impl LinkArgs {
                 self.dev_menu_accounts
                     .extend(parse_dev_menu_accounts_list(&list)?);
             }
+            "--classic-dev-menu-accounts" => {
+                let list = text(raw()?, flag)?;
+                self.classic_dev_menu_accounts
+                    .extend(parse_dev_menu_accounts_list(&list)?);
+            }
             "--classic-seats" if self.classic_seats => {
                 return Err("duplicate --classic-seats".into());
             }
@@ -378,6 +384,11 @@ impl LinkArgs {
         if !self.classic_seats {
             if self.classic_edition3.is_some() {
                 eprintln!("warning: --classic-edition3 does nothing without --classic-seats");
+            }
+            if !self.classic_dev_menu_accounts.is_empty() {
+                eprintln!(
+                    "warning: --classic-dev-menu-accounts does nothing without --classic-seats"
+                );
             }
             return None;
         }
@@ -426,6 +437,7 @@ impl LinkArgs {
                 || self.data_hash.is_some()
                 || self.edition_mask.is_some()
                 || !self.dev_menu_accounts.is_empty()
+                || !self.classic_dev_menu_accounts.is_empty()
             {
                 return Err("the link options require --link-bind".into());
             }
@@ -490,6 +502,7 @@ impl LinkArgs {
             editions,
             dev_menu_accounts: self.dev_menu_accounts,
             classic,
+            classic_dev_menu_accounts: self.classic_dev_menu_accounts,
             realm_proof_bans: self.realm_proof_bans,
         }))
     }
@@ -509,6 +522,7 @@ pub(crate) struct LinkServe {
     pub dev_menu_accounts: BTreeSet<String>,
     /// `--classic-seats`: what 1.14d players may do.
     pub classic: Option<ClassicPolicy>,
+    pub classic_dev_menu_accounts: BTreeSet<String>,
     pub realm_proof_bans: Option<PathBuf>,
 }
 
@@ -576,6 +590,7 @@ impl LinkServe {
             expected_data_hash: self.data_hash,
             supported_editions: self.editions,
             dev_menu_accounts: self.dev_menu_accounts.clone(),
+            classic_dev_menu_accounts: self.classic_dev_menu_accounts.clone(),
             ..super::HubConfig::default()
         }
     }

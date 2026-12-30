@@ -449,6 +449,7 @@ mod quic {
                 data_hash: None,
                 editions: 0b111,
                 dev_menu_accounts: Default::default(),
+                classic_dev_menu_accounts: Default::default(),
                 classic: Some(Default::default()),
             };
             let admin = |cmd| {
@@ -1246,6 +1247,7 @@ mod quic {
             data_hash: None,
             editions: 0b111,
             dev_menu_accounts: BTreeSet::new(),
+            classic_dev_menu_accounts: BTreeSet::new(),
             classic: None,
         };
         let hub_identity = Identity::generate_self_signed(&["hub.test".into()]).unwrap();
