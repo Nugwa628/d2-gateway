@@ -1,7 +1,7 @@
 //! A hub over the in-memory `d2link` store with virtual time, enrolled nodes and seeded realm data, shared by the link and gateway tests.
 use std::{
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -32,6 +32,7 @@ use crate::native::{
     LinkHandle, Namespace, Value,
     link_pg::{
         MemBackend,
+        bans::Bans,
         clock::ManualClock,
         hub::{Hub, Settings},
         journal::MemMirror,
@@ -41,13 +42,12 @@ use crate::native::{
         tx::{
             Policy, Session,
             admin::NodeSpec,
-            classic::{DeviceHolder, InviteCreated, InviteSpec, RedeemReq, invite_code_hash},
             games::{OpenOutcome, ReserveOutcome, ReserveReq},
-            lease::{ClaimOutcome, ClassicSeat, GrantOutcome, GrantReq, TakeOutcome},
+            lease::{ClaimOutcome, GrantOutcome, GrantReq, TakeOutcome},
         },
     },
 };
-use crate::realm::gateway::{ClassicPolicy, ClassicRealm};
+use crate::realm::gateway::ClassicPolicy;
 
 pub(crate) const T0: Ts = Ts(1_700_000_000_000_000);
 pub(crate) const MODE: &str = "hcl";
@@ -62,7 +62,6 @@ pub(crate) struct Rig {
     pub(crate) keys: tempfile::TempDir,
     journal: tempfile::TempDir,
     mirror: MemMirror,
-    classic: OnceLock<Arc<ClassicRealm>>,
 }
 
 impl Rig {
@@ -87,7 +86,6 @@ impl Rig {
             keys,
             journal,
             mirror,
-            classic: OnceLock::new(),
         }
     }
 
@@ -99,7 +97,6 @@ impl Rig {
             .link()
             .with_mem(|_, backend| backend.state.clone())
             .unwrap();
-        self.classic = OnceLock::new();
         drop(self.hub);
         self.hub = start_hub(
             state,
@@ -118,15 +115,8 @@ impl Rig {
     }
 
     pub(crate) fn switched_on(self, policy: ClassicPolicy) -> Self {
-        let realm = self
-            .classic
-            .get_or_init(|| Arc::new(ClassicRealm::new(policy)));
-        self.hub.attach_classic(realm).unwrap();
+        self.hub.attach_classic(policy).unwrap();
         self
-    }
-
-    pub(crate) fn realm(&self) -> &Arc<ClassicRealm> {
-        self.classic.get().expect("the switch is on")
     }
 
     /// Runs `cmd` as the running gateway does when it comes over the admin socket.
@@ -252,6 +242,7 @@ fn start_hub(
         clock: Box::new(clock.clone()),
         policy: Policy::REMOTE,
         restore_generation: None,
+        bans: Bans::default(),
     };
     let hub = Hub::start(&mut backend, settings).unwrap();
     let handle = LinkHandle::in_memory(hub, backend);
@@ -593,50 +584,41 @@ pub(crate) fn seat(
 
 // ---- 1.14d players -------------------------------------------------------------------------------------------------
 
-fn device_key(tag: u8) -> [u8; 32] {
-    d2_tickets::DeviceKey::from_seed(&[tag; 32]).public()
+/// A 1.14d client that is signed in to `account`.
+#[derive(Clone)]
+pub(crate) struct Player {
+    pub(crate) account: String,
+    pub(crate) identity: Id16,
+    pub(crate) key: [u8; 32],
 }
 
-/// An invited account whose device has the key of the seed `[tag; 32]`.
-pub(crate) fn invited(rig: &Rig, account: &str, tag: u8) -> DeviceHolder {
-    let code_hash = invite_code_hash(&[tag; 10]);
-    let spec = InviteSpec {
-        code_hash,
-        issuer: "operator".into(),
-        note: None,
-        ttl: Duration::from_secs(3600),
-        for_account: None,
-    };
-    let created = rig.link(|l| l.invite_create(&spec)).unwrap();
-    assert!(matches!(created, InviteCreated::Created(_)));
-    let request = RedeemReq {
-        code_hash,
+/// A name and a password without a Battle.net identity. The session key has the seed `[tag; 32]`.
+pub(crate) fn player(rig: &Rig, account: &str, tag: u8) -> Player {
+    register(rig, account);
+    let identity = rig.link(|l| l.classic_sign_in(account)).unwrap();
+    Player {
         account: account.to_owned(),
-        device_key: device_key(tag),
-        label: "Pocket".into(),
-        principal_id: [tag; 16],
-    };
-    rig.link(|l| l.redeem(&request)).unwrap().unwrap().holder
-}
-
-/// A phone with the key of the seed `[tag; 32]`, linked to `account` of [`USER`] whose last proof showed `entitlements`.
-pub(crate) fn linked(rig: &Rig, account: &str, tag: u8, entitlements: u32) -> DeviceHolder {
-    rig.link(|l| l.bind(account, USER)).unwrap();
-    assert!(
-        rig.link(|l| l.record_owner_proof(account, USER, entitlements))
-            .unwrap()
-    );
-    let max_age = ClassicPolicy::default().owner_proof_max_age;
-    rig.link(|l| l.device_link(account, &USER, device_key(tag), "Phone", max_age))
-        .unwrap()
-        .unwrap()
-}
-
-pub(crate) fn by_device(holder: &DeviceHolder) -> ClassicSeat {
-    ClassicSeat::Device {
-        key: holder.device_key,
-        proof_max_age: ClassicPolicy::default().owner_proof_max_age,
+        identity: identity.expect("the account is banned"),
+        key: d2_tickets::SessionKey::from_seed(&[tag; 32]).public(),
     }
+}
+
+/// [`player`] on an account that the D2R client of [`USER`] is bound to.
+pub(crate) fn owner(rig: &Rig, account: &str, tag: u8) -> Player {
+    rig.link(|l| l.bind(account, USER)).unwrap();
+    player(rig, account, tag)
+}
+
+/// The login of `account` in the database of the hub.
+pub(crate) fn register(rig: &Rig, account: &str) {
+    let key = format!("realmd:gateway:account:{account}").into_bytes();
+    rig.hub
+        .link()
+        .with_mem(|_, backend| {
+            let login = Value::Blob(vec![1; 20]);
+            backend.state.db.entry(key).or_insert(login);
+        })
+        .unwrap();
 }
 
 /// A granted 1.14d seat that nobody claimed yet. The ticket nonce is `[conn; 16]`.
@@ -644,12 +626,11 @@ pub(crate) fn classic_offer(
     rig: &Rig,
     node: &Node,
     game_uid: i64,
-    (account, name): (&str, &str),
-    identity_ref: Id16,
-    seat: &ClassicSeat,
+    who: &Player,
+    name: &str,
     conn: u8,
 ) -> Lease {
-    seed_character(rig, account, name);
+    seed_character(rig, &who.account, name);
     let key_id = i16::from(
         rig.hub
             .active_signing_key()
@@ -661,16 +642,16 @@ pub(crate) fn classic_offer(
         node_id: node.id.clone(),
         expected_link_epoch: session.generation,
         key_id,
-        account: account.to_owned(),
+        account: who.account.clone(),
         character: name.to_owned(),
         stash_mode: MODE.to_owned(),
         requires_stash: true,
         game_uid,
         offer_conn: Some(i64::from(conn)),
         ticket_nonce_hash: sha256(&[conn; 16]).to_vec(),
-        identity_ref,
+        identity_ref: who.identity,
     };
-    let (outcome, _) = rig.link(|l| l.grant_classic(&request, seat)).unwrap();
+    let outcome = rig.link(|l| l.grant_classic(&request, &who.key)).unwrap();
     let GrantOutcome::Granted { lease, .. } = outcome else {
         panic!("grant refused: {outcome:?}")
     };

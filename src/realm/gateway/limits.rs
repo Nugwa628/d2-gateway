@@ -1,4 +1,4 @@
-//! Rate limits of QUIC lobby connections: address buckets once per connection, all others by connection or account.
+//! Rate limits of QUIC lobby connections: by address and IPv6 network, by connection and by account.
 
 use std::{
     hash::Hash,
@@ -16,11 +16,11 @@ use d2_transport::{
 };
 
 const MAX_KEYS: usize = 65_536;
-/// Device requests of an IPv6 /56 and a /48 together: one customer often owns that many /64 networks.
-const RATE_DEVICE_PER_V6_56: Rate = Rate::per_secs(60, 60);
-const RATE_DEVICE_PER_V6_48: Rate = Rate::per_secs(200, 60);
+/// All of an IPv6 /56 and a /48 together: one customer often owns that many /64 networks.
+const RATE_PER_V6_56: Rate = Rate::per_secs(60, 60);
+const RATE_PER_V6_48: Rate = Rate::per_secs(200, 60);
 
-/// Who a QUIC session belongs to. `peer` is the address at accept time, for the one-time address buckets only.
+/// Who a QUIC session belongs to. `peer` is the address at accept time, for the address buckets only.
 #[derive(Clone)]
 pub(super) struct Origin {
     pub conn: ConnId,
@@ -39,11 +39,9 @@ pub(super) struct Limits {
     login_addr: Bucket<AddrKey>,
     login_conn: Bucket<ConnKey>,
     login_account: Bucket<AccountKey>,
-    // By device key: charged only after its signature was good, because the key is public.
-    device: Bucket<[u8; 32]>,
-    device_v6_56: Bucket<u64>,
-    device_v6_48: Bucket<u64>,
+    classic_v6: V6Nets,
     register_addr: Bucket<AddrKey>,
+    register_v6: V6Nets,
     register_conn: Bucket<ConnKey>,
     create_game: Bucket<AccountKey>,
     join_game: Bucket<AccountKey>,
@@ -67,16 +65,41 @@ impl<K: Eq + Hash + Clone> Bucket<K> {
     }
 }
 
+/// Counts a peer against its IPv6 /56 and /48. IPv4 has the address buckets alone.
+struct V6Nets {
+    by_56: Bucket<u64>,
+    by_48: Bucket<u64>,
+}
+
+impl V6Nets {
+    fn new() -> Self {
+        Self {
+            by_56: Bucket::new(RATE_PER_V6_56),
+            by_48: Bucket::new(RATE_PER_V6_48),
+        }
+    }
+
+    fn admit(&self, peer: IpAddr) -> bool {
+        match AddrKey::of(peer) {
+            AddrKey::V4(_) => true,
+            AddrKey::V6Prefix64(net) => {
+                let by_56 = self.by_56.admit(net >> 8);
+                let by_48 = self.by_48.admit(net >> 16);
+                by_56 && by_48
+            }
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
             login_addr: Bucket::new(RATE_LOGIN_PER_ADDR),
             login_conn: Bucket::new(RATE_LOGIN_PER_CONN),
             login_account: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
-            device: Bucket::new(RATE_LOGIN_PER_ACCOUNT),
-            device_v6_56: Bucket::new(RATE_DEVICE_PER_V6_56),
-            device_v6_48: Bucket::new(RATE_DEVICE_PER_V6_48),
+            classic_v6: V6Nets::new(),
             register_addr: Bucket::new(RATE_REGISTER_PER_ADDR),
+            register_v6: V6Nets::new(),
             register_conn: Bucket::new(RATE_REGISTER_PER_ADDR),
             create_game: Bucket::new(RATE_CREATE_GAME_PER_ACCOUNT),
             join_game: Bucket::new(RATE_JOIN_GAME_PER_ACCOUNT),
@@ -98,32 +121,26 @@ impl Limits {
         by_conn && by_account
     }
 
-    /// One Redeem, Login or LinkClaim. Every one counts against the address: a connection may try many codes.
-    pub(super) fn device_try(&self, origin: &Origin) -> bool {
+    /// One `0xE8` request. It counts as a login of its address.
+    pub(super) fn classic_try(&self, origin: &Origin) -> bool {
         // Charge every bucket, as `login` does.
         let by_addr = self.login_addr(origin.peer);
         let by_conn = self.login_conn.admit(ConnKey(origin.conn));
-        let by_net = match AddrKey::of(origin.peer) {
-            AddrKey::V4(_) => true,
-            AddrKey::V6Prefix64(net) => {
-                let by_56 = self.device_v6_56.admit(net >> 8);
-                let by_48 = self.device_v6_48.admit(net >> 16);
-                by_56 && by_48
-            }
-        };
+        let by_net = self.classic_v6.admit(origin.peer);
         by_addr && by_conn && by_net
-    }
-
-    pub(super) fn device_key(&self, key: &[u8; 32]) -> bool {
-        self.device.admit(*key)
     }
 
     pub(super) fn register_addr(&self, peer: IpAddr) -> bool {
         self.register_addr.admit(AddrKey::of(peer))
     }
 
-    pub(super) fn register(&self, conn: ConnId) -> bool {
-        self.register_conn.admit(ConnKey(conn))
+    /// One registration, whatever becomes of it.
+    pub(super) fn register(&self, origin: &Origin) -> bool {
+        // Charge every bucket, as `login` does.
+        let by_addr = self.register_addr(origin.peer);
+        let by_conn = self.register_conn.admit(ConnKey(origin.conn));
+        let by_net = self.register_v6.admit(origin.peer);
+        by_addr && by_conn && by_net
     }
 
     pub(super) fn create_game(&self, account: &str) -> bool {
@@ -155,7 +172,7 @@ mod tests {
             ("bncs.rs", include_str!("bncs.rs")),
             ("enroll.rs", include_str!("bncs/enroll.rs")),
             ("tickets.rs", include_str!("bncs/tickets.rs")),
-            ("device.rs", include_str!("bncs/device.rs")),
+            ("classic.rs", include_str!("bncs/classic.rs")),
             ("principal.rs", include_str!("bncs/principal.rs")),
             ("chat.rs", include_str!("chat.rs")),
             ("mcp.rs", include_str!("mcp.rs")),
@@ -195,11 +212,11 @@ mod tests {
     }
 
     #[test]
-    fn device_requests_are_counted_for_the_whole_network_of_a_customer() {
+    fn classic_requests_are_counted_for_the_whole_network_of_a_customer() {
         let admitted = |limits: &Limits, tries: u16, net: &dyn Fn(u16) -> [u16; 2]| {
             let from = |n| {
                 let [c, d] = net(n);
-                limits.device_try(&Origin {
+                limits.classic_try(&Origin {
                     conn: ConnId::next(),
                     peer: std::net::Ipv6Addr::new(0x2001, 0xdb8, c, d, 0, 0, 0, 1).into(),
                     peer_port: 0,
@@ -213,9 +230,9 @@ mod tests {
         let in_56 = admitted(&limits, 120, &|n| [1, n]);
         // A few come back while a slow machine is still counting.
         let around = |rate: Rate| (rate.burst as usize)..(rate.burst as usize + 20);
-        assert!(around(RATE_DEVICE_PER_V6_56).contains(&in_56), "{in_56}");
+        assert!(around(RATE_PER_V6_56).contains(&in_56), "{in_56}");
         let in_48 = admitted(&limits, 256, &|n| [2, n << 8]);
-        assert!(around(RATE_DEVICE_PER_V6_48).contains(&in_48), "{in_48}");
+        assert!(around(RATE_PER_V6_48).contains(&in_48), "{in_48}");
         assert_eq!(admitted(&limits, 1, &|_| [3, 0]), 1, "a neighbour");
     }
 

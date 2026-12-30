@@ -16,6 +16,7 @@ use crate::native::{
     Namespace, Value,
     link_pg::{
         MemBackend,
+        bans::Bans,
         clock::ManualClock,
         hub::{Hub, Settings},
         journal::MemMirror,
@@ -63,6 +64,7 @@ pub(super) fn settings(
         clock: Box::new(clock.clone()),
         policy: Policy::REMOTE,
         restore_generation: restore,
+        bans: Bans::default(),
     }
 }
 
@@ -228,7 +230,7 @@ impl Rig for PgRig {
              DO $$ DECLARE t text; BEGIN
                FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'd2link' LOOP
                  EXECUTE format('DELETE FROM d2link.%I', t);
-                 EXECUTE format('INSERT INTO d2link.%I OVERRIDING SYSTEM VALUE SELECT * FROM backup.%I', t, t);
+                 EXECUTE format('INSERT INTO d2link.%I SELECT * FROM backup.%I', t, t);
                END LOOP;
              END $$",
         );

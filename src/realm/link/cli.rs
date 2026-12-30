@@ -8,7 +8,6 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     num::{NonZeroU16, NonZeroU32},
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 use d2_link::LinkBundle;
@@ -22,6 +21,7 @@ use crate::native::{
     self, Namespace,
     link_pg::{
         TxError, TxResult,
+        bans::Bans,
         clock::SystemClock,
         hub::Settings,
         journal::{FsMirror, Mirror, hex},
@@ -39,6 +39,8 @@ use crate::realm::gateway::ClassicPolicy;
 mod classic;
 
 pub(crate) use classic::ClassicCmd;
+#[cfg(target_os = "linux")]
+pub(super) use classic::Done;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Raw<'a> = &'a mut dyn FnMut() -> std::result::Result<OsString, String>;
@@ -289,8 +291,8 @@ pub(crate) struct LinkArgs {
     edition_mask: Option<u16>,
     dev_menu_accounts: BTreeSet<String>,
     classic_seats: bool,
-    classic_invited_edition3: Option<bool>,
-    classic_owner_proof_days: Option<u16>,
+    classic_edition3: Option<bool>,
+    realm_proof_bans: Option<PathBuf>,
 }
 
 impl LinkArgs {
@@ -355,41 +357,33 @@ impl LinkArgs {
                 return Err("duplicate --classic-seats".into());
             }
             "--classic-seats" => self.classic_seats = true,
-            "--classic-invited-edition3" => {
+            "--classic-edition3" => {
                 let on = match text(raw()?, flag)?.as_str() {
                     "on" => true,
                     "off" => false,
-                    _ => return Err("--classic-invited-edition3 must be on or off".into()),
+                    _ => return Err("--classic-edition3 must be on or off".into()),
                 };
-                set_once(&mut self.classic_invited_edition3, on, flag)?;
+                set_once(&mut self.classic_edition3, on, flag)?;
             }
-            "--classic-owner-proof-days" => {
-                let days = text(raw()?, flag)?
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|days| (1..=365).contains(days))
-                    .ok_or("--classic-owner-proof-days must be 1 to 365")?;
-                set_once(&mut self.classic_owner_proof_days, days, flag)?;
+            "--realm-proof-bans" => {
+                set_once(&mut self.realm_proof_bans, PathBuf::from(raw()?), flag)?;
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// The terms for 1.14d players; `None` is off. The sub-settings alone change nothing, so one flag turns all of it off.
+    /// The terms for 1.14d players; `None` is off. The setting alone changes nothing, so one flag turns all of it off.
     fn classic(&self) -> Option<ClassicPolicy> {
         if !self.classic_seats {
-            if self.classic_invited_edition3.is_some() || self.classic_owner_proof_days.is_some() {
-                eprintln!("the --classic-* settings do nothing without --classic-seats");
+            if self.classic_edition3.is_some() {
+                eprintln!("warning: --classic-edition3 does nothing without --classic-seats");
             }
             return None;
         }
         let mut policy = ClassicPolicy::default();
-        if let Some(allowed) = self.classic_invited_edition3 {
-            policy.invited_edition3 = allowed;
-        }
-        if let Some(days) = self.classic_owner_proof_days {
-            policy.owner_proof_max_age = Duration::from_secs(u64::from(days) * 24 * 3600);
+        if let Some(edition3) = self.classic_edition3 {
+            policy.edition3 = edition3;
         }
         Some(policy)
     }
@@ -407,6 +401,12 @@ impl LinkArgs {
             if classic.is_some() {
                 return Err(
                     "--classic-seats requires --link-bind (with its QUIC lobby and required identity)"
+                        .into(),
+                );
+            }
+            if self.realm_proof_bans.is_some() {
+                return Err(
+                    "--realm-proof-bans requires --link-bind (identities live in the d2link store)"
                         .into(),
                 );
             }
@@ -490,6 +490,7 @@ impl LinkArgs {
             editions,
             dev_menu_accounts: self.dev_menu_accounts,
             classic,
+            realm_proof_bans: self.realm_proof_bans,
         }))
     }
 }
@@ -508,6 +509,7 @@ pub(crate) struct LinkServe {
     pub dev_menu_accounts: BTreeSet<String>,
     /// `--classic-seats`: what 1.14d players may do.
     pub classic: Option<ClassicPolicy>,
+    pub realm_proof_bans: Option<PathBuf>,
 }
 
 /// The journal's copy in a directory of its own: every entry is appended and fsynced before the hub goes on.
@@ -548,17 +550,22 @@ pub(super) fn settings(
         mirror: Box::new(opened_mirror),
         clock: Box::new(SystemClock::new()),
         policy: Policy::REMOTE,
+        bans: Bans::default(),
         restore_generation,
     })
 }
 
 impl LinkServe {
     pub(crate) fn settings(&self) -> Result<Settings> {
-        settings(
+        let mut settings = settings(
             &self.journal_dir,
             &self.journal_mirror,
             self.restore_generation,
-        )
+        )?;
+        if let Some(path) = &self.realm_proof_bans {
+            settings.bans = Bans::from_file(path)?;
+        }
+        Ok(settings)
     }
 
     /// The hub's compatibility terms: the realm's manifest and data hash, and the editions it serves.
@@ -637,10 +644,7 @@ impl LinkRuntime {
                 .link()
                 .with(|link| link.classic_status())
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            eprintln!(
-                "1.14d seats are on: {} device(s), {} open invite(s)",
-                status.devices, status.open_invites
-            );
+            eprintln!("1.14d seats are on: {} live from before", status.leases);
         }
         let hub_fp = identity.fingerprint();
         let fingerprint = d2_transport::format_fingerprint_hex(&hub_fp);
@@ -1006,8 +1010,6 @@ pub(crate) fn is_admin(first: Option<&OsString>) -> bool {
             "dev-menu",
             "broadcast",
             "maintenance",
-            "invite",
-            "device",
             "classic",
         ]
         .iter()
@@ -1295,7 +1297,7 @@ pub(crate) fn parse_admin_dispatch(
     }
 }
 
-/// `node|key|account|hosting|dev-menu|invite|device|classic VERB [OPTIONS]`.
+/// `node|key|account|hosting|dev-menu|classic VERB [OPTIONS]`.
 pub(crate) fn parse_admin(mut args: impl Iterator<Item = OsString>) -> Result<AdminJob> {
     let group = args.next().ok_or("missing command")?;
     let verb = args.next().ok_or("missing subcommand (see --help)")?;
@@ -1563,7 +1565,7 @@ fn run_live_only(socket: &Path, cmd: &LiveCmd) -> Result<()> {
 ///
 /// Everything else runs offline: it takes the hub's session lock, so the gateway must be stopped.
 pub(crate) fn run_admin(job: AdminJob) -> Result<()> {
-    // The devices of an unbound account may be signed in, and only the gateway itself can end that.
+    // The account may be signed in, and only the gateway itself can end that.
     #[cfg(target_os = "linux")]
     let live = match &job.cmd {
         AdminCmd::Live(cmd) => Some(cmd.clone()),

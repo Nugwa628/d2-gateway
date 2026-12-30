@@ -11,18 +11,15 @@ use super::{
             self, BindOutcome, DevMenuGrant, HostTarget, HostingList, HostingRestored,
             HostingRevoked, NodeSpec, Revoked, UnbindOutcome,
         },
-        classic::{
-            self, ClassicRefusal, ClassicStatus, DeviceHolder, InviteCreated, InviteRevoked,
-            InviteSpec, RedeemReq, Redeemed, SeatEndDue, SeatsEnded,
-        },
+        classic::{self, AccountEnded, ClassicStatus, SeatEndDue},
         games::{
             self, CloseOutcome, OpenOutcome, ReserveOutcome, ReserveReq, SnapshotEntry,
             SnapshotOutcome,
         },
         hello::{self, HelloOutcome, HelloReq, SweepReport},
         lease::{
-            self, AbortOutcome, ClaimOutcome, ClassicSeat, DeviceTake, EntOutcome, GrantOutcome,
-            GrantReq, Heartbeat, KeyAckOutcome, RenewOutcome, TakeOutcome,
+            self, AbortOutcome, ClaimOutcome, DeviceTake, EntOutcome, GrantOutcome, GrantReq,
+            Heartbeat, KeyAckOutcome, RenewOutcome, TakeOutcome,
         },
         save::{self, RejectRequest, SaveGroup, SaveOutcome},
     },
@@ -135,13 +132,13 @@ impl Link<'_> {
         self.run(|s, c| lease::t_grant(s, c, req))
     }
 
-    /// A seat for a 1.14d client. The holder carries the entitlements and the principal for the `SeatGrant`.
+    /// A seat for a 1.14d client, who proves it with `session_key`.
     pub(crate) fn grant_classic(
         &mut self,
         req: &GrantReq,
-        seat: &ClassicSeat,
-    ) -> TxResult<(GrantOutcome, Option<DeviceHolder>)> {
-        self.run(|s, c| lease::t_grant_classic(s, c, req, seat))
+        session_key: &[u8; 32],
+    ) -> TxResult<GrantOutcome> {
+        self.run(|s, c| lease::t_grant_classic(s, c, req, session_key))
     }
 
     /// `SeatTakeDevice`.
@@ -149,109 +146,20 @@ impl Link<'_> {
         &mut self,
         session: &Session,
         take: &DeviceTake,
-        proof_max_age: Option<Duration>,
+        classic_seats: bool,
     ) -> TxResult<TakeOutcome> {
-        self.run(|s, c| lease::t_take_device(s, c, session, take, proof_max_age))
+        self.run(|s, c| lease::t_take_device(s, c, session, take, classic_seats))
     }
 
-    pub(crate) fn invite_create(&mut self, spec: &InviteSpec) -> TxResult<InviteCreated> {
-        self.run(|s, c| classic::t_invite_create(s, c, spec))
-    }
-
-    pub(crate) fn invites(&mut self) -> TxResult<Vec<Invite>> {
-        self.run(|s, _| s.invites())
-    }
-
-    pub(crate) fn invite_revoke(&mut self, invite_id: i64) -> TxResult<InviteRevoked> {
-        self.run(|s, c| classic::t_invite_revoke(s, c, invite_id))
-    }
-
-    pub(crate) fn redeem(&mut self, req: &RedeemReq) -> TxResult<Result<Redeemed, ClassicRefusal>> {
-        self.run(|s, c| classic::t_redeem(s, c, req))
-    }
-
-    /// After a good `0xE6` and a successful [`Link::bind`]; `false` when the account is bound otherwise.
-    pub(crate) fn record_owner_proof(
-        &mut self,
-        account_key: &str,
-        user_hash: [u8; 32],
-        entitlements: u32,
-    ) -> TxResult<bool> {
-        self.run(|s, c| classic::t_owner_proof(s, c, account_key, user_hash, entitlements))
-    }
-
-    pub(crate) fn device_link(
-        &mut self,
-        account_key: &str,
-        owner: &[u8; 32],
-        device_key: DeviceKey,
-        label: &str,
-        proof_max_age: Duration,
-    ) -> TxResult<Result<DeviceHolder, ClassicRefusal>> {
+    /// Who the 1.14d player of `account_key` is; `None` when that identity is banned.
+    pub(crate) fn classic_sign_in(&mut self, account_key: &str) -> TxResult<Option<Id16>> {
         self.run(|s, c| {
-            classic::t_device_link(s, c, account_key, owner, device_key, label, proof_max_age)
+            let identity = classic::classic_identity(s, account_key)?;
+            Ok((!c.bans.contains(&identity)).then_some(identity))
         })
     }
 
-    /// Whether the account is still bound to `owner`.
-    pub(crate) fn owner_check(
-        &mut self,
-        account_key: &str,
-        owner: &[u8; 32],
-    ) -> TxResult<Result<(), ClassicRefusal>> {
-        self.run(|s, _| classic::t_owner_check(s, account_key, owner))
-    }
-
-    pub(crate) fn owner_devices(
-        &mut self,
-        account_key: &str,
-        owner: &[u8; 32],
-    ) -> TxResult<Result<Vec<Device>, ClassicRefusal>> {
-        self.run(|s, _| classic::t_owner_devices(s, account_key, owner))
-    }
-
-    pub(crate) fn owner_device_revoke(
-        &mut self,
-        account_key: &str,
-        owner: &[u8; 32],
-        device_ref: &DeviceRef,
-    ) -> TxResult<Result<SeatsEnded, ClassicRefusal>> {
-        self.run(|s, c| classic::t_owner_device_revoke(s, c, account_key, owner, device_ref))
-    }
-
-    pub(crate) fn device_sign_in(
-        &mut self,
-        device_key: &DeviceKey,
-        proof_max_age: Duration,
-    ) -> TxResult<Result<DeviceHolder, ClassicRefusal>> {
-        self.run(|s, c| classic::t_device_sign_in(s, c, device_key, proof_max_age))
-    }
-
-    /// Every device the account ever had; the revoked ones carry `revoked_at`.
-    /// Every device the account ever had, for the operator.
-    pub(crate) fn devices(&mut self, account_key: &str) -> TxResult<Vec<Device>> {
-        self.run(|s, _| s.devices_of(account_key))
-    }
-
-    pub(crate) fn device_revoke(
-        &mut self,
-        account_key: &str,
-        device_ref: &DeviceRef,
-    ) -> TxResult<Option<SeatsEnded>> {
-        self.run(|s, c| classic::t_device_revoke(s, c, account_key, device_ref))
-    }
-
-    pub(crate) fn invited_account(
-        &mut self,
-        account_key: &str,
-    ) -> TxResult<Option<InvitedAccount>> {
-        self.run(|s, _| s.invited_account(account_key))
-    }
-
-    pub(crate) fn invited_account_close(
-        &mut self,
-        account_key: &str,
-    ) -> TxResult<Option<SeatsEnded>> {
+    pub(crate) fn account_close(&mut self, account_key: &str) -> TxResult<Option<AccountEnded>> {
         self.run(|s, c| classic::t_account_close(s, c, account_key))
     }
 
@@ -268,10 +176,6 @@ impl Link<'_> {
         link_up: Option<Duration>,
     ) -> TxResult<Option<Lease>> {
         self.run(|s, c| classic::t_seat_end_revoke(s, c, lease_id, lease_epoch, link_up))
-    }
-
-    pub(crate) fn confirm_restore(&mut self) -> TxResult<bool> {
-        self.run(|s, _| classic::t_confirm_restore(s))
     }
 
     pub(crate) fn classic_status(&mut self) -> TxResult<ClassicStatus> {

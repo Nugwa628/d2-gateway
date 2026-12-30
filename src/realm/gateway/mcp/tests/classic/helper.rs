@@ -76,7 +76,7 @@ echo '{"version":105,"edition":2,"name":"Iris","class":1,"level":1,"flags":32,"p
 fn hero(rig: &Rig, helper: &'static Helper) -> (Peer, impl Fn() -> Store) {
     let service = crate::native::test_service_for(Namespace::Native34);
     let mut peer = realm_at(rig, service.address());
-    peer.plays_as("alice", &owner_files());
+    peer.plays_as("alice", &classic(owner(rig, "alice", 0xD1)));
     assert_eq!(peer.makes(IRIS, 1, 0), result::OK);
     peer.session.profile = helper.profile();
     (peer, move || {
@@ -173,7 +173,6 @@ fn the_selected_hero_outlives_a_failure_of_the_helper() {
     let _sim = Sim::start(conn);
     let helper = Helper::new(Duration::from_secs(10));
     let (mut peer, _store) = hero(&rig, helper);
-    rig.link(|l| l.bind("alice", USER)).unwrap();
     let image = image_as(IRIS.as_bytes(), 1, game_version::EXPANSION, 0);
     seed_character_as(&rig, "alice", IRIS, "e2:sc", image);
     assert_eq!(peer.picks(IRIS), result::OK);
@@ -229,7 +228,8 @@ fn nobody_waits_for_the_helper_with_the_games_locked() {
         encode_d2r: Some(fixture_encoder),
         expected_save_version: d2_save::d2r::DEFAULT_VERSION,
     };
-    peer.plays_as("alice", &owner_files());
+    let rig = Rig::classic();
+    peer.plays_as("alice", &classic(owner(&rig, "alice", 0xD1)));
     let requests: [(&str, Client); 9] = [
         (
             "create",

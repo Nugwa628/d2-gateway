@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use super::{journal::JournalOp, model::*, store::LinkStore};
+use super::{bans::Bans, journal::JournalOp, model::*, store::LinkStore};
 use crate::native::sha256::sha256;
 
 pub(crate) mod admin;
@@ -61,6 +61,7 @@ pub(crate) struct Ctx<'a> {
     /// `d2link.auth_tick` result: the transaction's single authorization time.
     pub now: Ts,
     pub policy: &'a Policy,
+    pub bans: &'a Bans,
     /// The in-process real-time grant hold is still running.
     pub startup_active: bool,
     /// Authorization time until which expiries get a persisted `hold_until`.
@@ -241,6 +242,7 @@ mod tests {
         let mut ctx = Ctx {
             now: Ts(1_000),
             policy: &policy,
+            bans: &Bans::default(),
             startup_active: true,
             startup_auth_end: Ts(2_000),
             live_sessions: &live_sessions,

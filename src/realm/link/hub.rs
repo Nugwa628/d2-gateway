@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -34,14 +34,14 @@ use crate::{
             model::{Game, Id16, Lease, Node, Ts},
             tx::{
                 admin::Revoked,
-                classic::{SeatEndDue, age, seat_end_overdue},
+                classic::{AccountEnded, SeatEndDue, age, seat_end_overdue},
                 games::SnapshotEntry,
                 hello::SweepReport,
             },
         },
         sha256::sha256,
     },
-    realm::gateway::{ClassicPolicy, ClassicRealm, chat::ChatHub},
+    realm::gateway::{ClassicPolicy, SignIns, chat::ChatHub},
 };
 
 /// Why a swept or revoked lease is announced to its owner node (`LeaseRevoked.reason`).
@@ -345,14 +345,6 @@ struct PublicInfo {
     addrs: Vec<SocketAddr>,
 }
 
-/// What `--classic-seats` adds to the hub. A hub without it gives out no 1.14d seat; it only brings those from before
-/// the switch went off to their end.
-struct Classic {
-    policy: ClassicPolicy,
-    /// The gateway owns the realm, and the realm holds this hub.
-    realm: Weak<ClassicRealm>,
-}
-
 struct Inner {
     link: LinkHandle,
     config: HubConfig,
@@ -368,7 +360,9 @@ struct Inner {
     reach_echo_key: [u8; 32],
     chat: ChatHub,
     maintenance_mode: Arc<AtomicBool>,
-    classic: OnceLock<Classic>,
+    sign_ins: SignIns,
+    /// What `--classic-seats` allows. Without it no new 1.14d seat is given out and the old ones play to their end.
+    classic: OnceLock<ClassicPolicy>,
     /// The link generation that got the last `SeatEnd` for a lease and epoch, and when.
     seat_ends_told: Mutex<BTreeMap<(i64, i64), (i64, Ts)>>,
     #[cfg(feature = "quic")]
@@ -402,6 +396,7 @@ impl LinkHub {
             reach_echo_key,
             chat: ChatHub::default(),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
+            sign_ins: SignIns::default(),
             classic: OnceLock::new(),
             seat_ends_told: Mutex::default(),
             #[cfg(feature = "quic")]
@@ -451,30 +446,29 @@ impl LinkHub {
         self.0.allowlist.clone()
     }
 
+    /// The sign-ins of the gateway's lobby, which the end of an account closes.
+    pub(crate) fn sign_ins(&self) -> &SignIns {
+        &self.0.sign_ins
+    }
+
     /// Switch the 1.14d seats on, once, before the gateway takes players.
-    pub(crate) fn attach_classic(&self, realm: &Arc<ClassicRealm>) -> io::Result<()> {
-        let classic = Classic {
-            policy: realm.policy,
-            realm: Arc::downgrade(realm),
-        };
+    pub(crate) fn attach_classic(&self, policy: ClassicPolicy) -> io::Result<()> {
         self.0
             .classic
-            .set(classic)
-            .map_err(|_| io::Error::other("the hub already has its 1.14d realm"))?;
-        let hub = self.clone();
-        realm.on_ended_seats(Box::new(move |leases| hub.end_seats(leases)));
-        Ok(())
+            .set(policy)
+            .map_err(|_| io::Error::other("the 1.14d seats of this hub are on already"))
     }
 
     /// The operator's terms for 1.14d seats; `None` while the switch is off.
     pub(crate) fn classic_policy(&self) -> Option<ClassicPolicy> {
-        self.0.classic.get().map(|classic| classic.policy)
+        self.0.classic.get().copied()
     }
 
-    /// The sessions of 1.14d devices, while the gateway runs with the switch on.
+    /// Ends the sign-ins, then the 1.14d seats, of a stored end. Never call it with games or tickets locked.
     #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn classic_realm(&self) -> Option<Arc<ClassicRealm>> {
-        self.0.classic.get()?.realm.upgrade()
+    pub(crate) fn end_account(&self, ended: &AccountEnded) {
+        self.0.sign_ins.end(&ended.account_key);
+        self.end_seats(&ended.seats);
     }
 
     /// The hub's authorization clock in Unix microseconds, if the link store is reachable.
@@ -997,8 +991,9 @@ impl LinkHub {
             .filter(|live| live.generation() == lease.link_epoch)
     }
 
-    /// Ask the node to let these players go, right after a revocation is stored. The sweep repeats it while a seat lives.
-    pub(crate) fn end_seats(&self, leases: &[Lease]) {
+    /// Ask the node to let these players go, at once. The sweep repeats it while a seat lives.
+    #[cfg(any(test, target_os = "linux"))]
+    fn end_seats(&self, leases: &[Lease]) {
         let Some(now) = self.auth_now() else {
             return;
         };

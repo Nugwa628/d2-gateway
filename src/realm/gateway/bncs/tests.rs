@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use super::*;
 
-mod device;
+mod classic;
 mod identity;
 
 const REALM: &str = "Local D2";
@@ -562,48 +562,70 @@ mod quic {
         assert_eq!(statuses[10], bs::logon::CLOSED);
     }
 
+    /// Tries to register one name after the other and counts how many the limits let through.
+    fn registered(peer: &mut Peer, names: impl IntoIterator<Item = String>) -> usize {
+        names
+            .into_iter()
+            .map(|name| peer.register(&name, VERIFIER))
+            .inspect(|status| {
+                assert!(matches!(
+                    *status,
+                    bs::account_create::OK | bs::account_create::STILL_BEING_CREATED
+                ));
+            })
+            .filter(|status| *status == bs::account_create::OK)
+            .count()
+    }
+
     #[test]
-    fn register_charges_the_address_once_per_connection() {
+    fn every_registration_of_one_connection_charges_its_address() {
         let service = crate::native::test_service();
         let limits = Arc::new(Limits::default());
-        let ip = "2001:db8:5:6::1";
-        let mut first = Peer::quic(service.address(), &limits, ip);
-        first.connect();
-        for name in ["alpha1", "alpha2", "alpha3"] {
-            assert_eq!(
-                first.register(name, VERIFIER),
-                bs::account_create::OK,
-                "{name}"
-            );
-        }
-        // Further registrations on the same connection hit the per-connection cap without
-        // charging the address bucket again.
-        assert_eq!(
-            first.register("alpha4", VERIFIER),
-            bs::account_create::STILL_BEING_CREATED
-        );
-        for name in ["bravo1", "charlie1"] {
-            // Another host in the same /64 shares the address bucket.
-            let mut peer = Peer::quic(service.address(), &limits, "2001:db8:5:6::2");
+        let connect = |ip: &str| {
+            let mut peer = Peer::quic(service.address(), &limits, ip);
             peer.connect();
-            assert_eq!(
-                peer.register(name, VERIFIER),
-                bs::account_create::OK,
-                "{name}"
-            );
-        }
-        let mut refused = Peer::quic(service.address(), &limits, ip);
-        refused.connect();
-        for name in ["delta1", "delta2"] {
-            assert_eq!(
-                refused.register(name, VERIFIER),
-                bs::account_create::STILL_BEING_CREATED
-            );
-        }
-        // Registrations that never reach the store leave no account behind.
+            peer
+        };
+        let mut first = connect("2001:db8:5:6::1");
+        let burst = registered(&mut first, (0..6).map(|n| format!("alpha{n}")));
+        assert_eq!(burst, 3);
+        // Another host in the same /64 shares the address bucket, which that burst emptied.
+        let mut second = connect("2001:db8:5:6::2");
+        assert_eq!(registered(&mut second, ["bravo1".into()]), 0);
+        let mut elsewhere = connect("2001:db8:7:6::2");
+        assert_eq!(registered(&mut elsewhere, ["charlie1".into()]), 1);
+        // A refused registration never reaches the store.
         let mut check = Peer::new(service.address());
         check.connect();
-        assert_eq!(check.register("delta1", VERIFIER), bs::account_create::OK);
+        assert_eq!(check.register("bravo1", VERIFIER), bs::account_create::OK);
+    }
+
+    /// Registers from a new /64 each time.
+    fn rotate(tries: u16, net: impl Fn(u16) -> [u16; 2]) -> usize {
+        let service = crate::native::test_service();
+        let limits = Arc::new(Limits::default());
+        (0..tries)
+            .map(|n| {
+                let [c, d] = net(n);
+                let ip = format!("2001:db8:{c:x}:{d:x}::1");
+                let mut peer = Peer::quic(service.address(), &limits, &ip);
+                peer.connect();
+                registered(&mut peer, [format!("name{n}")])
+            })
+            .sum()
+    }
+
+    #[test]
+    fn registrations_from_all_over_one_ipv6_56_share_a_limit() {
+        // A few come back while a slow machine is still counting.
+        let through = rotate(120, |n| [1, n]);
+        assert!((60..90).contains(&through), "{through}");
+    }
+
+    #[test]
+    fn registrations_from_all_over_one_ipv6_48_share_a_limit() {
+        let through = rotate(256, |n| [1, n << 8]);
+        assert!((200..240).contains(&through), "{through}");
     }
 
     #[test]

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 pub(crate) use super::cli::MaintenanceAction;
 use super::{
     LinkHub,
-    cli::{ClassicCmd, LiveCmd},
+    cli::{ClassicCmd, Done, LiveCmd},
 };
 use crate::{
     host::StopHandle,
@@ -188,22 +188,17 @@ fn execute_classic(hub: &LinkHub, cmd: &ClassicCmd) -> Result<String, String> {
     {
         return Err(refusal.to_owned());
     }
-    let mut done = hub
+    let Done { mut message, ended } = hub
         .link()
         .with(|link| cmd.run(link))
         .map_err(|error| error.to_string())??;
-    if let Some(log) = &done.log {
-        eprintln!("link admin: {}", log.replace('\n', "; "));
-    }
-    if let Some(realm) = hub.classic_realm() {
-        realm.enforce(&done.ended);
-    } else {
-        // Without the switch nobody is signed in, but a seat from before may still be open.
-        hub.end_seats(&done.ended.leases);
+    if let Some(ended) = &ended {
+        eprintln!("link admin: {}", message.replace('\n', "; "));
+        hub.end_account(ended);
     }
     if matches!(cmd, ClassicCmd::Status) {
         let nodes = hub.online_nodes();
-        done.message.push_str(&if hub.classic_policy().is_some() {
+        message.push_str(&if hub.classic_policy().is_some() {
             format!(
                 "\n--classic-seats is on, {} of {} linked node(s) take 1.14d seats",
                 nodes.iter().filter(|node| node.classic_seats).count(),
@@ -213,7 +208,7 @@ fn execute_classic(hub: &LinkHub, cmd: &ClassicCmd) -> Result<String, String> {
             "\n--classic-seats is off".to_owned()
         });
     }
-    Ok(done.message)
+    Ok(message)
 }
 
 /// Commit the command, then carry a revocation out on the live links.
@@ -370,7 +365,7 @@ fn unconfirmed_hint(cmd: &LiveCmd) -> &'static str {
         LiveCmd::NodeRevoke { .. } | LiveCmd::Broadcast { .. } | LiveCmd::Maintenance(_) => {
             "verify gateway state before retrying"
         }
-        LiveCmd::Classic(cmd) => cmd.unconfirmed_hint(),
+        LiveCmd::Classic(_) => "it does no harm to repeat it",
     }
 }
 

@@ -15,6 +15,7 @@ pub(crate) enum FencingMode {
 enum Origin {
     Save,
     Entitlements,
+    AccountClose,
     Gateway,
 }
 
@@ -39,6 +40,13 @@ impl FenceToken {
     pub(super) fn from_entitlements() -> Self {
         Self {
             origin: Origin::Entitlements,
+        }
+    }
+
+    // Minted by the transaction that closes an account, whose live seats must not hold it up.
+    pub(super) fn from_account_close() -> Self {
+        Self {
+            origin: Origin::AccountClose,
         }
     }
 

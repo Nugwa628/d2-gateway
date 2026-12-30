@@ -13,7 +13,7 @@ use d2_bnet::{
 };
 use d2_transport::ConnId;
 
-use super::{Principal, SessionGate, random_word};
+use super::{Principal, random_word};
 use crate::{native::Claims, realm::gateway::games::Games};
 
 const LIFETIME: Duration = Duration::from_secs(60);
@@ -43,20 +43,6 @@ struct Account {
     bncs: Weak<str>,
     mcp: Option<Weak<str>>,
     releasing: bool,
-    // The gate of a device sign-in. Its sockets no longer hold the account once it is closed.
-    gate: Option<Arc<SessionGate>>,
-}
-
-/// The answer to a login that wants the account.
-pub(super) enum Claimed {
-    /// `ended` is the closed gate of the device sign-in before: settle it before the new session does anything.
-    Yes {
-        lease: Arc<str>,
-        ended: Option<Arc<SessionGate>>,
-    },
-    /// Only a device sign-in holds it, which the account's owner may end.
-    ByDevice,
-    No,
 }
 
 impl Account {
@@ -129,47 +115,15 @@ impl<C: ClaimBackend> Tickets<C> {
 
     /// Only called with the canonical account returned by a successful proof.
     pub(super) fn reserve(&self, account: String) -> io::Result<Option<Arc<str>>> {
-        Ok(match self.claim(account, None, false)? {
-            Claimed::Yes { lease, ended } => {
-                if let Some(ended) = ended {
-                    ended.settle();
-                }
-                Some(lease)
-            }
-            Claimed::ByDevice | Claimed::No => None,
-        })
-    }
-
-    /// `gate` marks a device sign-in. With `over_device` the sessions of a device sign-in give way: the caller holds the
-    /// games lock and has seen that the account is in no game.
-    pub(super) fn claim(
-        &self,
-        account: String,
-        gate: Option<Arc<SessionGate>>,
-        over_device: bool,
-    ) -> io::Result<Claimed> {
         let mut state = self.lock()?;
-        let mut ended = None;
         if let Some(owner) = state.accounts.get(&account) {
             // A local relogin can reuse our non-reentrant backend claim. The
             // caller still checks for a game while holding the new BNCS lease.
-            if owner.releasing {
-                return Ok(Claimed::No);
-            }
-            if owner.bncs.strong_count() != 0 || owner.mcp_active() {
-                match &owner.gate {
-                    None => return Ok(Claimed::No),
-                    Some(gate) if !gate.is_closed() && !over_device => {
-                        return Ok(Claimed::ByDevice);
-                    }
-                    Some(gate) => {
-                        gate.close();
-                        ended = Some(gate.clone());
-                    }
-                }
+            if owner.releasing || owner.bncs.strong_count() != 0 || owner.mcp_active() {
+                return Ok(None);
             }
         } else if !self.claims.try_claim(&account)? {
-            return Ok(Claimed::No);
+            return Ok(None);
         }
         // A ticket can cross a BNCS disconnect, but never a new login. If
         // startup won the race, its live MCP lease already blocked us above.
@@ -181,10 +135,9 @@ impl<C: ClaimBackend> Tickets<C> {
                 bncs: Arc::downgrade(&lease),
                 mcp: None,
                 releasing: false,
-                gate,
             },
         );
-        Ok(Claimed::Yes { lease, ended })
+        Ok(Some(lease))
     }
 
     /// The event thread is the sole reconciler. Lock games before tickets so
@@ -197,7 +150,9 @@ impl<C: ClaimBackend> Tickets<C> {
         let mut busy = games.busy_accounts();
         let mut state = self.lock()?;
         let now = Instant::now();
-        state.pending.retain(|_, entry| entry.expires > now);
+        state
+            .pending
+            .retain(|_, entry| entry.expires > now && !entry.principal.ended());
         busy.extend(state.pending.values().map(|entry| entry.account.clone()));
         let mut idle = Vec::new();
         for (name, owner) in &mut state.accounts {
@@ -248,7 +203,7 @@ impl<C: ClaimBackend> Tickets<C> {
             owner.bncs.ptr_eq(&Arc::downgrade(account)) && !owner.mcp_active()
         });
         if !owns_session
-            || principal.gate().is_some_and(|gate| gate.is_closed())
+            || principal.ended()
             || (self.require_identity && !principal.proven())
             || state.pending.len() >= MAX_PENDING
             || state.pending.contains_key(&key)
@@ -301,7 +256,7 @@ impl<C: ClaimBackend> Tickets<C> {
             return None;
         }
         if entry.conn != conn
-            || entry.principal.gate().is_some_and(|gate| gate.is_closed())
+            || entry.principal.ended()
             || (self.require_identity && !entry.principal.proven())
             || startup.mcp_status != 0
             || startup.mcp_cookie != entry.cookie

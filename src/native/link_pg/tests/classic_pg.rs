@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Invites and devices on PostgreSQL alone: two sessions at once, the constraints, and databases of an older gateway.
+//! 1.14d seats on PostgreSQL alone: two sessions at once, the constraints, and databases of an older gateway.
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Barrier, mpsc},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 use super::{classic::*, rig::*};
 use crate::native::{
-    LinkHandle, Namespace, Reply,
+    Namespace, Reply,
     link_pg::{
-        MemBackend,
-        clock::ManualClock,
-        hub::{Backend, Hub},
-        journal::MemMirror,
-        mem::MemState,
+        bans::Bans,
+        hub::Backend,
         model::*,
         store::LinkStore,
         tx::{
@@ -53,6 +50,7 @@ fn transact<T>(
             startup_auth_end: Ts::MIN,
             live_sessions,
             intents: &mut NoIntents,
+            bans: &Bans::default(),
         };
         out = Some(body(s, &mut ctx)?);
         Ok(())
@@ -102,155 +100,81 @@ fn race<A: Send, B: Send>(rig: &mut PgRig, first: Body<'_, A>, second: Body<'_, 
     })
 }
 
-fn redeeming<'a>(
-    code: u8,
-    account: &str,
-    device: u8,
-) -> Body<'a, Result<Redeemed, ClassicRefusal>> {
-    let req = redeem_req(code, account, device);
-    Box::new(move |s, ctx| t_redeem(s, ctx, &req))
-}
-
-fn registering<'a>(account: &str) -> Body<'a, Reply> {
-    let account = account.to_owned();
-    Box::new(move |s, _| register_in(s, &account))
-}
-
 #[test]
 #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn two_redemptions_at_once_have_one_winner() {
+fn a_registration_never_reopens_a_closed_account() {
     let mut rig = PgRig::new();
-    for code in 1..=5 {
-        invite(&mut rig, code);
-    }
-    // One code, two players.
-    let (a, b) = race(
-        &mut rig,
-        redeeming(1, "frodo", 0x41),
-        redeeming(1, "sam", 0x42),
-    );
-    assert!(a.is_ok());
-    assert_eq!(b, Err(ClassicRefusal::BadCode));
-    assert_eq!(kv(&mut rig, "realmd:gateway:account:sam"), None);
-    // Two codes, one name.
-    let (a, b) = race(
-        &mut rig,
-        redeeming(2, "pippin", 0x43),
-        redeeming(3, "Pippin", 0x44),
-    );
-    assert!(a.is_ok());
-    assert_eq!(b, Err(ClassicRefusal::AccountNameTaken));
-    // Two codes, one key.
-    let (a, b) = race(
-        &mut rig,
-        redeeming(3, "merry", 0x45),
-        redeeming(4, "gimli", 0x45),
-    );
-    assert!(a.is_ok());
-    assert_eq!(b, Err(ClassicRefusal::NotAllowed));
-    assert_eq!(kv(&mut rig, "realmd:gateway:account:gimli"), None);
-    // The losers used nothing up.
-    assert!(redeem(&mut rig, 4, "gimli", 0x46).is_ok());
-    assert_eq!(rig.link(|l| l.classic_status()).unwrap().open_invites, 1);
-}
-
-#[test]
-#[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn a_redemption_and_a_registration_at_once_have_one_winner() {
-    let mut rig = PgRig::new();
-    invite(&mut rig, 1);
-    invite(&mut rig, 2);
-    let (a, b) = race(&mut rig, redeeming(1, "frodo", 0x41), registering("frodo"));
-    assert!(a.is_ok());
-    assert_eq!(b, Reply::Int(0));
+    player(&mut rig, "frodo", 0x41);
+    let closing: Body<'_, Option<AccountEnded>> =
+        Box::new(|s, ctx| t_account_close(s, ctx, "frodo"));
+    let registering: Body<'_, Reply> = Box::new(|s, _| register_in(s, "frodo"));
+    let (ended, registered) = race(&mut rig, closing, registering);
+    assert!(ended.is_some());
+    assert_eq!(registered, Reply::Int(0));
     assert_eq!(
         kv(&mut rig, "realmd:gateway:account:frodo").unwrap(),
-        INVITED_MARKER
+        CLOSED_MARKER
     );
-    let (a, b) = race(&mut rig, registering("sam"), redeeming(2, "sam", 0x42));
-    assert_eq!(a, Reply::Int(1));
-    assert_eq!(b, Err(ClassicRefusal::AccountNameTaken));
-    assert_eq!(
-        kv(&mut rig, "realmd:gateway:account:sam").unwrap(),
-        vec![1; 20]
-    );
-    assert_eq!(rig.link(|l| l.invited_account("sam")).unwrap(), None);
 }
 
 #[test]
 #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn a_redemption_meets_the_revocation_of_its_invite() {
+fn a_closing_meets_a_grant_and_a_take() {
     let mut rig = PgRig::new();
-    let [first, second] = [1, 2].map(|code| invite(&mut rig, code).invite_id);
-    let revoking = |id: i64| -> Body<'static, InviteRevoked> {
-        Box::new(move |s, ctx| t_invite_revoke(s, ctx, id))
+    let first = player(&mut rig, "acc0", 0x40);
+    let (s, g) = table(&mut rig, &first, "Hero0");
+    let mut players = vec![first];
+    for n in 1..4u8 {
+        let who = player(&mut rig, &format!("acc{n}"), 0x40 + n);
+        seed_character(&mut rig, &who.account, &format!("Hero{n}"), 1, 1);
+        players.push(who);
+    }
+    let closing = |n: usize| -> Body<'static, Option<AccountEnded>> {
+        let account = players[n].account.clone();
+        Box::new(move |s, ctx| t_account_close(s, ctx, &account))
     };
-    let (_, refused) = race(&mut rig, revoking(first), redeeming(1, "frodo", 0x41));
-    assert_eq!(refused, Err(ClassicRefusal::BadCode));
-    assert_eq!(kv(&mut rig, "realmd:gateway:account:frodo"), None);
-    // The other way round the revocation finds the new account and closes it.
-    let (redeemed, _) = race(&mut rig, redeeming(2, "sam", 0x42), revoking(second));
-    let key = redeemed.unwrap().holder.device_key;
-    let sign_in = rig.link(|l| l.device_sign_in(&key, MAX_AGE)).unwrap();
-    assert_eq!(sign_in, Err(ClassicRefusal::Banned));
-}
-
-#[test]
-#[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn a_revocation_meets_a_grant_and_a_take() {
-    let mut rig = PgRig::new();
-    let holder = linked(&mut rig, "alice", 0x51);
-    let (s, g) = table(&mut rig, &holder, "Iris");
-    let grant_for = |rig: &mut PgRig, holder: &DeviceHolder| -> Body<'static, GrantOutcome> {
-        let req = ready(rig, &device_req("a", g, holder, "Iris", 1));
-        let seat = device_seat(holder);
-        Box::new(move |s, ctx| Ok(t_grant_classic(s, ctx, &req, &seat)?.0))
+    let granting = |rig: &mut PgRig, n: usize| -> Body<'static, GrantOutcome> {
+        let who = players[n].clone();
+        let req = ready(rig, &classic_req("a", g, &who, &format!("Hero{n}"), 1));
+        Box::new(move |s, ctx| t_grant_classic(s, ctx, &req, &who.key))
     };
-    let revoke_of = |holder: &DeviceHolder| -> Body<'static, Option<SeatsEnded>> {
-        let (account, device) = (holder.account_key.clone(), holder.device_ref);
-        Box::new(move |s, ctx| t_device_revoke(s, ctx, &account, &device))
-    };
-    // The grant first: the revocation finds the offer and cancels it.
-    let granting = grant_for(&mut rig, &holder);
-    let (outcome, ended) = race(&mut rig, granting, revoke_of(&holder));
+    // The grant first: the closing finds the offer and cancels it.
+    let grant = granting(&mut rig, 0);
+    let (outcome, ended) = race(&mut rig, grant, closing(0));
     let GrantOutcome::Granted { lease: offer, .. } = outcome else {
         panic!("{outcome:?}")
     };
-    let ended = ended.unwrap();
-    assert_eq!(ended.leases[0].lease_id, offer.lease_id);
+    assert_eq!(ended.unwrap().seats[0].lease_id, offer.lease_id);
     assert_eq!(lease(&mut rig, offer.lease_id).state, LeaseState::Released);
-    // The revocation first: no seat.
-    let holder = link_device(&mut rig, "alice", 0x52).unwrap();
-    let granting = grant_for(&mut rig, &holder);
-    let (_, outcome) = race(&mut rig, revoke_of(&holder), granting);
+    // The closing first: no seat.
+    let grant = granting(&mut rig, 1);
+    let (_, outcome) = race(&mut rig, closing(1), grant);
     assert!(matches!(
         outcome,
-        GrantOutcome::Unavailable(Unavailable::Device(ClassicRefusal::UnknownDevice))
+        GrantOutcome::Unavailable(Unavailable::Account)
     ));
     // The same for a claimed seat that is about to be taken.
-    let mut state_after = |device: u8, take_first: bool| {
-        // Out of the startup window, in which a revoked seat holds its hero back.
-        rig.clock().advance(secs(130));
-        let holder = link_device(&mut rig, "alice", device).unwrap();
-        let req = device_req("a", g, &holder, "Iris", 1);
-        let offer = offered(&mut rig, &req, &device_seat(&holder));
+    let mut state_after = |n: usize, take_first: bool| {
+        let who = &players[n];
+        let req = classic_req("a", g, who, &format!("Hero{n}"), 1);
+        let offer = offered(&mut rig, &req, &who.key);
         claim(&mut rig, &s, &offer, 1);
-        let (take, session) = (take_req(&offer, &holder), s.clone());
+        let (take, session) = (take_req(&offer, who), s.clone());
         let taking: Body<'static, TakeOutcome> =
-            Box::new(move |s, ctx| t_take_device(s, ctx, &session, &take, Some(MAX_AGE)));
+            Box::new(move |s, ctx| t_take_device(s, ctx, &session, &take, true));
         let (taken, ended) = if take_first {
-            race(&mut rig, taking, revoke_of(&holder))
+            race(&mut rig, taking, closing(n))
         } else {
-            let (ended, taken) = race(&mut rig, revoke_of(&holder), taking);
+            let (ended, taken) = race(&mut rig, closing(n), taking);
             (taken, ended)
         };
-        assert_eq!(ended.unwrap().leases.len(), 1);
+        assert_eq!(ended.unwrap().seats.len(), 1);
         (taken, lease(&mut rig, offer.lease_id))
     };
-    let (taken, row) = state_after(0x53, false);
+    let (taken, row) = state_after(2, false);
     assert_eq!(taken, TakeOutcome::IdentityMismatch);
     assert_eq!(row.state, LeaseState::Revoked);
-    let (taken, row) = state_after(0x54, true);
+    let (taken, row) = state_after(3, true);
     assert_eq!(taken, TakeOutcome::Active);
     assert_eq!(row.state, LeaseState::Active);
     assert!(row.seat_end_at.is_some());
@@ -258,142 +182,37 @@ fn a_revocation_meets_a_grant_and_a_take() {
 
 #[test]
 #[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn two_links_at_once_stay_within_sixteen() {
+fn the_database_itself_refuses_broken_seats() {
     let mut rig = PgRig::new();
-    linked(&mut rig, "alice", 1);
-    for tag in 2..=15 {
-        link_device(&mut rig, "alice", tag).unwrap();
-    }
-    let linking = |tag: u8| -> Body<'static, Result<DeviceHolder, ClassicRefusal>> {
-        Box::new(move |s, ctx| t_device_link(s, ctx, "alice", &USER, key(tag), "Phone", MAX_AGE))
-    };
-    let (a, b) = race(&mut rig, linking(16), linking(17));
-    assert!(a.is_ok());
-    assert_eq!(b, Err(ClassicRefusal::TooManyDevices));
-}
-
-/// The memory store behind the handle that every gateway thread shares.
-#[test]
-fn many_redemptions_of_one_code_in_memory_have_one_winner() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut backend = MemBackend {
-        state: MemState::new(Namespace::Native34, [9; 16]),
-    };
-    let hub = Hub::start(
-        &mut backend,
-        settings(
-            dir.path(),
-            &MemMirror::default(),
-            &ManualClock::new(T0),
-            None,
-        ),
-    )
-    .unwrap();
-    let handle = LinkHandle::in_memory(hub, backend);
-    let spec = InviteSpec {
-        code_hash: redeem_req(1, "", 0).code_hash,
-        issuer: "operator".into(),
-        note: None,
-        ttl: secs(60),
-        for_account: None,
-    };
-    handle.with(|l| l.invite_create(&spec)).unwrap();
-    let gate = Arc::new(Barrier::new(8));
-    let players: Vec<_> = (0..8u8)
-        .map(|n| {
-            let (handle, gate) = (handle.clone(), gate.clone());
-            thread::spawn(move || {
-                let req = redeem_req(1, &format!("player{n}"), 0x40 + n);
-                gate.wait();
-                handle.with(|l| l.redeem(&req)).unwrap()
-            })
-        })
-        .collect();
-    let results: Vec<_> = players.into_iter().map(|p| p.join().unwrap()).collect();
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
-    assert!(
-        results
-            .iter()
-            .all(|r| matches!(r, Ok(_) | Err(ClassicRefusal::BadCode)))
+    let frodo = player(&mut rig, "frodo", 0x51);
+    let (_, g) = table(&mut rig, &frodo, "Ring");
+    offered(
+        &mut rig,
+        &classic_req("a", g, &frodo, "Ring", 1),
+        &frodo.key,
     );
-}
-
-#[test]
-#[ignore = "requires a disposable loopback D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
-fn the_database_itself_refuses_broken_rows() {
-    let mut rig = PgRig::new();
-    let holder = linked(&mut rig, "alice", 0x51);
-    let (_, g) = table(&mut rig, &holder, "Iris");
-    let req = device_req("a", g, &holder, "Iris", 1);
-    offered(&mut rig, &req, &device_seat(&holder));
-    invite(&mut rig, 1);
-    redeem(&mut rig, 1, "frodo", 0x41).unwrap();
-    invite(&mut rig, 2);
     let mut db = rig.raw();
-    let invite = |cols: &str, vals: &str| {
-        format!(
-            "INSERT INTO d2link.invites (code_hash, issuer, created_at, expires_at{cols})
-             VALUES (decode(repeat('07', 32), 'hex'), 'x', now(), now() + interval '1 day'{vals})"
-        )
-    };
-    let device = |key: &str, device_ref: &str, rest: &str| {
-        format!(
-            "INSERT INTO d2link.devices (device_key, device_ref, account_key, label, linked_at, last_used_at)
-             VALUES (decode(repeat('{key}', 32), 'hex'), decode(repeat('{device_ref}', 8), 'hex'), {rest}, now(), now())"
-        )
-    };
-    for sql in [
-        // A code twice, a hash of another size, an expiry in the past, half a redemption, another account's redemption.
-        "INSERT INTO d2link.invites (code_hash, issuer, created_at, expires_at)
-         SELECT code_hash, 'x', now(), now() + interval '1 day' FROM d2link.invites LIMIT 1".into(),
-        "UPDATE d2link.invites SET code_hash = '\\x01'".into(),
-        "UPDATE d2link.invites SET expires_at = created_at".into(),
-        invite(", redeemed_at", ", now()"),
-        invite(", redeemed_by", ", 'sam'"),
-        invite(", for_account, redeemed_at, redeemed_by", ", 'frodo', now(), 'sam'"),
-        invite(", for_account", ", 'Frodo'"),
-        invite(", note", ", ''"),
-        // One principal for two accounts, an account without its invite, a closing without a reason.
-        "INSERT INTO d2link.invited_accounts (account_key, principal_id, invite_id, created_at)
-         SELECT 'sam', principal_id, invite_id, now() FROM d2link.invited_accounts".into(),
-        "INSERT INTO d2link.invited_accounts (account_key, principal_id, invite_id, created_at)
-         VALUES ('sam', decode(repeat('07', 16), 'hex'), 999, now())".into(),
-        "UPDATE d2link.invited_accounts SET closed_at = now()".into(),
-        "UPDATE d2link.invited_accounts SET closed_at = now(), close_reason = 1".into(),
-        // A key or a ref twice, sizes, and a name that is not canonical.
-        device("51", "07", "'bob', 'x'"),
-        "INSERT INTO d2link.devices (device_key, device_ref, account_key, label, linked_at, last_used_at)
-         SELECT decode(repeat('07', 32), 'hex'), device_ref, 'bob', 'x', now(), now()
-         FROM d2link.devices LIMIT 1".into(),
-        device("07", "07", "'Bob', 'x'"),
-        device("07", "07", "'bob', repeat('x', 33)"),
-        "UPDATE d2link.devices SET user_hash = '\\x01'".into(),
-        "UPDATE d2link.owner_proofs SET entitlements = -1".into(),
-        "INSERT INTO d2link.classic_state VALUES (false, true)".into(),
-        // A device key or an end only on a 1.14d seat, and an end always with its reason.
-        "UPDATE d2link.leases SET classic = NULL".into(),
-        "UPDATE d2link.leases SET device_key = '\\x01'".into(),
-        "UPDATE d2link.leases SET classic = NULL, device_key = NULL, seat_end_at = now(), seat_end_reason = 1".into(),
-        "UPDATE d2link.leases SET seat_end_at = now()".into(),
-        "UPDATE d2link.leases SET seat_end_reason = 1".into(),
-        "UPDATE d2link.leases SET seat_end_at = now(), seat_end_reason = 4".into(),
+    // A session key or an end only on a 1.14d seat, and an end always with its reason.
+    for set in [
+        "classic = NULL",
+        "device_key = '\\x01'",
+        "classic = NULL, device_key = NULL, seat_end_at = now(), seat_end_reason = 3",
+        "seat_end_at = now()",
+        "seat_end_reason = 3",
+        "seat_end_at = now(), seat_end_reason = 1",
+        "seat_end_at = now(), seat_end_reason = 4",
     ] {
-        let sql: String = sql;
-        let error = db.batch_execute(&sql).expect_err(&sql);
-        let code = error.code().map(|c| c.code().to_owned()).unwrap_or_default();
-        assert!(code.starts_with("23"), "{code}: {sql}");
+        let error = db
+            .batch_execute(&format!("UPDATE d2link.leases SET {set}"))
+            .expect_err(set);
+        let code = error
+            .code()
+            .map(|c| c.code().to_owned())
+            .unwrap_or_default();
+        assert!(code.starts_with("23"), "{code}: {set}");
     }
-    // The same statements with good values pass, so the refusals above are about the values.
-    for sql in [
-        invite(
-            ", for_account, redeemed_at, redeemed_by",
-            ", 'frodo', now(), 'frodo'",
-        ),
-        device("07", "07", "'bob', 'x'"),
-        "UPDATE d2link.leases SET seat_end_at = now(), seat_end_reason = 3".into(),
-    ] {
-        db.batch_execute(&sql).unwrap();
-    }
+    db.batch_execute("UPDATE d2link.leases SET seat_end_at = now(), seat_end_reason = 3")
+        .unwrap();
 }
 
 /// The lease columns a gateway from before the 1.14d seats names in every statement.
@@ -409,17 +228,28 @@ fn a_database_moves_to_the_new_gateway_and_back() {
     let s = link_node(&mut rig, "a", 1, 1, 1);
     let g = open_game(&mut rig, &s, 1);
     let native = seat(&mut rig, &s, g, "alice", "Iris", 1);
-    // As the old gateway left it: neither the tables nor the columns.
+    // As the old gateway left it: without the columns.
     rig.raw()
         .batch_execute(
-            "DROP TABLE d2link.classic_state, d2link.invited_accounts, d2link.invites, d2link.devices,
-                        d2link.owner_proofs;
-             ALTER TABLE d2link.leases DROP COLUMN device_key, DROP COLUMN seat_end_at,
+            "ALTER TABLE d2link.leases DROP COLUMN device_key, DROP COLUMN seat_end_at,
                         DROP COLUMN seat_end_reason, DROP COLUMN classic",
         )
         .unwrap();
+    let tables = |rig: &PgRig| -> Vec<String> {
+        rig.raw()
+            .query(
+                "SELECT tablename::text FROM pg_tables WHERE schemaname = 'd2link' ORDER BY 1",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    let old_tables = tables(&rig);
     for _ in 0..2 {
         rig.restart(None).unwrap();
+        assert_eq!(tables(&rig), old_tables);
         assert_eq!(lease(&mut rig, native.lease_id), native);
         assert_eq!(
             rig.link(|l| l.classic_status()).unwrap(),
@@ -429,12 +259,12 @@ fn a_database_moves_to_the_new_gateway_and_back() {
     // An older gateway refuses a higher version, so it has to stay.
     assert_eq!(meta(&mut rig).version, 1);
     // A 1.14d seat, then a row as the old gateway writes and changes it.
-    let holder = linked(&mut rig, "bob", 0x51);
+    let bob = player(&mut rig, "bob", 0x51);
     seed_character(&mut rig, "bob", "Rook", 1, 1);
     let s = link_node(&mut rig, "b", 2, 2, 2);
     let g = open_game(&mut rig, &s, 1);
-    let request = device_req("b", g, &holder, "Rook", 2);
-    let classic = offered(&mut rig, &request, &device_seat(&holder));
+    let request = classic_req("b", g, &bob, "Rook", 2);
+    let classic = offered(&mut rig, &request, &bob.key);
     rig.link(|l| l.cancel_offer(classic.lease_id, classic.lease_epoch))
         .unwrap();
     rig.raw()

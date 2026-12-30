@@ -30,7 +30,7 @@ use crate::{
 };
 
 mod accounts;
-mod device;
+mod classic;
 pub(super) mod enroll;
 mod identity;
 mod principal;
@@ -38,17 +38,18 @@ mod principal;
 mod tests;
 mod tickets;
 
-pub(crate) use device::ClassicRealm;
-use device::{Admission, Announced, Takeover, admit_owner, take_over};
+use classic::Announced;
 pub(super) use enroll::EnrollContext;
 #[cfg(test)]
 pub(super) use identity::fake;
 use identity::{IDENTITY_TIMEOUT, PendingIdentity};
 pub(super) use identity::{IdentityGate, IdentityVerifier, VerifiedIdentity};
-pub(crate) use principal::ClassicPolicy;
-pub(super) use principal::{DeviceSession, OwnerSession, Principal, SessionGate};
+pub(crate) use principal::{ClassicPolicy, SignIns};
+pub(super) use principal::{ClassicSession, OwnerSession, Principal, SessionGate};
 pub(super) use tickets::Tickets;
 
+const ACCOUNT_CLOSED: &str = "Account closed.";
+const UNAVAILABLE: &str = "Realm temporarily unavailable.";
 const CHANNEL: &str = "Diablo II USA-1";
 const INVALID_VERSION: u32 = 0x101;
 /// The most texts a 1.14d client takes in one profile; it asks for three.
@@ -77,14 +78,7 @@ enum Phase<'a> {
         account: Arc<str>,
         pending: PendingIdentity<'a>,
         deadline: Instant,
-        /// Whether `account` holds the realm's claim. Without it only devices do.
-        claimed: bool,
-    },
-    /// Identity proven while a device of the account is in a game.
-    Managing {
-        tokens: Tokens,
-        account: Arc<str>,
-        owner: OwnerSession,
+        gate: Arc<SessionGate>,
     },
     SignedIn {
         tokens: Tokens,
@@ -122,13 +116,6 @@ impl Step {
     }
 }
 
-/// The one-time address verdicts of a connection; a refusal stays for the connection's life.
-#[derive(Default)]
-struct AddrVerdicts {
-    login: Option<bool>,
-    register: Option<bool>,
-}
-
 pub(super) struct Session<'a> {
     phase: Phase<'a>,
     origin: Option<Origin>,
@@ -136,12 +123,14 @@ pub(super) struct Session<'a> {
     chat: chat::ChatHub,
     product: u32,
     profile: Option<roster::Profile<'a>>,
-    verdicts: AddrVerdicts,
+    /// What the address bucket said to the first logon; a refusal stays for the connection's life.
+    login_addr: Option<bool>,
     // Set when the realm requires a verified Battle.net identity after the password.
     identity: Option<IdentityGate<'a>>,
     enroll: Option<&'a EnrollContext>,
+    sign_ins: SignIns,
     // Set when the realm takes 1.14d clients.
-    classic: Option<&'a ClassicRealm>,
+    classic: Option<ClassicPolicy>,
     announced: Option<Announced>,
     login_tried: bool,
 }
@@ -160,9 +149,10 @@ impl<'a> Session<'a> {
             chat,
             product: bc::PRODUCT_D2XP,
             profile: None,
-            verdicts: AddrVerdicts::default(),
+            login_addr: None,
             identity: None,
             enroll: None,
+            sign_ins: SignIns::default(),
             classic: None,
             announced: None,
             login_tried: false,
@@ -196,6 +186,19 @@ impl<'a> Session<'a> {
         Self { chat, ..self }
     }
 
+    pub(super) fn with_sign_ins(self, sign_ins: SignIns) -> Self {
+        Self { sign_ins, ..self }
+    }
+
+    /// Whether the sign-in of this connection was ended from outside.
+    pub(super) fn ended(&self) -> bool {
+        match &self.phase {
+            Phase::SignedIn { principal, .. } => principal.ended(),
+            Phase::AwaitingIdentity { gate, .. } => gate.is_closed(),
+            Phase::Connected | Phase::Challenge { .. } | Phase::Checked(_) | Phase::Closed => false,
+        }
+    }
+
     pub(super) fn with_profile(self, profile: roster::Profile<'a>) -> Self {
         Self {
             profile: Some(profile),
@@ -227,21 +230,15 @@ impl<'a> Session<'a> {
             return true;
         };
         let by_addr = *self
-            .verdicts
-            .login
+            .login_addr
             .get_or_insert_with(|| origin.limits.login_addr(origin.peer));
         by_addr && origin.limits.login(origin.conn, account)
     }
 
-    fn allow_register(&mut self) -> bool {
-        let Some(origin) = &self.origin else {
-            return true;
-        };
-        let by_addr = *self
-            .verdicts
-            .register
-            .get_or_insert_with(|| origin.limits.register_addr(origin.peer));
-        by_addr && origin.limits.register(origin.conn)
+    fn allow_register(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_none_or(|origin| origin.limits.register(origin))
     }
 
     fn challenge(&mut self, info: bc::AuthInfo) -> io::Result<bs::AuthInfo> {
@@ -294,8 +291,7 @@ impl<'a> Session<'a> {
                 }
                 Ok(Step::replies(vec![enroll::identity_required().into()]))
             }
-            (Phase::AwaitingIdentity { .. }, _) => self.answer_identity(message, tickets, games),
-            (Phase::Managing { .. }, _) => self.managing(message, tickets, games, realm, mcp),
+            (Phase::AwaitingIdentity { .. }, _) => self.answer_identity(message),
             (Phase::SignedIn { .. }, Client::RealmIdentityProof(_)) => {
                 // A connection that had to prove its identity may not do so twice.
                 if self.identity.is_some() {
@@ -309,8 +305,8 @@ impl<'a> Session<'a> {
                 ]))
             }
             _ => match (self.classic, message) {
-                (Some(classic), Client::DeviceAuth(request)) => {
-                    self.device_request(classic, request, tickets, games)
+                (Some(policy), Client::DeviceAuth(request)) => {
+                    self.classic_request(policy, request)
                 }
                 (_, message) => self
                     .dispatch(message, store, tickets, games, realm, mcp)
@@ -351,14 +347,14 @@ impl<'a> Session<'a> {
         &mut self,
         tokens: Tokens,
         account: Arc<str>,
-        claimed: bool,
+        gate: Arc<SessionGate>,
     ) -> io::Result<Vec<Server>> {
-        let Some(gate) = &self.identity else {
+        let Some(identity) = &self.identity else {
             self.open(tokens, account, Principal::Unverified);
             return Ok(Vec::new());
         };
-        let exporter = gate.exporter.ok_or_else(invalid_request)?;
-        let pending = gate.verifier.challenge(exporter)?;
+        let exporter = identity.exporter.ok_or_else(invalid_request)?;
+        let pending = identity.verifier.challenge(exporter)?;
         let challenge = bs::RealmIdentityProof::Challenge {
             challenge: pending.nonce().to_vec(),
         };
@@ -367,18 +363,13 @@ impl<'a> Session<'a> {
             account,
             pending,
             deadline: Instant::now() + IDENTITY_TIMEOUT,
-            claimed,
+            gate,
         };
         Ok(vec![challenge.into()])
     }
 
     /// Only the proof is allowed here. Anything else, even a pipelined request, ends the connection unanswered.
-    fn answer_identity(
-        &mut self,
-        message: Client,
-        tickets: &Tickets,
-        games: &Mutex<games::Games>,
-    ) -> io::Result<Step> {
+    fn answer_identity(&mut self, message: Client) -> io::Result<Step> {
         let Client::RealmIdentityProof(presented) = message else {
             self.phase = Phase::Closed;
             return Err(invalid_request());
@@ -390,25 +381,22 @@ impl<'a> Session<'a> {
             tokens,
             account,
             pending,
-            claimed,
+            gate,
             ..
         } = mem::replace(&mut self.phase, Phase::Closed)
         else {
             return Err(invalid_request());
         };
-        let gate = self.identity.as_ref().ok_or_else(invalid_request)?;
+        let identity = self.identity.as_ref().ok_or_else(invalid_request)?;
         let verified = match pending.verify(&presented)? {
             Ok(verified) => verified,
             Err(code) => return Ok(Step::refusal(code)),
         };
-        // Made before the binding: an unbinding after it closes the gate.
-        let owner = self.owner_session(&account, verified);
         // The proof is spent: a binding failure closes the connection without a verdict.
-        let bound = gate
+        let bound = identity
             .link
             .with(|link| link.bind(&account, verified.user_hash))
             .map_err(|_| io::Error::other("identity binding unavailable"))?;
-        let fresh = matches!(bound, BindOutcome::Bound(_));
         match bound {
             BindOutcome::BoundToAnother => {
                 return Ok(Step::refusal(RealmIdentityResult::BoundToAnotherIdentity));
@@ -424,41 +412,14 @@ impl<'a> Session<'a> {
             }
             BindOutcome::Bound(_) | BindOutcome::AlreadyBound => {}
         }
-        self.note_owner_proof(&account, &verified, fresh);
-        let link = gate.link;
-        let sign_in = owner.gate.clone();
-        let _change = match &sign_in {
-            Some(gate) => Some(gate.enter().ok_or_else(invalid_request)?),
-            None => None,
+        // The account may have been closed or unbound since the password.
+        let sign_in = gate.clone();
+        let _change = sign_in.enter().ok_or_else(invalid_request)?;
+        let owner = OwnerSession {
+            identity: verified,
+            gate,
         };
-        let account = if claimed {
-            Takeover::Done(account)
-        } else {
-            match take_over(tickets, games, link, &account)? {
-                Takeover::InGame => {
-                    self.phase = Phase::Managing {
-                        tokens,
-                        account,
-                        owner: owner.clone(),
-                    };
-                    Takeover::InGame
-                }
-                other => other,
-            }
-        };
-        match account {
-            Takeover::Done(account) => {
-                let principal = self.owner(owner);
-                self.open(tokens, account, principal);
-            }
-            Takeover::InGame => {}
-            Takeover::InUse => {
-                return Ok(Step {
-                    replies: vec![account_in_use().into()],
-                    close: true,
-                });
-            }
-        }
+        self.open(tokens, account, Principal::Owner(owner));
         Ok(Step::replies(vec![
             bs::RealmIdentityProof::Result {
                 code: RealmIdentityResult::Ok,
@@ -507,72 +468,11 @@ impl<'a> Session<'a> {
                 .into()
             }
             (Checked(_), Client::CreateAccount2(request)) => {
-                if !self.allow_register() {
-                    return Ok(vec![
-                        bs::CreateAccount2 {
-                            status: bs::account_create::STILL_BEING_CREATED,
-                            suggestion: None,
-                        }
-                        .into(),
-                    ]);
-                }
-                bs::CreateAccount2 {
-                    status: accounts::create(store, request)?,
-                    suggestion: None,
-                }
-                .into()
+                self.create_account(store, request)?.into()
             }
             (Checked(tokens), Client::LogonResponse2(request)) => {
                 let tokens = *tokens;
-                self.login_tried = true;
-                if !self.allow_logon(&request.account) {
-                    return Ok(vec![
-                        bs::LogonResponse2 {
-                            status: bs::logon::CLOSED,
-                            info: Some("Too many logon attempts. Try again later.".into()),
-                        }
-                        .into(),
-                    ]);
-                }
-                // A proof needs a TLS exporter, so refuse before the password is even checked.
-                if self
-                    .identity
-                    .as_ref()
-                    .is_some_and(|gate| gate.exporter.is_none())
-                {
-                    return Ok(vec![
-                        bs::LogonResponse2 {
-                            status: bs::logon::CLOSED,
-                            info: Some("This realm requires a QUIC connection.".into()),
-                        }
-                        .into(),
-                    ]);
-                }
-                let mut followup = Vec::new();
-                let (status, info) = match accounts::logon(store, tokens, request)? {
-                    Ok(account) => match self.admit(tickets, games, account) {
-                        Ok(Admission::In(account)) => {
-                            followup = self.sign_in(tokens, account, true)?;
-                            (bs::logon::OK, None)
-                        }
-                        Ok(Admission::HeldByDevice(account)) => {
-                            followup = self.sign_in(tokens, account, false)?;
-                            (bs::logon::OK, None)
-                        }
-                        Ok(Admission::InUse) => {
-                            let bs::LogonResponse2 { status, info } = account_in_use();
-                            (status, info)
-                        }
-                        Err(_) => (
-                            bs::logon::CLOSED,
-                            Some("Realm temporarily unavailable.".into()),
-                        ),
-                    },
-                    Err(status) => (status, None),
-                };
-                let mut replies = vec![bs::LogonResponse2 { status, info }.into()];
-                replies.append(&mut followup);
-                return Ok(replies);
+                return self.logon(tokens, request, store, tickets, games);
             }
             (SignedIn { .. }, Client::NewsInfo(_)) => news(realm).into(),
             (SignedIn { .. }, Client::QueryRealms2(_)) => realms(realm).into(),
@@ -661,7 +561,7 @@ impl<'a> Session<'a> {
             ) => enroll::handle(
                 req,
                 Some(account),
-                principal.host(),
+                principal.verified(),
                 self.origin.is_some(),
                 self.enroll,
             )
@@ -703,24 +603,107 @@ impl<'a> Session<'a> {
             .into())
     }
 
-    fn admit(
-        &self,
+    fn create_account(
+        &mut self,
+        store: &mut Store,
+        request: bc::CreateAccount2,
+    ) -> io::Result<bs::CreateAccount2> {
+        let classic = self.bound_key()?.is_some();
+        let status = if !self.allow_register() {
+            bs::account_create::STILL_BEING_CREATED
+        } else if classic && accounts::exists(store, &request.account)? {
+            // A registration of a name with a live seat fails without a verdict.
+            bs::account_create::EXISTS
+        } else {
+            accounts::create(store, request)?
+        };
+        Ok(bs::CreateAccount2 {
+            status,
+            suggestion: None,
+        })
+    }
+
+    fn logon(
+        &mut self,
+        tokens: Tokens,
+        request: bc::LogonResponse2,
+        store: &mut Store,
         tickets: &Tickets,
         games: &Mutex<games::Games>,
-        account: String,
-    ) -> io::Result<Admission> {
-        match (self.classic, &self.identity) {
-            (Some(_), Some(gate)) => admit_owner(tickets, games, gate.link, account),
-            _ => Ok(admit(tickets, games, account)?.map_or(Admission::InUse, Admission::In)),
+    ) -> io::Result<Vec<Server>> {
+        let bound = self.bound_key()?;
+        self.login_tried = true;
+        if !self.allow_logon(&request.account) {
+            return Ok(vec![logon_refused(
+                "Too many logon attempts. Try again later.",
+            )]);
         }
+        // A proof needs a TLS exporter, so refuse before the password is even checked.
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|gate| gate.exporter.is_none())
+        {
+            return Ok(vec![logon_refused(
+                "This realm requires a QUIC connection.",
+            )]);
+        }
+        // Whoever closes or unbinds the account from here on ends this sign-in.
+        let gate = self
+            .sign_ins
+            .open(&accounts::canonical(&request.account).unwrap_or_default());
+        let account = match accounts::logon(store, tokens, request)? {
+            Ok(account) => account,
+            Err(bs::logon::CLOSED) => return Ok(vec![logon_refused(ACCOUNT_CLOSED)]),
+            Err(status) => return Ok(vec![bs::LogonResponse2 { status, info: None }.into()]),
+        };
+        let classic = match bound {
+            Some((session_key, channels)) => {
+                let link = self.identity.as_ref().ok_or_else(invalid_request)?.link;
+                match link.with(|link| link.classic_sign_in(&account)) {
+                    Ok(Some(identity_ref)) => Some(ClassicSession {
+                        session_key,
+                        channels,
+                        identity_ref,
+                        gate: gate.clone(),
+                    }),
+                    Ok(None) => return Ok(vec![logon_refused("Account banned.")]),
+                    Err(_) => return Ok(vec![logon_refused(UNAVAILABLE)]),
+                }
+            }
+            None => None,
+        };
+        let account = match admit(tickets, games, account) {
+            Ok(Some(account)) => account,
+            Ok(None) => return Ok(vec![logon_refused("Account already in use.")]),
+            Err(_) => return Ok(vec![logon_refused(UNAVAILABLE)]),
+        };
+        let mut replies = vec![
+            bs::LogonResponse2 {
+                status: bs::logon::OK,
+                info: None,
+            }
+            .into(),
+        ];
+        if let Some(classic) = classic {
+            let Some(_change) = gate.enter() else {
+                return Ok(vec![logon_refused(ACCOUNT_CLOSED)]);
+            };
+            self.open(tokens, account, Principal::Classic(classic));
+        } else {
+            replies.append(&mut self.sign_in(tokens, account, gate)?);
+        }
+        Ok(replies)
     }
 }
 
-fn account_in_use() -> bs::LogonResponse2 {
+/// `info` is what a client tells the refusals of this status apart by.
+fn logon_refused(info: &str) -> Server {
     bs::LogonResponse2 {
         status: bs::logon::CLOSED,
-        info: Some("Account already in use.".into()),
+        info: Some(info.into()),
     }
+    .into()
 }
 
 fn news(realm: &str) -> bs::NewsInfo {

@@ -277,14 +277,11 @@ mod quic {
 
     mod classic {
         use super::*;
-        use crate::native::link_pg::tx::classic::{InviteSpec, invite_code_hash};
         use d2_bnet::{
-            device_auth::{
-                DEVICE_AUTH_ID, DeviceRefusal, DeviceReply, DeviceRequest, SignedInAs, TypedCode,
-            },
+            device_auth::{DEVICE_AUTH_ID, DeviceRefusal, DeviceReply, DeviceRequest},
             session::RealmTicket,
         };
-        use d2_tickets::{DeviceKey, ProofBinding};
+        use d2_tickets::{ProofBinding, SessionKey};
 
         struct Phone {
             bncs: BncsSession,
@@ -314,13 +311,17 @@ mod quic {
         }
 
         impl Phone {
-            fn signed(&mut self, request: DeviceRequest, key: &DeviceKey) -> DeviceReply {
+            fn bind(&mut self, key: &SessionKey, signer: &SessionKey) -> DeviceReply {
                 let binding = ProofBinding {
                     exporter: exporter(&self.bncs),
                     nonce: self.nonce,
                 };
+                let request = DeviceRequest::ClassicBind {
+                    session_key: key.public(),
+                    signature: [0; 64],
+                };
                 let request = request
-                    .signed(|part| key.sign_login(&binding, part))
+                    .signed(|part| signer.sign_classic_bind(&binding, part))
                     .unwrap();
                 ask(&mut self.bncs, request)
             }
@@ -350,116 +351,228 @@ mod quic {
             }
         }
 
-        fn ends(bncs: &mut BncsSession) -> bool {
-            // An idle connection learns of it without asking for anything.
-            matches!(
-                bncs.wait_for("the end", 0x7F, Duration::from_secs(3)),
-                Err(error) if !matches!(error, RealmError::Timeout { .. })
-            )
-        }
-
         #[test]
-        fn an_invited_phone_reaches_the_lobby() {
+        fn a_name_and_a_password_reach_the_lobby_without_an_identity_proof() {
             let gateway = Gateway::start_with(TransportPolicy::QuicOnly, Some(Default::default()));
-            let code = [7; 10];
-            let spec = InviteSpec {
-                code_hash: invite_code_hash(&code),
-                issuer: "operator".into(),
-                note: None,
-                ttl: Duration::from_secs(3600),
-                for_account: None,
-            };
-            gateway.link.with(|link| link.invite_create(&spec)).unwrap();
-            let key = DeviceKey::from_seed(&[1; 32]);
+            let key = SessionKey::from_seed(&[1; 32]);
             let mut first = phone(&gateway);
-            let request = DeviceRequest::Redeem {
-                code: TypedCode(code),
-                account: "guest1".into(),
-                device_key: key.public(),
-                label: "Pocket".into(),
-                signature: [0; 64],
+            let forged = first.bind(&key, &SessionKey::from_seed(&[2; 32]));
+            let DeviceReply::Refused {
+                reason: DeviceRefusal::BadProof,
+                next_nonce: Some(next),
+            } = forged
+            else {
+                panic!("{forged:?}")
             };
-            assert_eq!(
-                first.signed(request, &key),
-                DeviceReply::SignedIn {
-                    principal: SignedInAs::InvitedClassic,
-                    account: "guest1".into()
-                }
-            );
+            first.nonce = next;
+            assert_eq!(first.bind(&key, &key), DeviceReply::Bound);
+            first
+                .bncs
+                .create_account("guest1", "fixture-secret")
+                .unwrap();
+            first.bncs.logon("guest1", "fixture-secret").unwrap();
             let mut mcp = first.realm();
             assert!(mcp.char_list2(8).unwrap().is_empty());
+            assert!(first.bncs.take_unsolicited().is_empty(), "no 0xE6");
+            assert_eq!(gateway.binding("guest1"), None);
+
+            // The account is in use, for a D2R client too.
+            let mut pc = connect(&gateway);
+            let error = pc.logon("guest1", "fixture-secret").unwrap_err();
+            assert!(
+                error.to_string().contains("Account already in use."),
+                "{error}"
+            );
         }
 
         #[test]
-        fn the_owners_login_ends_the_idle_connections_of_a_linked_phone() {
+        fn an_announced_client_that_binds_no_key_is_cut_off_at_the_password() {
             let gateway = Gateway::start_with(TransportPolicy::QuicOnly, Some(Default::default()));
-            let owner = |link_start: bool| {
-                let mut bncs = connect(&gateway);
-                if link_start {
-                    bncs.create_account("owner1", "fixture-secret").unwrap();
-                }
-                bncs.logon("owner1", "fixture-secret").unwrap();
-                let BncsServer::RealmIdentityProof(bs::RealmIdentityProof::Challenge { challenge }) =
-                    bncs.wait_for("challenge", bs::REALM_IDENTITY_PROOF_ID, TIMEOUT)
-                        .unwrap()
-                else {
-                    panic!("expected the 0xE6 challenge")
-                };
-                let proof = fake::present(&challenge, exporter(&bncs), USER, 5);
-                bncs.send(bc::BncsClient::RealmIdentityProof(proof))
-                    .unwrap();
-                assert_eq!(verdict(&mut bncs), RealmIdentityResult::Ok);
-                bncs
-            };
-            let mut pc = owner(true);
-            let DeviceReply::LinkCode { code, .. } = ask(&mut pc, DeviceRequest::LinkStart) else {
-                panic!("expected a code")
-            };
-            let key = DeviceKey::from_seed(&[1; 32]);
-            let mut first = phone(&gateway);
-            let claim = DeviceRequest::LinkClaim {
-                code,
-                device_key: key.public(),
-                label: "Pocket".into(),
-                signature: [0; 64],
-            };
-            assert!(matches!(
-                first.signed(claim, &key),
-                DeviceReply::Refused {
-                    reason: DeviceRefusal::AccountInUse,
-                    ..
-                }
-            ));
-            drop((pc, first));
-
-            // The gateway notices the closed connections by itself; until then the account is in use.
-            let mut second = loop {
-                let mut second = phone(&gateway);
-                let login = DeviceRequest::Login {
-                    device_key: key.public(),
-                    signature: [0; 64],
-                };
-                match second.signed(login, &key) {
-                    DeviceReply::SignedIn { .. } => break second,
-                    DeviceReply::Refused {
-                        reason: DeviceRefusal::AccountInUse,
-                        ..
-                    } => thread::sleep(Duration::from_millis(200)),
-                    other => panic!("{other:?}"),
-                }
-            };
-            let mut mcp = second.realm();
-            assert!(mcp.char_list2(8).unwrap().is_empty());
-            // The owner comes back: no hero is in a game, so the phone's sessions end.
-            let mut pc = owner(false);
-            assert!(ends(&mut second.bncs));
-            assert!(mcp.char_list2(8).is_err());
-            let device = d2_tickets::device_ref(&key.public());
-            assert_eq!(
-                ask(&mut pc, DeviceRequest::RevokeDevice { device }),
-                DeviceReply::DeviceRevoked { device }
+            let mut client = phone(&gateway);
+            assert!(
+                client
+                    .bncs
+                    .create_account("guest1", "fixture-secret")
+                    .is_err()
             );
-            pc.logon_realm(REALM).unwrap();
+            let mut client = phone(&gateway);
+            assert!(client.bncs.logon("guest1", "fixture-secret").is_err());
+            assert!(client.bncs.ping().is_err());
+        }
+
+        /// `(status, text)` of a refusal.
+        fn refusal(error: RealmError) -> (u32, Option<String>) {
+            let RealmError::Refused { code, info, .. } = error else {
+                panic!("expected a refusal: {error}")
+            };
+            (code, info)
+        }
+
+        fn bound(gateway: &Gateway) -> Phone {
+            let mut client = phone(gateway);
+            let key = SessionKey::from_seed(&[1; 32]);
+            assert_eq!(client.bind(&key, &key), DeviceReply::Bound);
+            client
+        }
+
+        /// The operator's commands reach the lobby, the realm session and the login over the one database of a realm.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires a disposable local D2_GATEWAY_TEST_PG_PORT with CREATEDB"]
+        fn a_closed_and_a_banned_account_are_out_of_a_running_realm_and_stay_out() {
+            use crate::{
+                native::{Namespace, pg, start_link},
+                realm::link::{
+                    cli::{
+                        AdminCmd, AdminJob, ClassicCmd, LinkRuntime, LinkServe, LiveCmd, run_admin,
+                    },
+                    empty_manifest_digest,
+                },
+            };
+            use bs::{account_create, logon};
+            use d2_transport::quic::Identity;
+
+            let fixture = pg::Fixture::new();
+            let dir = tempfile::tempdir().unwrap();
+            let bans = dir.path().join("bans.txt");
+            let banned: String = USER.iter().map(|byte| format!("{byte:02x}")).collect();
+            std::fs::write(&bans, format!("# the realm\n{banned}\n")).unwrap();
+            let serve = LinkServe {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                public_endpoint: None,
+                journal_dir: dir.path().join("journal"),
+                journal_mirror: dir.path().join("mirror"),
+                restore_generation: None,
+                realm_proof_bans: Some(bans),
+                ticket_key_dir: None,
+                manifest: empty_manifest_digest(),
+                data_hash: None,
+                editions: 0b111,
+                dev_menu_accounts: Default::default(),
+                classic: Some(Default::default()),
+            };
+            let admin = |cmd| {
+                run_admin(AdminJob {
+                    db: fixture.config(),
+                    journal_dir: serve.journal_dir.clone(),
+                    journal_mirror: serve.journal_mirror.clone(),
+                    cmd,
+                })
+            };
+            let close = |account: &str| {
+                let account = account.to_owned();
+                admin(AdminCmd::Live(LiveCmd::Classic(ClassicCmd::AccountClose {
+                    account,
+                })))
+            };
+            let running = || {
+                let service = start_link(
+                    fixture.config(),
+                    Namespace::Native34,
+                    d2_save::d2r::DEFAULT_VERSION,
+                    serve.settings().unwrap(),
+                )
+                .unwrap();
+                let stop = StopHandle::default();
+                let identity = |name: &str| Identity::generate_self_signed(&[name.into()]).unwrap();
+                let runtime =
+                    LinkRuntime::start(&serve, service.link(), identity("hub.test"), 1, &stop)
+                        .unwrap();
+                let config = Config {
+                    characters: None,
+                    rotw_enabled: true,
+                    classic: serve.classic,
+                    policy: TransportPolicy::QuicOnly,
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    mcp_bind: "127.0.0.1:0".parse().unwrap(),
+                    store_addr: "127.0.0.1:0".parse().unwrap(),
+                    claims: service.claims(),
+                    link_hub: Some(runtime.hub.clone()),
+                    game_port: NonZeroU16::new(4000).unwrap(),
+                    realm: REALM.into(),
+                    advertise: Vec::new(),
+                    quic: Some(super::super::super::QuicConfig {
+                        identity: identity("gateway.test"),
+                        threads: 1,
+                        congestion: d2_transport::quic::CongestionControl::Cubic,
+                    }),
+                };
+                let verifier = IdentityVerifier::with_backend(fake::FakeVm);
+                let serving = Serving::bind_with_store(
+                    config,
+                    stop.clone(),
+                    IdentityPolicy::with_verifier(verifier, service.link()),
+                    Some(service.store_handle()),
+                )
+                .unwrap();
+                let quic = serving.quic();
+                let quic = Some((quic.local_addr().unwrap(), quic.fingerprint()));
+                let gateway = Gateway {
+                    link: service.link(),
+                    _service: Box::new(service),
+                    _dir: tempfile::tempdir().unwrap(),
+                    tcp: None,
+                    quic,
+                    stop,
+                    thread: Some(thread::spawn(move || serving.run())),
+                };
+                (gateway, runtime)
+            };
+            let sign_up = |gateway: &Gateway, account: &str| {
+                let mut client = bound(gateway);
+                client
+                    .bncs
+                    .create_account(account, "fixture-secret")
+                    .unwrap();
+                client.bncs.logon(account, "fixture-secret").unwrap();
+                client
+            };
+            let refused = |bncs: &mut BncsSession, account: &str| {
+                refusal(bncs.logon(account, "fixture-secret").unwrap_err())
+            };
+            let closed = (logon::CLOSED, Some("Account closed.".to_owned()));
+
+            let (gateway, runtime) = running();
+            let mut guest = sign_up(&gateway, "guest1");
+            let mut lobby = guest.realm();
+            assert!(lobby.char_list2(8).unwrap().is_empty());
+            let mut other = sign_up(&gateway, "guest2");
+            close("Guest1").unwrap_err();
+            close("guest1").unwrap();
+            assert!(guest.bncs.ping().is_err());
+            assert!(lobby.char_list2(8).is_err());
+            other.bncs.ping().unwrap();
+            for mut bncs in [bound(&gateway).bncs, connect(&gateway)] {
+                assert_eq!(refused(&mut bncs, "guest1"), closed);
+            }
+            let taken = bound(&gateway)
+                .bncs
+                .create_account("guest1", "fixture-secret")
+                .unwrap_err();
+            assert_eq!(refusal(taken), (account_create::EXISTS, None));
+            drop(other);
+            drop(gateway);
+            runtime.shutdown();
+
+            // Closed while the gateway is down, and both are still out after the start.
+            close("guest2").unwrap();
+            let (gateway, runtime) = running();
+            for account in ["guest1", "guest2"] {
+                assert_eq!(refused(&mut bound(&gateway).bncs, account), closed);
+            }
+
+            // A D2R player whose identity is on the list, at a 1.14d client.
+            let (mut pc, nonce) = challenged(&gateway, "owner1");
+            let proof = fake::present(&nonce, exporter(&pc), USER, 5);
+            pc.send(bc::BncsClient::RealmIdentityProof(proof)).unwrap();
+            assert_eq!(verdict(&mut pc), RealmIdentityResult::Ok);
+            drop(pc);
+            assert_eq!(
+                refused(&mut bound(&gateway).bncs, "owner1"),
+                (logon::CLOSED, Some("Account banned.".to_owned()))
+            );
+            drop(gateway);
+            runtime.shutdown();
         }
     }
 
@@ -643,6 +756,7 @@ mod quic {
             clock: Box::new(SystemClock::new()),
             policy: Policy::REMOTE,
             restore_generation: None,
+            bans: Default::default(),
         };
         let p2_service = start_link(
             fixture.config(),
@@ -1056,6 +1170,7 @@ mod quic {
             clock: Box::new(SystemClock::new()),
             policy: Policy::REMOTE,
             restore_generation: None,
+            bans: Default::default(),
         };
         let service = start_link(
             fixture.config(),
@@ -1125,6 +1240,7 @@ mod quic {
             journal_dir,
             journal_mirror,
             restore_generation: None,
+            realm_proof_bans: None,
             ticket_key_dir: Some(keys_dir),
             manifest: MANIFEST,
             data_hash: None,

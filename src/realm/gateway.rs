@@ -50,7 +50,7 @@ const INCOMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
 // A final reply on a QUIC stream must reach the peer before the stream is dropped.
 const FINAL_DRAIN: Duration = Duration::from_secs(2);
 
-pub(crate) use bncs::{ClassicPolicy, ClassicRealm};
+pub(crate) use bncs::{ClassicPolicy, SignIns};
 #[cfg(feature = "quic")]
 pub use quic::QuicConfig;
 #[cfg(feature = "quic")]
@@ -185,7 +185,8 @@ struct Gateway {
     link: LinkHandle,
     enroll: Option<bncs::EnrollContext>,
     // Some when the realm takes 1.14d clients.
-    classic: Option<Arc<bncs::ClassicRealm>>,
+    classic: Option<ClassicPolicy>,
+    sign_ins: SignIns,
     #[cfg(feature = "quic")]
     reach_echo_key: [u8; 32],
     stop: StopHandle,
@@ -302,9 +303,9 @@ impl Gateway {
         if let Some(enroll) = self.enroll.as_ref() {
             bncs = bncs.with_enroll(enroll);
         }
-        if let Some(classic) = self.classic.as_deref() {
-            bncs = bncs.with_classic(classic);
-        }
+        bncs = bncs
+            .with_sign_ins(self.sign_ins.clone())
+            .with_classic(self.classic);
         let mut mcp = match origin {
             Some(origin) => {
                 let session = mcp::Session::quic(profile, self.rotw_enabled, origin);
@@ -326,7 +327,7 @@ impl Gateway {
                     "incomplete lobby frame",
                 ));
             }
-            // A device's sign-in may end while its connections are idle.
+            // A sign-in may end while its connections are idle.
             if match protocol {
                 Protocol::Bncs => bncs.ended(),
                 Protocol::Mcp => mcp.ended(),
@@ -418,7 +419,7 @@ impl Gateway {
                             &self.games,
                             &self.chat,
                         )?;
-                        // Nor does a revoked device hear an answer that was on its way.
+                        // Nor does an ended sign-in hear an answer that was on its way.
                         if mcp.ended() {
                             return Ok(());
                         }
@@ -595,23 +596,8 @@ impl Serving {
         if let Some(hub) = &config.link_hub {
             games.attach_link(hub.clone())?;
         }
-        let classic = config
-            .classic
-            .map(|policy| Arc::new(bncs::ClassicRealm::new(policy)));
-        if let (Some(classic), Some(hub)) = (&classic, &config.link_hub) {
-            hub.attach_classic(classic)?;
-        }
-        if classic.is_some()
-            && identity
-                .link
-                .with(|link| link.classic_status())
-                .is_ok_and(|status| status.restore_hold)
-        {
-            eprintln!(
-                "classic seats: the database was restored, so no 1.14d device can sign in yet. Look through \
-                 `d2-gateway device list`, revoke what does not belong there, then run `d2-gateway device confirm-restore`. \
-                 D2R players are not affected."
-            );
+        if let (Some(policy), Some(hub)) = (config.classic, &config.link_hub) {
+            hub.attach_classic(policy)?;
         }
         let shared = Arc::new(Gateway {
             namespace: config.namespace(),
@@ -630,7 +616,12 @@ impl Serving {
             identity: identity.verifier,
             link: identity.link,
             enroll,
-            classic,
+            classic: config.classic,
+            sign_ins: config
+                .link_hub
+                .as_ref()
+                .map(|hub| hub.sign_ins().clone())
+                .unwrap_or_default(),
             #[cfg(feature = "quic")]
             reach_echo_key,
             stop,

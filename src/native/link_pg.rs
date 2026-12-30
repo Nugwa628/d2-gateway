@@ -2,6 +2,7 @@
 // The link hub and games layers wire these in a later lane.
 #![allow(dead_code)]
 
+pub(crate) mod bans;
 pub(crate) mod clock;
 pub(crate) mod hub;
 pub(crate) mod journal;

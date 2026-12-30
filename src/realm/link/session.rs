@@ -772,15 +772,14 @@ impl LiveSession {
             }
             ControlFrame::SeatTakeDevice(take) => {
                 let (lease, epoch) = (int!(take.lease_id), int!(take.lease_epoch));
-                let max_age = self.hub.classic_policy().map(|p| p.owner_proof_max_age);
+                let classic_seats = self.hub.classic_policy().is_some();
                 if !self.announced_classic {
                     return self.close(Close::Lpro);
                 }
-                if max_age.is_none() {
+                if !classic_seats {
                     // Closing the link over a seat from before the switch went off would hit every player of the node.
                     match self.tx(|l| l.read(|s| s.lease(lease))) {
-                        Ok(Some(row))
-                            if row.owner_node == self.node_id() && row.device_key.is_some() => {}
+                        Ok(Some(row)) if row.owner_node == self.node_id() && row.classic => {}
                         Ok(_) => return self.close(Close::Lpro),
                         Err(error) => return self.fail(error),
                     }
@@ -800,7 +799,7 @@ impl LiveSession {
                 };
                 let manifest = &take.negotiated_manifest;
                 self.take_seat(lease, epoch, &take.attempt_id, manifest, ack, |l| {
-                    l.take_device(&self.session, &request, max_age)
+                    l.take_device(&self.session, &request, classic_seats)
                 })
             }
             ControlFrame::SeatAbort {
@@ -839,9 +838,9 @@ impl LiveSession {
                 let result = self.tx(|l| l.entitlements(&self.session, lease, epoch, bits));
                 // A seat that is already gone has nothing to store: there is no reply frame.
                 self.answer(result, |out| {
-                    if out == EntOutcome::DeviceSeat {
+                    if out == EntOutcome::ClassicSeat {
                         eprintln!(
-                            "link node {} reported entitlements for the device seat {lease}, not stored",
+                            "link node {} reported entitlements for the 1.14d seat {lease}, not stored",
                             self.node_id()
                         );
                     }

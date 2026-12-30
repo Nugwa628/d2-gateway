@@ -84,17 +84,16 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   --dev-menu-accounts LIST
                         Comma-separated accounts allowed the dev menu in addition to the d2link store's
                         list; repeatable; also read from D2_GATEWAY_DEV_MENU_ACCOUNTS (link mode)
-  --classic-seats       Let 1.14d clients in: owners with their own D2R files, their linked devices and invited
-                        players (link mode; default off, and off means exactly today's behaviour). A game node
-                        needs its own switch for it
-  --classic-invited-edition3 on|off
-                        Whether invited players may play Reign of the Warlock games, never as a Warlock
+  --realm-proof-bans PATH
+                        The ban list that a game node reads with the same flag: one 64-digit hex user hash a line, '#'
+                        starts a comment. No seat for these identities, and no 1.14d sign-in (link mode)
+  --classic-seats       Let 1.14d clients in with a name and a password (link mode; default off, and off means exactly
+                        the behaviour without it). A game node needs its own switch for it
+  --classic-edition3 on|off
+                        Whether 1.14d players may play Reign of the Warlock games, never as a Warlock
                         (default on; without effect unless --classic-seats)
-  --classic-owner-proof-days N
-                        How many days a linked device may play after its owner's last Battle.net proof, 1 to 365
-                        (default 30; without effect unless --classic-seats)
-  --restore-recovery    Start after a database restore (needs --restore-generation). It voids every open
-                        invite and holds all 1.14d devices until `device confirm-restore`
+  --restore-recovery    Start after a database restore (needs --restore-generation). Accounts closed since the
+                        backup have to be closed again
   --restore-generation N
                         Restore generation, above every earlier one (with --restore-recovery)
   --ticket-key-dir PATH Owner-only directory of the ticket signing key files, one per key id
@@ -113,7 +112,7 @@ Admin commands (offline: stop the gateway first; each needs --postgres, the --db
   d2-gateway key stage --key-id N --ticket-key-dir PATH
   d2-gateway key activate|retire|emergency --key-id N
   d2-gateway account unbind --account NAME
-        (a running gateway with --classic-seats does it itself and signs the account's linked devices out)
+        (a running gateway with --classic-seats does it itself and ends the account's sign-ins)
   d2-gateway dev-menu grant --account NAME [--note TEXT]
   d2-gateway dev-menu revoke --account NAME
   d2-gateway dev-menu list
@@ -131,22 +130,11 @@ over admin.sock in --link-journal-dir and drops the affected node links at once.
         Lift the one block made for that --account or --id, or a plain node revoke. If only other blocks apply it
         changes nothing and prints how to lift them. The host has to start hosting anew: the old link stays dead.
   d2-gateway hosting list
-  d2-gateway invite create --issuer NAME [--days N] [--note TEXT] [--account NAME]
-        Print a new invite code, once. It works for one player and 7 days, or 1 to 90 with --days. --account gives an
-        invited account that lost its device a new one; the old device is shut out when the code is used.
-  d2-gateway invite list
-  d2-gateway invite revoke --id N
-        An unused invite becomes worthless. A used one closes the account it made: no sign-in and no game any more.
-  d2-gateway device list [--account NAME]
-        The devices of one account, revoked ones too, or every live device of the realm.
-  d2-gateway device revoke --account NAME --ref HEX
-        Shut one device out for good. Its player leaves the game as if the connection had closed, nothing is lost.
-  d2-gateway device confirm-restore
-        After a database restore: let the 1.14d devices sign in again. Look through `device list` first.
   d2-gateway account close --account NAME
-        Close an invited account for good. Its characters stay in the database.
+        Close an account for good. Its name stays taken and its characters stay in the database. A 1.14d player leaves
+        the game as if the connection had closed, nothing is lost.
   d2-gateway classic status
-        Open invites, devices and live 1.14d seats. Without live seats an older gateway may take over.
+        Live 1.14d seats. Without any an older gateway may take over.
 
 Live-only admin commands (Linux; run as the gateway's user, no database options needed):
   d2-gateway broadcast (--socket <path> | --link-journal-dir <dir>) [--message] <text>
@@ -374,8 +362,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             | "--edition-mask"
             | "--dev-menu-accounts"
             | "--classic-seats"
-            | "--classic-invited-edition3"
-            | "--classic-owner-proof-days" => {
+            | "--classic-edition3"
+            | "--realm-proof-bans" => {
                 link.flag(flag, &mut raw_value)?;
             }
             "--store-bind" => {
@@ -670,6 +658,7 @@ mod tests {
             editions: 0b111,
             dev_menu_accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
             classic: None,
+            realm_proof_bans: None,
         }
     }
 

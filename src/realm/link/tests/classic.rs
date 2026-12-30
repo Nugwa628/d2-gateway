@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! 1.14d seats on the node link (PRINCIPAL.md sections 7 and 9): the announcement, takes by a device key and the end of
+//! 1.14d seats on the node link (PRINCIPAL.md sections 7 and 9): the announcement, takes by a session key and the end of
 //! one player's seat. Another player sits in the same game and loses nothing.
-
-use std::collections::BTreeSet;
 
 use d2_link::{
     SeatRecord,
@@ -14,9 +12,8 @@ use d2_tickets::{Principal, SeatCapabilities, SeatGrant, SeatProofKind};
 use super::*;
 use crate::{
     native::link_pg::tx::{
-        classic::{DeviceHolder, DevicePrincipal, SeatsEnded},
+        classic::{AccountEnded, CLOSED_MARKER},
         identity_ref,
-        lease::ClassicSeat,
     },
     realm::link::cli::ClassicCmd,
 };
@@ -51,14 +48,14 @@ fn claim(conn: &mut Conn, lease: &Lease, nonce: u8) {
     );
 }
 
-fn device_take(lease: &Lease, holder: &DeviceHolder) -> SeatTakeDevice {
+fn device_take(lease: &Lease, holder: &Player) -> SeatTakeDevice {
     let (lease_id, lease_epoch) = ids(lease);
     SeatTakeDevice {
         lease_id,
         lease_epoch,
         attempt_id: ATTEMPT,
-        identity_ref: holder.principal.identity_ref(),
-        device_key: holder.device_key,
+        identity_ref: holder.identity,
+        device_key: holder.key,
         negotiated_manifest: [0; 32],
     }
 }
@@ -84,8 +81,8 @@ fn verdict((flow, out): (Flow, Vec<ControlFrame>)) -> SeatTakeVerdict {
 }
 
 /// Names are unique in a realm.
-fn hero_of(holder: &DeviceHolder) -> &'static str {
-    if matches!(holder.principal, DevicePrincipal::Linked { .. }) {
+fn hero_of(who: &Player) -> &'static str {
+    if who.account == "alice" {
         "Phona"
     } else {
         "Iris"
@@ -127,26 +124,25 @@ impl Table {
         }
     }
 
-    fn offer(&self, holder: &DeviceHolder, conn: u8) -> Lease {
+    fn offer(&self, holder: &Player, conn: u8) -> Lease {
         classic_offer(
             &self.rig,
             &self.node,
             self.game,
-            (&holder.account_key, hero_of(holder)),
-            holder.principal.identity_ref(),
-            &by_device(holder),
+            holder,
+            hero_of(holder),
             conn,
         )
     }
 
-    fn admitting(&mut self, holder: &DeviceHolder, conn: u8) -> Lease {
+    fn admitting(&mut self, holder: &Player, conn: u8) -> Lease {
         let lease = self.offer(holder, conn);
         claim(&mut self.conn, &lease, conn);
         lease
     }
 
     /// The holder's hero is in the game.
-    fn seated(&mut self, holder: &DeviceHolder, conn: u8) -> Lease {
+    fn seated(&mut self, holder: &Player, conn: u8) -> Lease {
         let lease = self.admitting(holder, conn);
         let take = ControlFrame::SeatTakeDevice(device_take(&lease, holder));
         assert_eq!(verdict(self.conn.send(take)), SeatTakeVerdict::Active);
@@ -181,13 +177,10 @@ impl Table {
         frames(self.conn.inbox.drain())
     }
 
-    fn revoke(&self, holder: &DeviceHolder) -> SeatsEnded {
-        let ended = self
-            .rig
-            .link(|l| l.device_revoke(&holder.account_key, &holder.device_ref))
-            .unwrap()
-            .expect("the account has this device");
-        self.rig.realm().enforce(&ended);
+    fn close(&self, who: &Player) -> AccountEnded {
+        let ended = self.rig.link(|l| l.account_close(&who.account)).unwrap();
+        let ended = ended.expect("the account exists");
+        self.rig.hub.end_account(&ended);
         ended
     }
 
@@ -291,7 +284,7 @@ fn bit_15_of_a_hello_is_no_edition_and_counts_only_while_the_switch_is_on() {
     }
 }
 
-fn offer_of(lease: &Lease, holder: &DeviceHolder) -> (ClassicSeatOffer, SeatRecord) {
+fn offer_of(lease: &Lease, holder: &Player) -> (ClassicSeatOffer, SeatRecord) {
     let (lease_id, lease_epoch) = ids(lease);
     let offer = SeatOffer {
         lease_id,
@@ -300,7 +293,7 @@ fn offer_of(lease: &Lease, holder: &DeviceHolder) -> (ClassicSeatOffer, SeatReco
         request_id: 1,
         offer_expires_hub_ms: 1,
         account_ref: d2_tickets::account_ref_from_key(&lease.account_key),
-        identity_ref: holder.principal.identity_ref(),
+        identity_ref: holder.identity,
         account: lease.account_key.clone(),
         character: lease.character_name.clone(),
         edition: 3,
@@ -309,8 +302,8 @@ fn offer_of(lease: &Lease, holder: &DeviceHolder) -> (ClassicSeatOffer, SeatReco
         ticket_nonce_hash: [5; 32],
     };
     let grant = SeatGrant {
-        principal: Principal::InvitedClassic,
-        proof: SeatProofKind::DeviceKey(holder.device_key),
+        principal: Principal::Classic,
+        proof: SeatProofKind::SessionKey(holder.key),
         capabilities: SeatCapabilities::classic(0),
         entitlements: 0,
     };
@@ -336,10 +329,8 @@ fn a_1_14d_offer_never_goes_to_a_node_that_did_not_announce_or_while_the_switch_
             up(&rig, "node-a", 3, 0x11, 1)
         };
         let game = open_game(&rig, &node, 1);
-        let holder = invited(&rig, "frodo", PHONE);
-        let seat = by_device(&holder);
-        let identity = holder.principal.identity_ref();
-        let lease = classic_offer(&rig, &node, game, ("frodo", "Iris"), identity, &seat, 1);
+        let holder = player(&rig, "frodo", PHONE);
+        let lease = classic_offer(&rig, &node, game, &holder, "Iris", 1);
         conn.inbox.drain();
         let (offer, record) = offer_of(&lease, &holder);
         let sent = rig
@@ -359,16 +350,16 @@ fn a_1_14d_offer_never_goes_to_a_node_that_did_not_announce_or_while_the_switch_
 // ---- takes ---------------------------------------------------------------------------------------------------------
 
 #[test]
-fn a_device_key_takes_its_seat_and_a_repeated_take_is_answered_from_the_row() {
+fn a_session_key_takes_its_seat_and_a_repeated_take_is_answered_from_the_row() {
     let mut t = Table::new();
-    let phone = linked(&t.rig, "alice", PHONE, 5);
+    let phone = owner(&t.rig, "alice", PHONE);
     let lease = t.seated(&phone, 1);
     assert_eq!(
         (lease.state, lease.taken_user_hash.clone()),
         (LeaseState::Active, None)
     );
-    // The answer got lost, and meanwhile the device was revoked: the node must not think that it lost the seat.
-    t.revoke(&phone);
+    // The answer got lost, and meanwhile the account was closed: the node must not think that it lost the seat.
+    t.close(&phone);
     t.heard();
     let again = ControlFrame::SeatTakeDevice(device_take(&lease, &phone));
     assert_eq!(verdict(t.conn.send(again)), SeatTakeVerdict::Active);
@@ -389,7 +380,7 @@ fn every_forged_or_downgraded_take_ends_that_one_seat_and_nobody_elses() {
     ];
     for (what, forge) in forged {
         let mut t = Table::new();
-        let phone = invited(&t.rig, "frodo", PHONE);
+        let phone = player(&t.rig, "frodo", PHONE);
         let lease = t.admitting(&phone, 1);
         let mut take = device_take(&lease, &phone);
         forge(&mut take);
@@ -405,7 +396,7 @@ fn every_forged_or_downgraded_take_ends_that_one_seat_and_nobody_elses() {
 
     // Today's take for a device seat, though the account is bound to that very identity.
     let mut t = Table::new();
-    let phone = linked(&t.rig, "alice", PHONE, 5);
+    let phone = owner(&t.rig, "alice", PHONE);
     let lease = t.admitting(&phone, 1);
     let out = t.conn.send(owner_take(&lease));
     assert_eq!(verdict(out), SeatTakeVerdict::IdentityMismatch);
@@ -413,13 +404,29 @@ fn every_forged_or_downgraded_take_ends_that_one_seat_and_nobody_elses() {
     assert_eq!(kv(&t.rig, "realmd:entitlements:alice").as_deref(), None);
     t.bob_plays_on(&[]);
 
-    // The reverse: a device take for a seat that the owner's own proof opens.
+    // The reverse: a session key for the seat of a D2R client.
     let mut t = Table::new();
-    let phone = linked(&t.rig, "alice", PHONE, 5);
-    let realm_proof = ClassicSeat::RealmProof;
-    let identity = identity_ref(&USER);
-    let hero = ("alice", "Iris");
-    let lease = classic_offer(&t.rig, &t.node, t.game, hero, identity, &realm_proof, 1);
+    let phone = owner(&t.rig, "alice", PHONE);
+    seed_character(&t.rig, "alice", "Phona");
+    let session = t.node.session();
+    let key_id = i16::from(t.rig.hub.active_signing_key().unwrap());
+    t.rig.link(|l| l.ack_key(&session, key_id)).unwrap();
+    let request = GrantReq {
+        node_id: "node-a".into(),
+        expected_link_epoch: session.generation,
+        key_id,
+        account: "alice".into(),
+        character: "Phona".into(),
+        stash_mode: MODE.into(),
+        requires_stash: true,
+        game_uid: t.game,
+        offer_conn: Some(1),
+        ticket_nonce_hash: sha256(&[1; 16]).to_vec(),
+        identity_ref: phone.identity,
+    };
+    let GrantOutcome::Granted { lease, .. } = t.rig.link(|l| l.grant(&request)).unwrap() else {
+        panic!("a native seat")
+    };
     claim(&mut t.conn, &lease, 1);
     let out = t
         .conn
@@ -427,27 +434,15 @@ fn every_forged_or_downgraded_take_ends_that_one_seat_and_nobody_elses() {
     assert_eq!(verdict(out), SeatTakeVerdict::IdentityMismatch);
     assert_eq!(t.rig.lease(lease.lease_id).state, LeaseState::Revoked);
     t.bob_plays_on(&[]);
-
-    // The right take of such a seat is today's.
-    let mut t = Table::new();
-    linked(&t.rig, "alice", PHONE, 5);
-    let lease = classic_offer(&t.rig, &t.node, t.game, hero, identity, &realm_proof, 2);
-    t.heard();
-    claim(&mut t.conn, &lease, 2);
-    assert_eq!(
-        verdict(t.conn.send(owner_take(&lease))),
-        SeatTakeVerdict::Active
-    );
-    t.bob_plays_on(&[]);
 }
 
 #[test]
-fn a_take_after_the_revocation_or_with_another_mod_build_gets_no_seat() {
+fn a_take_of_a_closed_account_or_with_another_mod_build_gets_no_seat() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.admitting(&phone, 1);
-    t.revoke(&phone);
-    assert_eq!(t.heard(), [seat_end(&lease, SeatEndReason::DeviceRevoked)]);
+    t.close(&phone);
+    assert_eq!(t.heard(), [seat_end(&lease, SeatEndReason::AccountClosed)]);
     let take = ControlFrame::SeatTakeDevice(device_take(&lease, &phone));
     assert_eq!(
         verdict(t.conn.send(take)),
@@ -460,7 +455,7 @@ fn a_take_after_the_revocation_or_with_another_mod_build_gets_no_seat() {
         ..HubConfig::default()
     });
     let mut t = Table::on(rig.switched_on(Default::default()));
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.admitting(&phone, 1);
     let take = SeatTakeDevice {
         negotiated_manifest: [8; 32],
@@ -477,10 +472,8 @@ fn a_device_take_from_a_node_that_never_announced_is_a_protocol_error() {
     for rig in [Rig::new(), Rig::classic()] {
         let (node, mut conn) = up(&rig, "node-a", 3, 0x11, 1);
         let game = open_game(&rig, &node, 1);
-        let holder = invited(&rig, "frodo", PHONE);
-        let seat = by_device(&holder);
-        let identity = holder.principal.identity_ref();
-        let lease = classic_offer(&rig, &node, game, ("frodo", "Iris"), identity, &seat, 1);
+        let holder = player(&rig, "frodo", PHONE);
+        let lease = classic_offer(&rig, &node, game, &holder, "Iris", 1);
         conn.inbox.drain();
         claim(&mut conn, &lease, 1);
         let before = rig.lease(lease.lease_id);
@@ -492,21 +485,13 @@ fn a_device_take_from_a_node_that_never_announced_is_a_protocol_error() {
 
 #[test]
 fn without_the_switch_a_device_take_is_a_protocol_error_unless_the_node_holds_such_a_seat() {
-    for which in ["a D2R seat", "another node's device seat", "no seat"] {
+    for which in ["a D2R seat", "another node's 1.14d seat", "no seat"] {
         let t = Table::on(Rig::new());
-        let phone = invited(&t.rig, "frodo", PHONE);
+        let phone = player(&t.rig, "frodo", PHONE);
         let mut lease = t.bob.clone();
         let mut conn = t.conn;
-        if which == "another node's device seat" {
-            lease = classic_offer(
-                &t.rig,
-                &t.node,
-                t.game,
-                ("frodo", "Iris"),
-                phone.principal.identity_ref(),
-                &by_device(&phone),
-                1,
-            );
+        if which == "another node's 1.14d seat" {
+            lease = classic_offer(&t.rig, &t.node, t.game, &phone, "Iris", 1);
             conn = up_classic(&t.rig, "node-b", 4, 0x22, 2).1;
         } else if which == "no seat" {
             lease.lease_id += 100;
@@ -521,10 +506,10 @@ fn without_the_switch_a_device_take_is_a_protocol_error_unless_the_node_holds_su
 }
 
 #[test]
-fn a_node_can_report_entitlements_for_an_owners_proof_but_never_for_a_device_seat() {
+fn a_node_can_report_entitlements_for_an_owners_proof_but_never_for_a_1_14d_seat() {
     let mut t = Table::new();
-    let phone = linked(&t.rig, "alice", PHONE, 1);
-    let guest = invited(&t.rig, "frodo", 0xD2);
+    let phone = owner(&t.rig, "alice", PHONE);
+    let guest = player(&t.rig, "frodo", 0xD2);
     t.rig.seed("realmd:entitlements:alice", b"1".to_vec());
     let entitlements = |lease: &Lease| {
         let (lease_id, lease_epoch) = ids(lease);
@@ -535,7 +520,7 @@ fn a_node_can_report_entitlements_for_an_owners_proof_but_never_for_a_device_sea
         }
     };
     for (conn, holder, stored) in [(1, phone, Some(&b"1"[..])), (2, guest, None)] {
-        let account = holder.account_key.clone();
+        let account = holder.account.clone();
         let lease = t.seated(&holder, conn);
         assert_eq!(t.conn.send(entitlements(&lease)), (Flow::Continue, vec![]));
         let kept = kv(&t.rig, &format!("realmd:entitlements:{account}"));
@@ -548,17 +533,29 @@ fn a_node_can_report_entitlements_for_an_owners_proof_but_never_for_a_device_sea
     assert_eq!(stored.as_deref(), Some(&b"7"[..]));
 }
 
+#[test]
+fn a_banned_player_who_is_on_the_way_in_gets_no_seat() {
+    let mut t = Table::new();
+    let phone = owner(&t.rig, "alice", PHONE);
+    let lease = t.admitting(&phone, 1);
+    t.rig.link(|l| l.hub.ban(&USER));
+    let take = ControlFrame::SeatTakeDevice(device_take(&lease, &phone));
+    let out = t.conn.send(take);
+    assert_eq!(verdict(out), SeatTakeVerdict::IdentityMismatch);
+    assert_eq!(t.rig.lease(lease.lease_id).state, LeaseState::Revoked);
+}
+
 // ---- the end of a seat -----------------------------------------------------------------------------------------------
 
 #[test]
-fn a_revocation_asks_for_one_player_again_and_again_until_the_final_save_releases_the_seat() {
+fn a_closing_asks_for_one_player_again_and_again_until_the_final_save_releases_the_seat() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
     assert_eq!(t.run(5, &[&lease, &bob]), []);
-    assert_eq!(t.revoke(&phone).leases.len(), 1);
-    let end = seat_end(&lease, SeatEndReason::DeviceRevoked);
+    assert_eq!(t.close(&phone).seats.len(), 1);
+    let end = seat_end(&lease, SeatEndReason::AccountClosed);
     // At once, without waiting for a sweep.
     assert_eq!(t.heard(), std::slice::from_ref(&end));
     let heard = t.run(35, &[&lease, &bob]);
@@ -578,13 +575,13 @@ fn a_revocation_asks_for_one_player_again_and_again_until_the_final_save_release
 #[test]
 fn only_a_node_that_keeps_the_seat_for_two_minutes_loses_it_and_only_that_seat() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
-    t.revoke(&phone);
+    t.close(&phone);
     t.heard();
     let heard = t.run(119, &[&lease, &bob]);
-    let end = seat_end(&lease, SeatEndReason::DeviceRevoked);
+    let end = seat_end(&lease, SeatEndReason::AccountClosed);
     assert_eq!(seconds(&heard, &end).len(), heard.len(), "{heard:?}");
     assert_eq!(t.run(1, &[]), [(1, revoked(&lease))]);
     assert_eq!(t.rig.lease(lease.lease_id).state, LeaseState::Revoked);
@@ -631,9 +628,9 @@ impl Table {
     }
 
     /// The hero left with a final save of `level`: it is stored, and the next game with the hero starts at once.
-    fn hero_is_free(&self, holder: &DeviceHolder, lease: &Lease, level: u8) {
+    fn hero_is_free(&self, holder: &Player, lease: &Lease, level: u8) {
         assert_eq!(self.rig.lease(lease.lease_id).state, LeaseState::Released);
-        let (account, name) = (&holder.account_key, hero_of(holder));
+        let (account, name) = (&holder.account, hero_of(holder));
         assert_eq!(
             kv(&self.rig, &format!("realmd:char:{account}:{name}")).unwrap(),
             image(name.as_bytes(), level)
@@ -641,7 +638,7 @@ impl Table {
         let session = self.node.session();
         let key = i16::from(self.rig.hub.active_signing_key().unwrap());
         self.rig.link(|l| l.ack_key(&session, key)).unwrap();
-        let mut request = GrantReq {
+        let request = GrantReq {
             node_id: "node-a".into(),
             expected_link_epoch: session.generation,
             key_id: key,
@@ -652,17 +649,15 @@ impl Table {
             game_uid: self.game,
             offer_conn: Some(77),
             ticket_nonce_hash: sha256(&[77; 16]).to_vec(),
-            identity_ref: holder.principal.identity_ref(),
+            identity_ref: holder.identity,
         };
-        let granted = if matches!(holder.principal, DevicePrincipal::Linked { .. }) {
+        let granted = if holder.account == "alice" {
             // The owner goes on with the same hero on the PC.
-            request.identity_ref = identity_ref(&USER);
-            self.rig.link(|l| l.grant(&request)).unwrap()
+            self.rig.link(|l| l.grant(&request))
         } else {
-            let seat = by_device(holder);
-            let grant = self.rig.link(|l| l.grant_classic(&request, &seat));
-            grant.unwrap().0
-        };
+            self.rig.link(|l| l.grant_classic(&request, &holder.key))
+        }
+        .unwrap();
         assert!(
             matches!(granted, GrantOutcome::Granted { .. }),
             "{granted:?}"
@@ -670,10 +665,10 @@ impl Table {
     }
 }
 
-fn guests() -> [fn(&Rig) -> DeviceHolder; 2] {
+fn guests() -> [fn(&Rig) -> Player; 2] {
     [
-        |rig| invited(rig, "frodo", PHONE),
-        |rig| linked(rig, "alice", PHONE, 5),
+        |rig| player(rig, "frodo", PHONE),
+        |rig| owner(rig, "alice", PHONE),
     ]
 }
 
@@ -726,20 +721,20 @@ fn a_hero_can_leave_right_after_a_restart_without_the_switch() {
 }
 
 #[test]
-fn a_revoked_seat_is_still_asked_to_leave_after_a_restart_without_the_switch() {
+fn the_seat_of_a_closed_account_is_still_asked_to_leave_after_a_restart_without_the_switch() {
     for guest in guests() {
         let mut t = Table::new();
         let phone = guest(&t.rig);
         let lease = t.seated(&phone, 1);
         let bob = t.bob.clone();
         t.run(10, &[&lease, &bob]);
-        t.revoke(&phone);
+        t.close(&phone);
         let first = t.rig.lease(lease.lease_id).seat_end_at;
         assert!(first.is_some());
         t.run(15, &[&lease, &bob]);
 
         t = t.switch_off(&lease, LocalSeatState::Attached);
-        let end = seat_end(&lease, SeatEndReason::DeviceRevoked);
+        let end = seat_end(&lease, SeatEndReason::AccountClosed);
         let heard = t.run(25, &[&lease, &bob]);
         assert_eq!(heard, [1, 11, 21].map(|at| (at, end.clone())));
         assert_eq!(t.rig.lease(lease.lease_id).seat_end_at, first);
@@ -748,44 +743,36 @@ fn a_revoked_seat_is_still_asked_to_leave_after_a_restart_without_the_switch() {
         t.save(24, &[(&lease, 24, true)]);
         let row = t.rig.lease(lease.lease_id);
         assert_eq!(row.state, LeaseState::Released);
-        let hero = format!("realmd:char:{}:{}", phone.account_key, hero_of(&phone));
+        let hero = format!("realmd:char:{}:{}", phone.account, hero_of(&phone));
         let name = hero_of(&phone).as_bytes();
         assert_eq!(kv(&t.rig, &hero).unwrap(), image(name, 24));
-        if matches!(phone.principal, DevicePrincipal::Linked { .. }) {
-            t.hero_is_free(&phone, &lease, 24);
-        }
         assert_eq!(t.run(20, &[&bob]), []);
         t.bob_plays_on(&[]);
     }
 }
 
 #[test]
-fn a_device_can_be_revoked_while_the_switch_is_off() {
+fn an_account_can_be_closed_while_the_switch_is_off() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
     t.run(5, &[&lease, &bob]);
     t = t.switch_off(&lease, LocalSeatState::Attached);
-    // What the operator's command stores; this gateway has no sign-ins of devices to end.
-    t.rig
-        .link(|l| l.device_revoke(&phone.account_key, &phone.device_ref))
-        .unwrap()
-        .unwrap();
-    let end = seat_end(&lease, SeatEndReason::DeviceRevoked);
-    assert_eq!(t.run(5, &[&lease, &bob]), [(1, end)]);
+    t.close(&phone);
+    assert_eq!(t.heard(), [seat_end(&lease, SeatEndReason::AccountClosed)]);
     t.save(25, &[(&lease, 25, true)]);
     assert_eq!(t.rig.lease(lease.lease_id).state, LeaseState::Released);
     t.bob_plays_on(&[]);
 }
 
 #[test]
-fn a_node_that_keeps_a_revoked_seat_loses_it_by_the_same_rule_without_the_switch() {
+fn a_node_that_keeps_such_a_seat_loses_it_by_the_same_rule_without_the_switch() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
-    t.revoke(&phone);
+    t.close(&phone);
     t.run(100, &[&lease, &bob]);
     t = t.switch_off(&lease, LocalSeatState::Attached);
     // 110 seconds are over; the new link still has its thirty.
@@ -818,14 +805,14 @@ fn a_player_on_the_way_in_is_refused_alone_when_the_switch_went_off() {
 #[test]
 fn a_node_that_was_away_gets_thirty_seconds_and_the_first_time_never_starts_again() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
-    t.revoke(&phone);
+    t.close(&phone);
     t.run(110, &[&lease, &bob]);
     relink(&mut t, &lease);
     let heard = t.run(29, &[&lease, &bob]);
-    let end = seat_end(&lease, SeatEndReason::DeviceRevoked);
+    let end = seat_end(&lease, SeatEndReason::AccountClosed);
     let told = seconds(&heard, &end);
     assert!(told[0] <= 10, "the new link hears of it: {told:?}");
     assert_eq!(told.len(), heard.len(), "no LeaseRevoked yet: {heard:?}");
@@ -834,10 +821,10 @@ fn a_node_that_was_away_gets_thirty_seconds_and_the_first_time_never_starts_agai
 
     // A node that keeps coming back still has to let go after 300 seconds.
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
-    t.revoke(&phone);
+    t.close(&phone);
     for _ in 0..14 {
         let heard = t.run(20, &[&lease, &bob]);
         assert_eq!(seconds(&heard, &revoked(&lease)), [0; 0]);
@@ -851,50 +838,26 @@ fn a_node_that_was_away_gets_thirty_seconds_and_the_first_time_never_starts_agai
 #[test]
 fn an_offer_nobody_claimed_is_cancelled_and_the_node_hears_of_it_too() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.offer(&phone, 1);
     t.heard();
-    t.revoke(&phone);
+    t.close(&phone);
     assert_eq!(t.rig.lease(lease.lease_id).state, LeaseState::Released);
     // A claim may be on its way.
-    assert_eq!(t.heard(), [seat_end(&lease, SeatEndReason::DeviceRevoked)]);
+    assert_eq!(t.heard(), [seat_end(&lease, SeatEndReason::AccountClosed)]);
     t.bob_plays_on(&[]);
-}
-
-#[test]
-fn the_reason_names_what_was_revoked() {
-    for (reason, invite) in [
-        (SeatEndReason::InviteRevoked, true),
-        (SeatEndReason::AccountClosed, false),
-    ] {
-        let mut t = Table::new();
-        let phone = invited(&t.rig, "frodo", PHONE);
-        let lease = t.seated(&phone, 1);
-        let cmd = if invite {
-            let id = t.rig.link(|l| l.invites()).unwrap()[0].invite_id;
-            ClassicCmd::InviteRevoke { id }
-        } else {
-            ClassicCmd::AccountClose {
-                account: "frodo".into(),
-            }
-        };
-        let done = t.rig.link(|l| cmd.run(l)).unwrap().unwrap();
-        t.rig.realm().enforce(&done.ended);
-        assert_eq!(t.heard(), [seat_end(&lease, reason)]);
-        t.bob_plays_on(&[]);
-    }
 }
 
 #[test]
 fn a_link_without_the_announcement_never_hears_of_a_seat_end() {
     let mut t = Table::new();
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     let lease = t.seated(&phone, 1);
     let bob = t.bob.clone();
     // The node came back with its switch off.
     t.node.editions = 0b111;
     relink(&mut t, &lease);
-    t.revoke(&phone);
+    t.close(&phone);
     assert_eq!(t.heard(), []);
     assert_eq!(t.run(30, &[&lease, &bob]), []);
     t.bob_plays_on(&[(&lease, 6, false)]);
@@ -1012,14 +975,10 @@ fn transcript(on: bool, announcing: bool) -> (Vec<String>, String) {
     rig.hub.sweep().unwrap();
     let uid = u64::try_from(game).unwrap();
     send(&mut conn, ControlFrame::GameClosed { game_uid: uid });
-    let holder = DeviceHolder {
-        account_key: "alice".into(),
-        principal: DevicePrincipal::Linked {
-            user_hash: USER,
-            entitlements: 5,
-        },
-        device_key: [PHONE; 32],
-        device_ref: [1; 8],
+    let holder = Player {
+        account: "alice".into(),
+        identity: identity_ref(&USER),
+        key: [PHONE; 32],
     };
     let take = device_take(&rig.lease(1), &holder);
     send(&mut conn, ControlFrame::SeatTakeDevice(take));
@@ -1047,29 +1006,6 @@ fn classic_job(args: &[&str]) -> Result<ClassicCmd, String> {
 fn every_command() -> Vec<ClassicCmd> {
     let account = || "alice".to_owned();
     vec![
-        ClassicCmd::InviteCreate {
-            issuer: "Nóra".into(),
-            days: 90,
-            note: Some("a \"friend\"".into()),
-            account: Some(account()),
-        },
-        ClassicCmd::InviteCreate {
-            issuer: "n".into(),
-            days: 1,
-            note: None,
-            account: None,
-        },
-        ClassicCmd::InviteList,
-        ClassicCmd::InviteRevoke { id: 7 },
-        ClassicCmd::DeviceList { account: None },
-        ClassicCmd::DeviceList {
-            account: Some(account()),
-        },
-        ClassicCmd::DeviceRevoke {
-            account: account(),
-            device: [0xA5; 8],
-        },
-        ClassicCmd::ConfirmRestore,
         ClassicCmd::AccountClose { account: account() },
         ClassicCmd::AccountUnbind { account: account() },
         ClassicCmd::Status,
@@ -1078,37 +1014,9 @@ fn every_command() -> Vec<ClassicCmd> {
 
 #[test]
 fn the_commands_for_1_14d_players_parse_and_bad_ones_are_refused() {
-    for group in ["invite", "device", "classic"] {
-        assert!(cli::is_admin(Some(&group.into())), "{group}");
-    }
+    assert!(cli::is_admin(Some(&"classic".into())));
     let every: Vec<_> = [
-        &[
-            "invite",
-            "create",
-            "--issuer",
-            " Nóra ",
-            "--days",
-            "90",
-            "--note",
-            "a \"friend\"",
-            "--account",
-            " Alice ",
-        ][..],
-        &["invite", "create", "--issuer", "n", "--days", "1"],
-        &["invite", "list"],
-        &["invite", "revoke", "--id", "7"],
-        &["device", "list"],
-        &["device", "list", "--account", "alice"],
-        &[
-            "device",
-            "revoke",
-            "--account",
-            "alice",
-            "--ref",
-            "A5a5a5a5a5a5a5a5",
-        ],
-        &["device", "confirm-restore"],
-        &["account", "close", "--account", "alice"],
+        &["account", "close", "--account", " Alice "][..],
         &["classic", "status"],
     ]
     .into_iter()
@@ -1118,50 +1026,36 @@ fn the_commands_for_1_14d_players_parse_and_bad_ones_are_refused() {
     // `account unbind` keeps the form it always had; a running gateway gets it as this one.
     expected.retain(|cmd| !matches!(cmd, ClassicCmd::AccountUnbind { .. }));
     assert_eq!(every, expected);
-    let ClassicCmd::InviteCreate { days, .. } =
-        classic_job(&["invite", "create", "--issuer", "n"]).unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(days, 7);
     for bad in [
-        &["invite", "create"][..],
-        &["invite", "create", "--issuer", " "],
-        &["invite", "create", "--issuer", "a\nb"],
-        &["invite", "create", "--issuer", "n", "--days", "0"],
-        &["invite", "create", "--issuer", "n", "--days", "91"],
-        &["invite", "create", "--issuer", "n", "--account", "a b"],
-        &["invite", "revoke"],
-        &["invite", "revoke", "--id", "x"],
-        &["device", "revoke", "--account", "alice"],
-        &["device", "revoke", "--account", "alice", "--ref", "a5a5"],
-        &[
-            "device",
-            "revoke",
-            "--account",
-            "alice",
-            "--ref",
-            "zzzzzzzzzzzzzzzz",
-        ],
-        &["device", "confirm-restore", "--account", "alice"],
-        &["account", "close"],
+        &["account", "close"][..],
+        &["account", "close", "--account", "a b"],
         &["classic", "on"],
+        &["invite", "create", "--issuer", "n"],
+        &["device", "list"],
     ] {
         assert!(classic_job(bad).is_err(), "{bad:?}");
+    }
+    for gone in ["invite", "device"] {
+        assert!(!cli::is_admin(Some(&gone.into())), "{gone}");
     }
 }
 
 #[test]
-fn the_flags_need_link_mode_and_the_settings_do_nothing_without_the_switch() {
+fn the_flags_of_the_invited_version_are_gone() {
+    for flag in ["--classic-invited-edition3", "--classic-owner-proof-days"] {
+        let mut value = || Ok("1".into());
+        let known = cli::LinkArgs::default().flag(flag, &mut value).unwrap();
+        assert!(!known, "{flag}");
+    }
+}
+
+#[test]
+fn the_flags_need_link_mode_and_the_setting_does_nothing_without_the_switch() {
     assert!(parse_link(&["--classic-seats"], true).is_err());
-    // The settings alone are no reason to refuse a start: taking out one flag turns all of it off.
-    let settings = [
-        "--classic-invited-edition3",
-        "off",
-        "--classic-owner-proof-days",
-        "365",
-    ];
-    assert!(parse_link(&settings, true).unwrap().is_none());
+    assert!(parse_link(&["--realm-proof-bans", "bans"], true).is_err());
+    // The setting alone is no reason to refuse a start: taking out one flag turns all of it off.
+    let off = ["--classic-edition3", "off"];
+    assert!(parse_link(&off, true).unwrap().is_none());
     #[cfg(feature = "quic")]
     {
         let base = [
@@ -1174,30 +1068,29 @@ fn the_flags_need_link_mode_and_the_settings_do_nothing_without_the_switch() {
             "--manifest-sha256",
             MANIFEST,
         ];
-        let classic = |more: &[&str]| {
+        let serve = |more: &[&str]| {
             let args = [&base, more].concat();
-            parse_link(&args, true).map(|serve| serve.unwrap().classic)
+            parse_link(&args, true).map(|serve| serve.unwrap())
         };
+        let classic = |more: &[&str]| serve(more).map(|serve| serve.classic);
         assert_eq!(classic(&[]).unwrap(), None);
-        assert_eq!(classic(&settings).unwrap(), None);
-        let default = classic(&["--classic-seats"]).unwrap().unwrap();
-        assert!(default.invited_edition3);
-        assert_eq!(default.owner_proof_max_age.as_secs(), 30 * 86_400);
-        let strict = classic(&[&["--classic-seats"][..], &settings].concat());
-        let strict = strict.unwrap().unwrap();
-        assert!(!strict.invited_edition3);
-        assert_eq!(strict.owner_proof_max_age.as_secs(), 365 * 86_400);
+        assert_eq!(classic(&off).unwrap(), None);
+        let policy = |more: &[&str]| classic(more).unwrap().unwrap();
+        assert!(policy(&["--classic-seats"]).edition3);
+        assert!(policy(&["--classic-seats", "--classic-edition3", "on"]).edition3);
+        assert!(!policy(&["--classic-seats", "--classic-edition3", "off"]).edition3);
+        assert_eq!(serve(&[]).unwrap().realm_proof_bans, None);
+        assert_eq!(
+            serve(&["--realm-proof-bans", "bans"])
+                .unwrap()
+                .realm_proof_bans,
+            Some("bans".into())
+        );
         for bad in [
             &["--classic-seats", "--classic-seats"][..],
-            &["--classic-invited-edition3", "yes"],
-            &["--classic-owner-proof-days", "0"],
-            &["--classic-owner-proof-days", "366"],
-            &[
-                "--classic-owner-proof-days",
-                "1",
-                "--classic-owner-proof-days",
-                "2",
-            ],
+            &["--classic-edition3", "yes"],
+            &["--classic-edition3", "on", "--classic-edition3", "on"],
+            &["--realm-proof-bans"],
         ] {
             assert!(classic(bad).is_err(), "{bad:?}");
         }
@@ -1208,75 +1101,26 @@ fn run(rig: &Rig, cmd: &ClassicCmd) -> Result<String, String> {
     rig.link(|l| cmd.run(l)).unwrap().map(|done| done.message)
 }
 
-fn create_invite(account: Option<&str>) -> ClassicCmd {
-    ClassicCmd::InviteCreate {
-        issuer: "operator".into(),
-        days: 7,
-        note: None,
-        account: account.map(str::to_owned),
-    }
-}
-
-/// The code as the player types it, out of what the terminal showed.
-fn shown_code(said: &str) -> d2_bnet::device_auth::InviteCode {
-    said.lines().nth(1).unwrap().parse().unwrap()
-}
-
 #[test]
-fn an_invite_code_is_shown_once_and_only_to_the_terminal() {
-    let rig = Rig::new();
-    let done = rig.link(|l| create_invite(None).run(l)).unwrap().unwrap();
-    let code = shown_code(&done.message);
-    let text = code.text();
-    let log = done.log.unwrap();
-    assert!(log.contains("invite 1 created"), "{log}");
-    for said in [log, run(&rig, &ClassicCmd::InviteList).unwrap(), rig.dump()] {
-        assert!(!said.contains(&text) && !said.contains(&text.replace('-', "")));
-    }
-    // It is the code that a redemption looks for.
-    let invite = &rig.link(|l| l.invites()).unwrap()[0];
+fn closing_an_account_says_what_it_reached() {
+    let mut t = Table::new();
+    let guest = player(&t.rig, "frodo", PHONE);
+    t.seated(&guest, 1);
+    let close = |account: &str| {
+        let account = account.to_owned();
+        run(&t.rig, &ClassicCmd::AccountClose { account })
+    };
     assert_eq!(
-        invite.code_hash,
-        crate::native::link_pg::tx::classic::invite_code_hash(&code.0)
+        close("nobody").unwrap_err(),
+        "nothing was changed: there is no account nobody"
     );
-    let other = run(&rig, &create_invite(None)).unwrap();
-    assert_ne!(shown_code(&other).text(), text);
-    assert!(run(&rig, &create_invite(Some("nobody"))).is_err());
-}
-
-#[test]
-fn the_device_list_shows_every_live_device_by_its_ref_and_never_a_key() {
-    let rig = Rig::new();
-    let phone = linked(&rig, "alice", PHONE, 5);
-    let guest = invited(&rig, "frodo", 0xD2);
-    let lost = invited(&rig, "sam", 0xD3);
-    let revoke = ClassicCmd::DeviceRevoke {
-        account: "sam".into(),
-        device: lost.device_ref,
-    };
-    assert!(run(&rig, &revoke).unwrap().contains("revoked"));
-    let list = |account: Option<&str>| {
-        let account = account.map(str::to_owned);
-        run(&rig, &ClassicCmd::DeviceList { account }).unwrap()
-    };
-    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
-    let all = list(None);
-    let rows: BTreeSet<_> = all.lines().collect();
-    assert_eq!(rows.len(), 2, "{all}");
-    for (holder, kind) in [(&phone, "linked"), (&guest, "invited")] {
-        let start = format!(
-            "{}\t{}\t{kind}\t",
-            hex(&holder.device_ref),
-            holder.account_key
-        );
-        assert!(rows.iter().any(|row| row.starts_with(&start)), "{all}");
-        assert!(!all.contains(&hex(&holder.device_key)));
-    }
-    assert!(all.contains("2023-11-14T22:13:20Z"), "{all}");
-    assert_eq!(list(Some("alice")).lines().count(), 1);
-    // One account shows its revoked devices too.
-    assert!(list(Some("sam")).contains("revoked"));
-    assert_eq!(list(Some("nobody")), "no devices");
+    let said = close("frodo").unwrap();
+    assert!(said.contains("1 1.14d seat(s) told to end"), "{said}");
+    assert!(!said.contains("D2R"), "{said}");
+    register(&t.rig, "bob");
+    let said = close("bob").unwrap();
+    assert!(said.contains("0 1.14d seat(s) told to end"), "{said}");
+    assert!(said.contains("1 D2R seat(s) play on"), "{said}");
 }
 
 #[test]
@@ -1284,9 +1128,9 @@ fn the_status_says_when_an_older_gateway_may_take_over() {
     let mut t = Table::new();
     let status = |t: &Table| run(&t.rig, &ClassicCmd::Status).unwrap();
     assert!(status(&t).contains("an older gateway may take over"));
-    let phone = invited(&t.rig, "frodo", PHONE);
+    let phone = player(&t.rig, "frodo", PHONE);
     t.seated(&phone, 1);
-    t.revoke(&phone);
+    t.close(&phone);
     let said = status(&t);
     assert!(
         said.contains("live 1.14d seats: 1 (1 told to end)"),
@@ -1310,15 +1154,8 @@ mod live {
             assert_eq!(decode(&encode(&cmd)), Some(cmd));
         }
         for bad in [
-            r#"{"cmd":"invite-create","days":7}"#,
-            r#"{"cmd":"invite-create","issuer":"a","days":0}"#,
-            r#"{"cmd":"invite-create","issuer":"a","days":91}"#,
-            r#"{"cmd":"invite-create","issuer":"a","days":7,"account":"A b"}"#,
-            r#"{"cmd":"invite-create","issuer":"a","days":7,"note":5}"#,
-            r#"{"cmd":"invite-revoke","id":"1"}"#,
-            r#"{"cmd":"device-list","account":7}"#,
-            r#"{"cmd":"device-revoke","account":"alice","ref":"a5"}"#,
-            r#"{"cmd":"device-revoke","ref":"a5a5a5a5a5a5a5a5"}"#,
+            r#"{"cmd":"invite-list"}"#,
+            r#"{"cmd":"account-close","account":"A b"}"#,
             r#"{"cmd":"account-close"}"#,
             r#"{"cmd":"account-unbind"}"#,
         ] {
@@ -1341,10 +1178,10 @@ mod live {
     }
 
     #[test]
-    fn a_live_revocation_reaches_the_node_and_an_unbinding_leaves_the_seat_alone() {
+    fn a_live_closing_reaches_the_node_and_an_unbinding_leaves_the_seat_alone() {
         let mut t = Table::new();
-        let guest = invited(&t.rig, "frodo", PHONE);
-        let phone = linked(&t.rig, "alice", 0xD2, 5);
+        let guest = player(&t.rig, "frodo", PHONE);
+        let phone = owner(&t.rig, "alice", 0xD2);
         let guests = t.seated(&guest, 1);
         let owners = t.seated(&phone, 2);
         with_socket(&t.rig, |ask| {
@@ -1353,62 +1190,58 @@ mod live {
             });
             assert!(said.unwrap().contains("account alice unbound"));
             assert_eq!(t.heard(), [], "a seat that is being played plays on");
-            let revoke = |device| ClassicCmd::DeviceRevoke {
-                account: "frodo".into(),
-                device,
+            let close = |account: &str| {
+                ask(ClassicCmd::AccountClose {
+                    account: account.into(),
+                })
             };
-            assert!(ask(revoke([0; 8])).unwrap_err().contains("has no device"));
-            let said = ask(revoke(guest.device_ref)).unwrap();
-            assert!(said.contains("1 seat(s) told to end"), "{said}");
-            let end = seat_end(&guests, SeatEndReason::DeviceRevoked);
+            assert!(close("nobody").unwrap_err().contains("no account"));
+            let said = close("frodo").unwrap();
+            assert!(said.contains("1 1.14d seat(s) told to end"), "{said}");
+            let end = seat_end(&guests, SeatEndReason::AccountClosed);
             assert_eq!(t.heard(), [end]);
             let said = ask(ClassicCmd::Status).unwrap();
             assert!(said.contains("--classic-seats is on, 1 of 1"), "{said}");
-            let said = ask(create_invite(None)).unwrap();
-            shown_code(&said);
         });
+        assert_eq!(
+            kv(&t.rig, "realmd:gateway:account:frodo").as_deref(),
+            Some(CLOSED_MARKER)
+        );
         assert_eq!(t.rig.lease(owners.lease_id).state, LeaseState::Active);
         t.bob_plays_on(&[]);
     }
 
     #[test]
-    fn a_live_revocation_reaches_the_node_also_without_the_switch() {
+    fn a_live_closing_reaches_the_node_also_without_the_switch() {
         let rig = Rig::new();
         let (node, conn) = up_classic(&rig, "node-a", 3, 0x11, 1);
         let game = open_game(&rig, &node, 1);
-        let phone = invited(&rig, "frodo", PHONE);
-        let identity = phone.principal.identity_ref();
-        let seat = by_device(&phone);
-        let offer = classic_offer(&rig, &node, game, ("frodo", "Iris"), identity, &seat, 1);
+        let phone = player(&rig, "frodo", PHONE);
+        let offer = classic_offer(&rig, &node, game, &phone, "Iris", 1);
         conn.inbox.drain();
         with_socket(&rig, |ask| {
-            let said = ask(ClassicCmd::DeviceRevoke {
+            let said = ask(ClassicCmd::AccountClose {
                 account: "frodo".into(),
-                device: phone.device_ref,
             });
             assert!(said.is_ok(), "{said:?}");
         });
         // The offer is over, so no sweep will ever speak of it.
         assert_eq!(rig.lease(offer.lease_id).state, LeaseState::Released);
-        let end = seat_end(&offer, SeatEndReason::DeviceRevoked);
+        let end = seat_end(&offer, SeatEndReason::AccountClosed);
         assert_eq!(frames(conn.inbox.drain()), [end]);
     }
 
     #[test]
-    fn a_gateway_without_the_switch_makes_no_invite_and_unbinds_nobody_while_it_runs() {
+    fn a_gateway_without_the_switch_unbinds_nobody_while_it_runs() {
         let rig = Rig::new();
-        linked(&rig, "alice", PHONE, 5);
+        owner(&rig, "alice", PHONE);
         with_socket(&rig, |ask| {
             let before = rig.dump();
-            for cmd in [
-                create_invite(None),
-                ClassicCmd::AccountUnbind {
-                    account: "alice".into(),
-                },
-            ] {
-                let said = ask(cmd).unwrap_err();
-                assert!(said.contains("nothing was changed"), "{said}");
-            }
+            let said = ask(ClassicCmd::AccountUnbind {
+                account: "alice".into(),
+            });
+            let said = said.unwrap_err();
+            assert!(said.contains("nothing was changed"), "{said}");
             assert_eq!(rig.dump(), before);
             let said = ask(ClassicCmd::Status).unwrap();
             assert!(said.contains("--classic-seats is off"), "{said}");

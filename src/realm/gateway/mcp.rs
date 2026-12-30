@@ -20,7 +20,7 @@ use super::{
     limits::{Limits, Origin},
     lock_games, roster,
 };
-use crate::{native::link_pg::tx::classic::DevicePrincipal, realm::store::Store};
+use crate::realm::store::Store;
 #[cfg(feature = "quic")]
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -269,30 +269,21 @@ impl<'a> Session<'a> {
         who: &bncs::Principal,
     ) -> io::Result<bool> {
         match who {
-            bncs::Principal::Unverified
-            | bncs::Principal::Owner(_)
-            | bncs::Principal::ClassicOwner { .. } => {
+            bncs::Principal::Unverified | bncs::Principal::Owner(_) => {
                 Self::account_rotw_allowed(profile, rotw_enabled, store, account)
             }
-            bncs::Principal::Device(device) => Ok(rotw_enabled
-                && match device.holder.principal {
-                    // What the owner's last proof showed, as in the ticket. An account without a record says nothing.
-                    DevicePrincipal::Linked { entitlements, .. } => {
-                        entitlements & ROTW_DLC_ENTITLEMENT != 0
-                    }
-                    DevicePrincipal::Invited { .. } => lock_games(games)?
-                        .classic_policy()
-                        .is_some_and(|policy| policy.invited_edition3),
-                }),
+            bncs::Principal::Classic(_) => Ok(rotw_enabled
+                && lock_games(games)?
+                    .classic_policy()
+                    .is_some_and(|policy| policy.edition3)),
         }
     }
 
-    /// Whether the device sign-in of the open lobby was ended from outside.
+    /// Whether the sign-in of the open lobby was ended from outside.
     pub(super) fn ended(&self) -> bool {
         self.lobby
             .as_ref()
-            .and_then(|lobby| lobby.principal.gate())
-            .is_some_and(|gate| gate.is_closed())
+            .is_some_and(|lobby| lobby.principal.ended())
     }
 
     /// The verified Battle.net identity of the open lobby, if any.
@@ -364,7 +355,7 @@ impl<'a> Session<'a> {
         };
         let profile = self.profile;
         let rotw_enabled = self.rotw_enabled;
-        // Whoever ends a device's sign-in waits for this change. A game waits for its node, so it asks the gate itself.
+        // Whoever ends a sign-in waits for this change. A game waits for its node, so it asks the gate itself.
         let _change = match seat.principal.gate() {
             Some(gate) if !asks_node(&message) => Some(gate.enter().ok_or_else(signed_out)?),
             Some(_) | None => None,

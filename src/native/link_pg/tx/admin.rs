@@ -531,7 +531,7 @@ pub(crate) enum BindOutcome {
     /// With what it ended: binding a barred account bars the identity too, and revokes the node that runs under it.
     Bound(Revoked),
     AlreadyBound,
-    /// The account is bound to another Battle.net identity, or is an invited one: refuse the logon.
+    /// The account is bound to another Battle.net identity: refuse the logon.
     BoundToAnother,
 }
 
@@ -561,7 +561,6 @@ pub(crate) fn t_bind(
     match s.binding(account_key)? {
         Some(b) if b.user_hash == user_hash => Ok(BindOutcome::AlreadyBound),
         Some(_) => Ok(BindOutcome::BoundToAnother),
-        None if s.invited_account(account_key)?.is_some() => Ok(BindOutcome::BoundToAnother),
         None => {
             let mut nodes = Vec::new();
             if named_block(s, account_key)?.is_some() {
@@ -919,13 +918,6 @@ pub(crate) fn apply_op(
         }
         JournalOp::AccountUnbind { account_key } => {
             s.delete_binding(account_key)?;
-            // Their keys are dead. The next owner must not see them, nor have them count against the limit.
-            for mut device in s.devices_of(account_key)? {
-                if device.revoked_at.is_none() {
-                    device.revoked_at = Some(now);
-                    s.update_device(&device)?;
-                }
-            }
         }
         JournalOp::DevMenuGrant { account_key, note } => {
             let granted_at = s

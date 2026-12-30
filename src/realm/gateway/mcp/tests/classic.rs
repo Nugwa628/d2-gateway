@@ -12,14 +12,14 @@ use d2_transport::{ConnId, TransportPolicy};
 
 use super::*;
 use crate::{
-    native::{Namespace, link_pg::tx::classic::DeviceHolder},
+    native::Namespace,
     realm::{
         gateway::{
-            bncs::{ClassicPolicy, DeviceSession, Principal, VerifiedIdentity},
+            bncs::{ClassicPolicy, ClassicSession, Principal, VerifiedIdentity},
             roster::native34_tests::{factory, fixture_encoder, inspect, native},
         },
         link::testkit::{
-            Rig, Sim, USER, image_as, invited, linked, lock, seed_character_as, up_classic,
+            Player, Rig, Sim, USER, image_as, lock, owner, player, seed_character_as, up_classic,
         },
     },
 };
@@ -67,19 +67,13 @@ fn identity() -> VerifiedIdentity {
     }
 }
 
-fn device(holder: DeviceHolder) -> Principal {
-    Principal::Device(DeviceSession {
-        holder,
+fn classic(player: Player) -> Principal {
+    Principal::Classic(ClassicSession {
+        session_key: player.key,
         channels: SEAT_CHANNELS_KNOWN,
+        identity_ref: player.identity,
         gate: Arc::default(),
     })
-}
-
-fn owner_files() -> Principal {
-    Principal::ClassicOwner {
-        owner: identity().into(),
-        channels: SEAT_CHANNELS_KNOWN,
-    }
 }
 
 impl Peer {
@@ -146,7 +140,7 @@ fn create_game() -> mc::CreateGame {
 #[test]
 fn a_1_14d_player_sees_a_warlock_in_the_list_and_can_do_nothing_with_it() {
     let rig = Rig::classic();
-    let phone = device(linked(&rig, "alice", 0xD1, 5));
+    let phone = classic(owner(&rig, "alice", 0xD1));
     let (mut peer, _service) = realm(&rig);
     let pc = Principal::Owner(identity().into());
     peer.plays_as("alice", &pc);
@@ -154,8 +148,9 @@ fn a_1_14d_player_sees_a_warlock_in_the_list_and_can_do_nothing_with_it() {
     assert_eq!(peer.makes(IRIS, 1, 0), result::OK);
     let heroes = peer.heroes("alice");
     assert_eq!(heroes.len(), 2);
-    for who in [owner_files(), phone] {
-        peer.plays_as("alice", &who);
+    {
+        let who = &phone;
+        peer.plays_as("alice", who);
         for flags in [0, roster::FLAG_ROTW] {
             assert_eq!(peer.makes("Second", 7, flags), result::CHAR_INVALID_NAME);
         }
@@ -174,7 +169,7 @@ fn a_1_14d_player_sees_a_warlock_in_the_list_and_can_do_nothing_with_it() {
     // A hero that was picked before is looked at again when a game starts.
     peer.plays_as("alice", &pc);
     assert_eq!(peer.picks(LOCK), result::OK);
-    peer.session.lobby.as_mut().unwrap().principal = owner_files();
+    peer.session.lobby.as_mut().unwrap().principal = phone;
     assert!(matches!(
         peer.one(create_game()),
         Server::CreateGame(reply) if reply.result == result::LOGON_FAILED
@@ -184,30 +179,27 @@ fn a_1_14d_player_sees_a_warlock_in_the_list_and_can_do_nothing_with_it() {
 }
 
 #[test]
-fn edition_3_needs_a_proof_the_owners_last_proof_or_the_operators_word() {
-    let policy = |invited_edition3| ClassicPolicy {
-        invited_edition3,
+fn edition_3_is_open_to_a_1_14d_player_by_the_operators_word_alone() {
+    let policy = |edition3| ClassicPolicy {
+        edition3,
         ..ClassicPolicy::default()
     };
-    let on = Some(policy(true));
     let (dlc, none) = (5, 1);
     type Who = fn(&Rig) -> Principal;
-    let guest: Who = |rig| device(invited(rig, "frodo", 0xD1));
-    let phone: Who = |rig| device(linked(rig, "alice", 0xD1, 5));
-    let phone_without: Who = |rig| device(linked(rig, "alice", 0xD1, 1));
+    let guest: Who = |rig| classic(player(rig, "frodo", 0xD1));
+    let phone: Who = |rig| classic(owner(rig, "alice", 0xD1));
+    let pc: Who = |_| Principal::Owner(identity().into());
     // Who, the terms, what the account's record says, and whether edition 3 is open.
     for (n, (who, policy, stored, open)) in [
-        (guest, on, None, true),
+        (guest, Some(policy(true)), None, true),
         (guest, Some(policy(false)), None, false),
         (guest, None, None, false),
-        // Nothing stored, or something else stored: the owner's last proof counts.
-        (phone, on, None, true),
-        (phone, on, Some(none), true),
-        (phone_without, on, None, false),
-        (phone_without, on, Some(dlc), false),
-        (|_| owner_files(), on, None, true),
-        (|_| owner_files(), on, Some(none), false),
-        (|_| Principal::Owner(identity().into()), on, None, true),
+        // What the D2R client of the account proved changes nothing.
+        (phone, Some(policy(true)), Some(none), true),
+        (phone, Some(policy(false)), Some(dlc), false),
+        // Nor do the terms change anything for a D2R client.
+        (pc, Some(policy(false)), Some(dlc), true),
+        (pc, Some(policy(true)), Some(none), false),
     ]
     .into_iter()
     .enumerate()
@@ -217,16 +209,12 @@ fn edition_3_needs_a_proof_the_owners_last_proof_or_the_operators_word() {
             Some(policy) => rig.switched_on(policy),
             None => rig,
         };
+        let account = if n < 3 { "frodo" } else { "alice" };
         let who = who(&rig);
         let (mut peer, _service) = realm(&rig);
         if let Some(mask) = stored {
-            peer.store.set_account_entitlements("alice", mask).unwrap();
+            peer.store.set_account_entitlements(account, mask).unwrap();
         }
-        let account = if matches!(&who, Principal::Device(d) if d.holder.account_key == "frodo") {
-            "frodo"
-        } else {
-            "alice"
-        };
         peer.plays_as(account, &who);
         let expected = if open {
             result::OK
@@ -243,30 +231,40 @@ fn edition_3_needs_a_proof_the_owners_last_proof_or_the_operators_word() {
 }
 
 #[test]
-fn a_phone_without_the_dlc_plays_no_edition_3_hero_that_is_there_already() {
-    let rig = Rig::classic();
-    let (_node, mut conn) = up_classic(&rig, "node-a", 3, 0x11, 1);
-    let key = rig.rotate_key();
-    conn.send(ControlFrame::KeysAck { active_key_id: key });
-    let _sim = Sim::start(conn);
-    let with = device(linked(&rig, "alice", 0xD1, 5));
-    let without = device(linked(&rig, "alice", 0xD2, 1));
-    let (mut peer, _service) = realm(&rig);
-    peer.plays_as("alice", &with);
-    assert_eq!(peer.makes(IRIS, 1, roster::FLAG_ROTW), result::OK);
-    let image = image_as(IRIS.as_bytes(), 1, game_version::WARLOCK, 0);
-    seed_character_as(&rig, "alice", IRIS, "e3:sc", image);
-    // The same request from both phones, first to make the game and then to join it.
-    for (phone, expected) in [(&without, result::LOGON_FAILED), (&with, result::OK)] {
-        peer.plays_as("alice", phone);
+fn with_edition_3_off_a_1_14d_player_plays_no_edition_3_hero_that_is_there_already() {
+    for (edition3, expected) in [(true, result::OK), (false, result::LOGON_FAILED)] {
+        let rig = Rig::new().switched_on(ClassicPolicy {
+            edition3,
+            ..ClassicPolicy::default()
+        });
+        let (_node, mut conn) = up_classic(&rig, "node-a", 3, 0x11, 1);
+        let key = rig.rotate_key();
+        conn.send(ControlFrame::KeysAck { active_key_id: key });
+        let _sim = Sim::start(conn);
+        let phone = classic(owner(&rig, "alice", 0xD1));
+        let (mut peer, _service) = realm(&rig);
+        // Made on D2R, which also makes the game.
+        peer.store.set_account_entitlements("alice", 5).unwrap();
+        peer.plays_as("alice", &Principal::Owner(identity().into()));
+        assert_eq!(peer.makes(IRIS, 1, roster::FLAG_ROTW), result::OK);
+        let image = image_as(IRIS.as_bytes(), 1, game_version::WARLOCK, 0);
+        seed_character_as(&rig, "alice", IRIS, "e3:sc", image);
         assert_eq!(peer.picks(IRIS), result::OK);
-        let Server::CreateGame(reply) = peer.one(create_game()) else {
-            panic!("a CreateGame answer")
+        let game = |peer: &mut Peer, name: &str| {
+            let request = mc::CreateGame {
+                game_name: name.into(),
+                ..create_game()
+            };
+            let Server::CreateGame(reply) = peer.one(request) else {
+                panic!("a CreateGame answer")
+            };
+            reply.result
         };
-        assert_eq!(reply.result, expected);
-    }
-    for (phone, expected) in [(&without, result::LOGON_FAILED), (&with, result::OK)] {
-        peer.plays_as("alice", phone);
+        assert_eq!(game(&mut peer, "Arena"), result::OK);
+        peer.plays_as("alice", &phone);
+        assert_eq!(peer.picks(IRIS), result::OK);
+        assert_eq!(game(&mut peer, "Second"), expected);
+        peer.plays_as("alice", &phone);
         assert_eq!(peer.picks(IRIS), result::OK);
         let join = mc::JoinGame {
             request_id: 63,
@@ -284,7 +282,7 @@ fn a_phone_without_the_dlc_plays_no_edition_3_hero_that_is_there_already() {
 #[test]
 fn an_ended_sign_in_changes_no_hero_and_starts_no_game() {
     let rig = Rig::classic();
-    let guest = device(invited(&rig, "frodo", 0xD1));
+    let guest = classic(player(&rig, "frodo", 0xD1));
     let (mut peer, _service) = realm(&rig);
     peer.plays_as("frodo", &guest);
     assert_eq!(peer.makes(IRIS, 1, 0), result::OK);
@@ -322,8 +320,7 @@ fn an_ended_sign_in_changes_no_hero_and_starts_no_game() {
 #[test]
 fn whoever_ends_a_sign_in_waits_for_the_change_under_way() {
     let rig = Rig::classic();
-    let holder = invited(&rig, "frodo", 0xD1);
-    let guest = device(holder);
+    let guest = classic(player(&rig, "frodo", 0xD1));
     let gate = guest.gate().unwrap().clone();
     let (mut peer, _service) = realm(&rig);
     peer.plays_as("frodo", &guest);
@@ -362,13 +359,13 @@ fn whoever_ends_a_sign_in_waits_for_the_change_under_way() {
 }
 
 #[test]
-fn an_invited_player_makes_and_joins_a_linked_game_with_a_1_14d_ticket() {
+fn a_player_with_a_name_and_a_password_makes_and_joins_a_linked_game_with_a_1_14d_ticket() {
     let rig = Rig::classic();
     let (_node, mut conn) = up_classic(&rig, "node-a", 3, 0x11, 1);
     let key = rig.rotate_key();
     conn.send(ControlFrame::KeysAck { active_key_id: key });
     let sim = Sim::start(conn);
-    let guest = device(invited(&rig, "frodo", 0xD1));
+    let guest = classic(player(&rig, "frodo", 0xD1));
     let (mut peer, _service) = realm(&rig);
     peer.plays_as("frodo", &guest);
     assert_eq!(peer.makes(IRIS, 1, 0), result::OK);

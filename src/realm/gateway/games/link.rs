@@ -44,9 +44,8 @@ use crate::{
         link_pg::{
             model::{self, GameState, Lease},
             tx::{
-                classic::{DeviceHolder, DevicePrincipal},
                 games::{ReserveOutcome, ReserveReq, SnapshotEntry},
-                lease::{ClassicSeat, GrantOutcome, GrantReq, Unavailable},
+                lease::{GrantOutcome, GrantReq, Unavailable},
             },
         },
         sha256::sha256,
@@ -439,25 +438,12 @@ impl Meta {
     }
 }
 
-/// Whether `who` may play on `node`: a 1.14d client needs one that takes its seats, an invited player one of the operator.
-fn fits(node: &OnlineNode, who: &Principal) -> Decision<()> {
-    if who.classic() && !node.classic_seats {
-        return Err(DOWN);
-    }
-    let invited = match who {
-        Principal::Unverified | Principal::Owner(_) | Principal::ClassicOwner { .. } => false,
-        Principal::Device(device) => match device.holder.principal {
-            DevicePrincipal::Linked { .. } => false,
-            DevicePrincipal::Invited { .. } => true,
-        },
-    };
-    if invited && node.tier != ms::REGION_TIER_OFFICIAL {
-        return Err(result::LOGON_FAILED);
-    }
-    Ok(())
+/// A 1.14d client plays only on a node that takes its seats.
+fn fits(node: &OnlineNode, who: &Principal) -> bool {
+    !who.classic() || node.classic_seats
 }
 
-/// Asked under the lobby lock: a device whose sign-in was ended starts nothing and is handed nothing.
+/// Asked under the lobby lock: a sign-in that was ended starts nothing and is handed nothing.
 fn signed_in(gate: Option<&Arc<SessionGate>>) -> Decision<()> {
     if gate.is_some_and(|gate| gate.is_closed()) {
         return Err(result::LOGON_FAILED);
@@ -923,7 +909,7 @@ impl Games {
         let eligible = hub
             .online_nodes()
             .into_iter()
-            .filter(|node| node.acked_key_ids.contains(&key_id) && fits(node, who).is_ok())
+            .filter(|node| node.acked_key_ids.contains(&key_id) && fits(node, who))
             .filter(|node| {
                 usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
                     .is_some()
@@ -1123,7 +1109,9 @@ impl Games {
         if !node.acked_key_ids.contains(&key_id) {
             return Err(DOWN);
         }
-        fits(&node, &seat.principal)?;
+        if !fits(&node, &seat.principal) {
+            return Err(DOWN);
+        }
         let mut candidates =
             usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
                 .ok_or(DOWN)?;
@@ -1314,7 +1302,7 @@ struct CreatePlan {
     description: String,
     request_id: u16,
     nodes: Vec<OnlineNode>,
-    /// The sign-in of the device that asked.
+    /// The sign-in that asked.
     gate: Option<Arc<SessionGate>>,
     reserve: ReserveReq,
 }
@@ -1417,8 +1405,9 @@ pub(in crate::realm::gateway) struct Seat {
 enum Sitter {
     /// The verified Battle.net identity of this very connection.
     Native { identity_ref: [u8; 16] },
+    /// The session key that the 1.14d client bound to this connection.
     Classic {
-        seat: ClassicSeat,
+        session_key: [u8; 32],
         identity_ref: [u8; 16],
         capabilities: SeatCapabilities,
     },
@@ -1426,34 +1415,21 @@ enum Sitter {
 
 impl Sitter {
     fn of(who: &Principal, policy: Option<ClassicPolicy>) -> Decision<Self> {
-        let policy = || policy.ok_or(result::LOGON_FAILED);
         Ok(match who {
             Principal::Unverified => return Err(result::LOGON_FAILED),
             Principal::Owner(owner) => Self::Native {
                 identity_ref: identity_ref_from_user_hash(&owner.identity.user_hash),
             },
-            Principal::ClassicOwner { owner, channels } => Self::Classic {
-                seat: ClassicSeat::RealmProof,
-                identity_ref: identity_ref_from_user_hash(&owner.identity.user_hash),
-                capabilities: SeatCapabilities::classic(policy()?.channels & channels),
-            },
-            Principal::Device(device) => {
-                let policy = policy()?;
-                let mut capabilities = SeatCapabilities::classic(policy.channels & device.channels);
-                match device.holder.principal {
-                    DevicePrincipal::Linked { .. } => {}
-                    DevicePrincipal::Invited { .. } => {
-                        if policy.invited_edition3 {
-                            capabilities.flags |= SEAT_CAP_EDITION3_WITHOUT_DLC;
-                        }
-                    }
+            Principal::Classic(classic) => {
+                let policy = policy.ok_or(result::LOGON_FAILED)?;
+                let mut capabilities =
+                    SeatCapabilities::classic(policy.channels & classic.channels);
+                if policy.edition3 {
+                    capabilities.flags |= SEAT_CAP_EDITION3_WITHOUT_DLC;
                 }
                 Self::Classic {
-                    seat: ClassicSeat::Device {
-                        key: device.holder.device_key,
-                        proof_max_age: policy.owner_proof_max_age,
-                    },
-                    identity_ref: device.holder.principal.identity_ref(),
+                    session_key: classic.session_key,
+                    identity_ref: classic.identity_ref,
                     capabilities,
                 }
             }
@@ -1464,40 +1440,6 @@ impl Sitter {
         match self {
             Self::Native { identity_ref } | Self::Classic { identity_ref, .. } => *identity_ref,
         }
-    }
-
-    /// The signed limits of the seat; `None` is a native seat. `holder` is what the store said about the device as it
-    /// granted the lease.
-    fn grant(&self, holder: Option<DeviceHolder>) -> Decision<Option<SeatGrant>> {
-        let Self::Classic {
-            seat, capabilities, ..
-        } = self
-        else {
-            return Ok(None);
-        };
-        let (principal, proof, entitlements) = match (seat, holder) {
-            (ClassicSeat::RealmProof, None) => {
-                (d2_tickets::Principal::Owner, SeatProofKind::RealmProof, 0)
-            }
-            (ClassicSeat::Device { key, .. }, Some(holder)) if holder.device_key == *key => {
-                let proof = SeatProofKind::DeviceKey(*key);
-                match holder.principal {
-                    DevicePrincipal::Linked { entitlements, .. } => {
-                        (d2_tickets::Principal::Owner, proof, entitlements)
-                    }
-                    DevicePrincipal::Invited { .. } => {
-                        (d2_tickets::Principal::InvitedClassic, proof, 0)
-                    }
-                }
-            }
-            _ => return Err(DOWN),
-        };
-        Ok(Some(SeatGrant {
-            principal,
-            proof,
-            capabilities: *capabilities,
-            entitlements,
-        }))
     }
 }
 
@@ -1518,7 +1460,7 @@ struct JoinPlan {
     node: OnlineNode,
     candidates: Vec<SocketAddr>,
     sitter: Sitter,
-    /// The sign-in of the device that asked.
+    /// The sign-in that asked.
     gate: Option<Arc<SessionGate>>,
     punch_peer: Option<SocketAddr>,
 }
@@ -1589,13 +1531,9 @@ impl JoinPlan {
             identity_ref,
         };
         let granted = hub.link().with(|l| match &self.sitter {
-            Sitter::Native { .. } => l.grant(&request).map(|granted| (granted, None)),
-            Sitter::Classic { seat, .. } => l.grant_classic(&request, seat),
+            Sitter::Native { .. } => l.grant(&request),
+            Sitter::Classic { session_key, .. } => l.grant_classic(&request, session_key),
         });
-        let (granted, holder) = match granted {
-            Ok((granted, holder)) => (Ok(granted), holder),
-            Err(error) => (Err(error), None),
-        };
         let (lease, load, superseded, dev_menu) = match granted {
             Ok(GrantOutcome::Granted {
                 lease,
@@ -1610,7 +1548,7 @@ impl JoinPlan {
             Ok(GrantOutcome::Unavailable(Unavailable::Request)) => {
                 return Err(MintFail::pre_grant(result::CHAR_NOT_FOUND));
             }
-            Ok(GrantOutcome::Unavailable(Unavailable::Device(_))) => {
+            Ok(GrantOutcome::Unavailable(Unavailable::Account)) => {
                 return Err(MintFail::pre_grant(result::LOGON_FAILED));
             }
             Ok(GrantOutcome::Unavailable(Unavailable::Node | Unavailable::Key)) | Err(_) => {
@@ -1620,15 +1558,22 @@ impl JoinPlan {
         let (lease_id, lease_epoch) = (uid(lease.lease_id), uid(lease.lease_epoch));
         let expires_at = lease.expires_at;
         let ticket_nonce_hash = sha256(&nonce);
-        let signed = self.sitter.grant(holder).and_then(|grant| {
-            let limits = match grant {
-                None => Limits::Native {
-                    dev_menu: dev_menu || hub.dev_menu_listed(&hero.account),
-                },
-                Some(grant) => Limits::Classic(grant),
-            };
-            self.offer_and_sign(hero, &node, &lease, &load, nonce, limits)
-        });
+        let limits = match &self.sitter {
+            Sitter::Native { .. } => Limits::Native {
+                dev_menu: dev_menu || hub.dev_menu_listed(&hero.account),
+            },
+            Sitter::Classic {
+                session_key,
+                capabilities,
+                ..
+            } => Limits::Classic(SeatGrant {
+                principal: d2_tickets::Principal::Classic,
+                proof: SeatProofKind::SessionKey(*session_key),
+                capabilities: *capabilities,
+                entitlements: 0,
+            }),
+        };
+        let signed = self.offer_and_sign(hero, &node, &lease, &load, nonce, limits);
         match signed {
             Ok(ticket) => Ok(Offered {
                 ticket,

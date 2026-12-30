@@ -3,26 +3,21 @@
 //! Who a lobby connection is, from the sign-in to the game ticket, and the gate that ends its sessions.
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use super::VerifiedIdentity;
-use crate::native::link_pg::tx::classic::{DeviceHolder, DevicePrincipal};
-
-const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// What the operator allows 1.14d clients (`--classic-seats`). A gateway without it is off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClassicPolicy {
-    /// Invited players may sit in edition 3 games although nobody proved the DLC. Never as class 7.
-    pub invited_edition3: bool,
-    /// How old the owner's last `0xE6` proof may be for a linked device.
-    pub owner_proof_max_age: Duration,
+    /// They may sit in edition 3 games although nobody proved the DLC. Never as class 7.
+    pub edition3: bool,
     /// Mod channels a 1.14d seat may get, as `d2_tickets::SEAT_CHANNELS` bits.
     pub channels: u32,
 }
@@ -30,8 +25,7 @@ pub(crate) struct ClassicPolicy {
 impl Default for ClassicPolicy {
     fn default() -> Self {
         Self {
-            invited_edition3: true,
-            owner_proof_max_age: 30 * DAY,
+            edition3: true,
             channels: d2_tickets::SEAT_CHANNELS_KNOWN,
         }
     }
@@ -99,12 +93,58 @@ impl SessionGate {
     }
 }
 
-/// A sign-in with a device key.
+/// The gates of the running sign-ins by account, for whoever closes or unbinds one. Clones share them.
+#[derive(Clone, Default)]
+pub(crate) struct SignIns(Arc<Mutex<HashMap<String, Vec<Weak<SessionGate>>>>>);
+
+impl SignIns {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<Weak<SessionGate>>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A gate that `end` finds. Open it before asking the store about the account, so that no later change is missed.
+    pub(super) fn open(&self, account: &str) -> Arc<SessionGate> {
+        let gate = Arc::<SessionGate>::default();
+        let mut gates = self.lock();
+        gates.retain(|_, gates| {
+            gates.retain(|gate| gate.strong_count() != 0);
+            !gates.is_empty()
+        });
+        gates
+            .entry(account.to_owned())
+            .or_default()
+            .push(Arc::downgrade(&gate));
+        gate
+    }
+
+    /// Ends every session of the account and waits for their changes. Never call it with games or tickets locked.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn end(&self, account: &str) {
+        let gates: Vec<_> = self
+            .lock()
+            .get(account)
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for gate in &gates {
+            gate.close();
+        }
+        for gate in &gates {
+            gate.settle();
+        }
+    }
+}
+
+/// A 1.14d sign-in with a name and a password, on a connection that proved its session key.
 #[derive(Clone)]
-pub(in crate::realm::gateway) struct DeviceSession {
-    pub holder: DeviceHolder,
+pub(in crate::realm::gateway) struct ClassicSession {
+    pub session_key: [u8; 32],
     /// What the client announced, cut down to the policy.
     pub channels: u32,
+    pub identity_ref: [u8; 16],
     pub gate: Arc<SessionGate>,
 }
 
@@ -112,17 +152,7 @@ pub(in crate::realm::gateway) struct DeviceSession {
 #[derive(Clone)]
 pub(in crate::realm::gateway) struct OwnerSession {
     pub identity: VerifiedIdentity,
-    /// Closed when the account is unbound. Only a gateway with `--classic-seats` has one.
-    pub gate: Option<Arc<SessionGate>>,
-}
-
-impl From<VerifiedIdentity> for OwnerSession {
-    fn from(identity: VerifiedIdentity) -> Self {
-        Self {
-            identity,
-            gate: None,
-        }
-    }
+    pub gate: Arc<SessionGate>,
 }
 
 /// Who signed in. Match it without a wildcard, so that a new kind of player is decided everywhere.
@@ -133,19 +163,16 @@ pub(in crate::realm::gateway) enum Principal {
     Unverified,
     /// A D2R client whose `0xE6` proof was good on this connection.
     Owner(OwnerSession),
-    /// A 1.14d client whose `0xE6` proof was good on this connection.
-    ClassicOwner { owner: OwnerSession, channels: u32 },
-    /// A linked device of an owner or a device of an invited player. Always a 1.14d client.
-    Device(DeviceSession),
+    /// A 1.14d client: no class 7, no node of its own, no dev menu, and only seats with signed limits.
+    Classic(ClassicSession),
 }
 
 impl Principal {
-    /// The Battle.net identity proved on this very connection. A device has none, whoever it belongs to.
-    #[cfg(test)]
+    /// The Battle.net identity proved on this very connection, which alone may enrol a community node.
     pub(in crate::realm::gateway) fn verified(&self) -> Option<&VerifiedIdentity> {
         match self {
-            Self::Owner(owner) | Self::ClassicOwner { owner, .. } => Some(&owner.identity),
-            Self::Unverified | Self::Device(_) => None,
+            Self::Owner(owner) => Some(&owner.identity),
+            Self::Unverified | Self::Classic(_) => None,
         }
     }
 
@@ -153,63 +180,58 @@ impl Principal {
     pub(in crate::realm::gateway) fn proven(&self) -> bool {
         match self {
             Self::Unverified => false,
-            Self::Owner(_) | Self::ClassicOwner { .. } | Self::Device(_) => true,
+            Self::Owner(_) | Self::Classic(_) => true,
         }
     }
 
-    /// A 1.14d client: no class 7, no node of its own, no dev menu, and only seats with signed limits.
     pub(in crate::realm::gateway) fn classic(&self) -> bool {
         match self {
             Self::Unverified | Self::Owner(_) => false,
-            Self::ClassicOwner { .. } | Self::Device(_) => true,
-        }
-    }
-
-    /// The identity that may enrol a community node.
-    pub(in crate::realm::gateway) fn host(&self) -> Option<&VerifiedIdentity> {
-        match self {
-            Self::Owner(owner) => Some(&owner.identity),
-            Self::Unverified | Self::ClassicOwner { .. } | Self::Device(_) => None,
+            Self::Classic(_) => true,
         }
     }
 
     pub(in crate::realm::gateway) fn gate(&self) -> Option<&Arc<SessionGate>> {
         match self {
-            Self::Device(device) => Some(&device.gate),
-            Self::Owner(owner) | Self::ClassicOwner { owner, .. } => owner.gate.as_ref(),
+            Self::Owner(owner) => Some(&owner.gate),
+            Self::Classic(classic) => Some(&classic.gate),
             Self::Unverified => None,
+        }
+    }
+
+    /// Whether the sign-in was ended from outside.
+    pub(in crate::realm::gateway) fn ended(&self) -> bool {
+        self.gate().is_some_and(|gate| gate.is_closed())
+    }
+}
+
+#[cfg(test)]
+impl From<VerifiedIdentity> for OwnerSession {
+    fn from(identity: VerifiedIdentity) -> Self {
+        Self {
+            identity,
+            gate: Arc::default(),
         }
     }
 }
 
+#[cfg(test)]
 impl From<Option<VerifiedIdentity>> for Principal {
     fn from(identity: Option<VerifiedIdentity>) -> Self {
         identity.map_or(Self::Unverified, |identity| Self::Owner(identity.into()))
     }
 }
 
-/// Names a device by its ref. Never prints a hash, a key or a principal id.
+/// Never prints a hash or a key.
 impl fmt::Debug for Principal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unverified => f.write_str("Unverified"),
             Self::Owner(owner) => f.debug_tuple("Owner").field(&owner.identity).finish(),
-            Self::ClassicOwner { owner, channels } => f
-                .debug_struct("ClassicOwner")
-                .field("identity", &owner.identity)
-                .field("channels", channels)
-                .finish(),
-            Self::Device(device) => {
-                let kind = match device.holder.principal {
-                    DevicePrincipal::Linked { .. } => "linked",
-                    DevicePrincipal::Invited { .. } => "invited",
-                };
-                write!(f, "Device({kind} ")?;
-                for byte in device.holder.device_ref {
-                    write!(f, "{byte:02x}")?;
-                }
-                f.write_str(")")
-            }
+            Self::Classic(classic) => f
+                .debug_struct("Classic")
+                .field("channels", &classic.channels)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -217,63 +239,47 @@ impl fmt::Debug for Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, thread};
-
-    fn identity() -> VerifiedIdentity {
-        VerifiedIdentity {
-            user_hash: [0xA5; 32],
-            entitlements: 5,
-        }
-    }
-
-    fn device(principal: DevicePrincipal) -> Principal {
-        Principal::Device(DeviceSession {
-            holder: DeviceHolder {
-                account_key: "guest".into(),
-                principal,
-                device_key: [0xA5; 32],
-                device_ref: [0x1B; 8],
-            },
-            channels: 1,
-            gate: Arc::default(),
-        })
-    }
+    use std::{sync::mpsc, thread, time::Duration};
 
     #[test]
-    fn only_a_d2r_owner_may_host_and_only_a_proof_on_the_connection_is_an_identity() {
-        let classic = Principal::ClassicOwner {
-            owner: identity().into(),
-            channels: 1,
-        };
-        let linked = device(DevicePrincipal::Linked {
+    fn a_1_14d_client_is_proven_but_has_no_identity_to_host_with() {
+        let owner = Principal::from(Some(VerifiedIdentity {
             user_hash: [0xA5; 32],
             entitlements: 5,
+        }));
+        let classic = Principal::Classic(ClassicSession {
+            session_key: d2_tickets::SessionKey::from_seed(&[0xA5; 32]).public(),
+            channels: 1,
+            identity_ref: [0xA5; 16],
+            gate: Arc::default(),
         });
-        let invited = device(DevicePrincipal::Invited {
-            principal_id: [0xA5; 16],
-        });
-        // proven, classic, identity of this connection, may host, has a gate
+        // proven, classic, has an identity, has a gate
         let facts = |p: &Principal| {
             [
                 p.proven(),
                 p.classic(),
                 p.verified().is_some(),
-                p.host().is_some(),
                 p.gate().is_some(),
             ]
         };
-        assert_eq!(facts(&Principal::Unverified), [false; 5]);
-        assert_eq!(
-            facts(&Some(identity()).into()),
-            [true, false, true, true, false]
-        );
-        assert_eq!(facts(&classic), [true, true, true, false, false]);
-        assert_eq!(facts(&linked), [true, true, false, false, true]);
-        assert_eq!(facts(&invited), [true, true, false, false, true]);
-        for principal in [classic, linked, invited] {
-            let text = format!("{principal:?} {principal:#?}").to_lowercase();
-            assert!(!text.contains("a5") && !text.contains("165"), "{text}");
-        }
+        assert_eq!(facts(&Principal::Unverified), [false; 4]);
+        assert_eq!(facts(&owner), [true, false, true, true]);
+        assert_eq!(facts(&classic), [true, true, false, true]);
+        let text = format!("{classic:?} {classic:#?}").to_lowercase();
+        assert!(!text.contains("a5") && !text.contains("165"), "{text}");
+    }
+
+    #[test]
+    fn ending_an_account_closes_every_sign_in_of_it_and_no_other() {
+        let sign_ins = SignIns::default();
+        let [first, second, other] =
+            ["alice", "alice", "bob"].map(|account| sign_ins.clone().open(account));
+        sign_ins.end("alice");
+        assert!(first.is_closed() && second.is_closed() && !other.is_closed());
+        assert!(!sign_ins.open("alice").is_closed(), "a later sign-in");
+        drop((first, second, other));
+        let _last = sign_ins.open("carol");
+        assert_eq!(sign_ins.lock().len(), 1, "gates of the past are forgotten");
     }
 
     #[test]

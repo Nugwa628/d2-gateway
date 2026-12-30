@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
 use super::{
+    bans::Bans,
     clock::{AuthClock, CeilingFile, Clock, StartupHold},
     journal::{Intent, Journal, JournalOp, Mirror, MirrorPolicy, Resolution, ceiling_after},
     model::*,
     store::LinkStore,
-    tx::{Ctx, Intents, Policy, admin::apply_op, classic, end_lease, hello},
+    tx::{Ctx, Intents, Policy, admin::apply_op, end_lease, hello},
 };
 
 /// A transaction boundary: commit when the body succeeds, roll back otherwise.
@@ -23,6 +24,8 @@ pub(crate) struct Settings {
     pub mirror: Box<dyn Mirror>,
     pub clock: Box<dyn Clock>,
     pub policy: Policy,
+    /// `--realm-proof-bans`.
+    pub bans: Bans,
     /// `--restore-recovery --restore-generation <g>`.
     pub restore_generation: Option<i64>,
 }
@@ -38,6 +41,7 @@ pub(crate) enum Fault {
 
 pub(crate) struct Hub {
     pub(crate) policy: Policy,
+    bans: Bans,
     auth: AuthClock,
     hold: StartupHold,
     startup_auth_end: Ts,
@@ -80,6 +84,11 @@ impl Intents for HubIntents<'_> {
 const ATTEMPTS: usize = 3;
 
 impl Hub {
+    #[cfg(test)]
+    pub(crate) fn ban(&mut self, user_hash: &[u8; 32]) {
+        self.bans.insert(user_hash);
+    }
+
     pub(crate) fn auth_now(&mut self) -> io::Result<Ts> {
         self.auth.now()
     }
@@ -126,6 +135,7 @@ impl Hub {
             let result = {
                 let Self {
                     policy,
+                    bans,
                     auth,
                     hold,
                     startup_auth_end,
@@ -147,6 +157,7 @@ impl Hub {
                     let mut ctx = Ctx {
                         now,
                         policy,
+                        bans,
                         startup_active: hold.active(auth.mono()),
                         startup_auth_end: *startup_auth_end,
                         live_sessions: &*live_sessions,
@@ -231,6 +242,7 @@ impl Hub {
             mirror,
             clock,
             mut policy,
+            bans,
             restore_generation,
         } = settings;
         fs::create_dir_all(&dir)?;
@@ -303,6 +315,7 @@ impl Hub {
         let startup_auth_end = anchor.anchor.plus(policy.grace());
         let mut hub = Self {
             policy,
+            bans,
             auth,
             hold,
             startup_auth_end,
@@ -380,7 +393,7 @@ impl Hub {
                 game.ended_at = Some(ctx.now);
                 s.put_game(&game, false)?;
             }
-            classic::restore_classic(s, ctx.now)
+            Ok(())
         })
     }
 }

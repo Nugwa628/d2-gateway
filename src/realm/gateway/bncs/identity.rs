@@ -246,6 +246,7 @@ pub(in crate::realm::gateway) mod fake {
                 clock: Box::new(ManualClock::new(Ts(1_700_000_000_000_000))),
                 policy: Policy::REMOTE,
                 restore_generation: None,
+                bans: Default::default(),
             },
         )
         .unwrap();

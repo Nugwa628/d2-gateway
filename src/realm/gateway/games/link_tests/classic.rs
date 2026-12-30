@@ -10,20 +10,17 @@ use d2_tickets::{
 };
 
 use super::*;
-use crate::{
-    native::link_pg::tx::classic::DeviceHolder,
-    realm::{
-        gateway::bncs::{ClassicPolicy, DeviceSession, SessionGate},
-        link::{
-            HubConfig,
-            testkit::{invited, linked, up_classic},
-        },
+use crate::realm::{
+    gateway::bncs::{ClassicPolicy, ClassicSession, SessionGate},
+    link::{
+        HubConfig,
+        testkit::{Player, owner, player, up_classic},
     },
 };
 
 const PHONE: u8 = 0xD1;
 
-/// Several nodes behind one lobby, and heroes for alice (an owner) and frodo (invited).
+/// Several nodes behind one lobby, and heroes for alice (who has a Battle.net identity) and frodo.
 struct Realm {
     rig: Rig,
     games: Arc<Mutex<Games>>,
@@ -137,11 +134,15 @@ fn join_in(games: &Mutex<Games>, who: &Principal, name: &str) -> Joined {
 
 fn hero_of(who: &Principal) -> Selected {
     match who {
-        Principal::Device(device) if device.holder.account_key == "frodo" => Selected {
-            account: "frodo".into(),
-            name: "Sting".into(),
-            ..hero()
-        },
+        Principal::Classic(classic)
+            if classic.identity_ref == d2_tickets::identity_ref_from_classic("frodo") =>
+        {
+            Selected {
+                account: "frodo".into(),
+                name: "Sting".into(),
+                ..hero()
+            }
+        }
         _ => hero(),
     }
 }
@@ -150,29 +151,28 @@ fn pc() -> Principal {
     Principal::Owner(identity().into())
 }
 
-fn owner_files(channels: u32) -> Principal {
-    Principal::ClassicOwner {
-        owner: identity().into(),
+fn session(player: &Player, channels: u32) -> Principal {
+    Principal::Classic(ClassicSession {
+        session_key: player.key,
         channels,
-    }
-}
-
-fn session(holder: DeviceHolder, channels: u32) -> Principal {
-    Principal::Device(DeviceSession {
-        holder,
-        channels,
+        identity_ref: player.identity,
         gate: Arc::default(),
     })
 }
 
+/// A 1.14d client on the account of a D2R player.
 fn phone(rig: &Rig) -> Principal {
-    session(linked(rig, "alice", PHONE, 5), SEAT_CHANNELS_KNOWN)
+    session(&owner(rig, "alice", PHONE), SEAT_CHANNELS_KNOWN)
 }
 
+/// A 1.14d client with a name and a password alone.
 fn guest(rig: &Rig) -> Principal {
-    let holder = invited(rig, "frodo", PHONE + 1);
+    guest_with(rig, SEAT_CHANNELS_KNOWN)
+}
+
+fn guest_with(rig: &Rig, channels: u32) -> Principal {
     seed_character(rig, "frodo", "Sting");
-    session(holder, SEAT_CHANNELS_KNOWN)
+    session(&player(rig, "frodo", PHONE + 1), channels)
 }
 
 fn gate(who: &Principal) -> Arc<SessionGate> {
@@ -180,10 +180,10 @@ fn gate(who: &Principal) -> Arc<SessionGate> {
 }
 
 fn key_of(who: &Principal) -> [u8; 32] {
-    let Principal::Device(device) = who else {
-        panic!("a device")
+    let Principal::Classic(classic) = who else {
+        panic!("a 1.14d client")
     };
-    device.holder.device_key
+    classic.session_key
 }
 
 // ---- the ticket ------------------------------------------------------------------------------------------------------
@@ -204,28 +204,12 @@ fn a_1_14d_player_gets_a_ticket_with_the_very_limits_the_node_was_offered() {
     };
     let without_dlc = SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC;
     type Who = fn(&Rig) -> Principal;
-    let cases: [(Who, Holder, u32, u32, u32); 4] = [
-        (
-            |_| owner_files(0b1110),
-            Holder::Owner,
-            SEAT_CAP_CLASSIC_114D,
-            0b0110,
-            0,
-        ),
-        (phone, Holder::Owner, SEAT_CAP_CLASSIC_114D, 0b0111, 5),
-        (guest, Holder::InvitedClassic, without_dlc, 0b0111, 0),
-        (
-            |rig| match guest(rig) {
-                Principal::Device(device) => session(device.holder, 0b1010),
-                _ => unreachable!(),
-            },
-            Holder::InvitedClassic,
-            without_dlc,
-            0b0010,
-            0,
-        ),
+    let cases: [(Who, u32); 3] = [
+        (phone, 0b0111),
+        (guest, 0b0111),
+        (|rig| guest_with(rig, 0b1010), 0b0010),
     ];
-    for (who, holder, flags, channels, entitlements) in cases {
+    for (who, channels) in cases {
         let r = Realm::new(dev_menu_rig().switched_on(policy), &[true]);
         r.rig.link(|l| l.dev_menu_grant("alice", None)).unwrap();
         r.rig.link(|l| l.bind("alice", USER)).unwrap();
@@ -237,12 +221,12 @@ fn a_1_14d_player_gets_a_ticket_with_the_very_limits_the_node_was_offered() {
         assert_eq!(bytes.len(), SEAT_TICKET_LEN);
         let ticket = r.verified(&joined, 0);
         let grant = ticket.grant().expect("a v2 ticket");
-        let key = who.gate().map(|_| key_of(&who));
-        let proof = key.map_or(SeatProofKind::RealmProof, SeatProofKind::DeviceKey);
-        assert_eq!((grant.principal, grant.proof), (holder, proof));
-        assert_eq!(grant.capabilities.flags, flags, "{who:?}");
+        let key = key_of(&who);
+        let proof = SeatProofKind::SessionKey(key);
+        assert_eq!((grant.principal, grant.proof), (Holder::Classic, proof));
+        assert_eq!(grant.capabilities.flags, without_dlc, "{who:?}");
         assert_eq!(grant.capabilities.mod_channels, channels, "{who:?}");
-        assert_eq!(grant.entitlements, entitlements);
+        assert_eq!(grant.entitlements, 0);
         let body = ticket.body();
         assert!(!body.dev_menu, "{who:?}");
         // The node was offered the very same limits, and nothing in today's form.
@@ -256,7 +240,7 @@ fn a_1_14d_player_gets_a_ticket_with_the_very_limits_the_node_was_offered() {
         let lease = r.rig.lease(i64::try_from(body.lease_id).unwrap());
         assert!(lease.classic);
         assert_eq!(lease.identity_ref, body.identity_ref.to_vec());
-        assert_eq!(lease.device_key, key.map(|key| key.to_vec()));
+        assert_eq!(lease.device_key, Some(key.to_vec()));
     }
 }
 
@@ -274,9 +258,9 @@ fn a_d2r_player_beside_them_keeps_the_native_form() {
 }
 
 #[test]
-fn an_operator_can_keep_invited_players_out_of_edition_3() {
+fn an_operator_can_keep_1_14d_players_out_of_edition_3() {
     let policy = ClassicPolicy {
-        invited_edition3: false,
+        edition3: false,
         ..ClassicPolicy::default()
     };
     let r = Realm::new(Rig::new().switched_on(policy), &[true]);
@@ -309,7 +293,7 @@ fn a_failed_1_14d_join_never_falls_back_to_the_native_form() {
 #[test]
 fn a_1_14d_player_is_refused_on_a_node_that_is_not_ready_before_anything_is_reserved() {
     let r = Realm::new(Rig::classic(), &[false]);
-    let everybody = [owner_files(1), phone(&r.rig), guest(&r.rig)];
+    let everybody = [phone(&r.rig), guest(&r.rig)];
     // D2R players play there as ever.
     assert_eq!(r.create(&pc(), "Arena"), result::OK);
     for who in &everybody {
@@ -336,18 +320,12 @@ fn a_new_game_of_a_1_14d_player_goes_only_to_a_node_that_takes_the_seat() {
 }
 
 #[test]
-fn an_invited_player_never_plays_on_a_community_node_and_a_linked_phone_may() {
+fn a_1_14d_player_plays_on_a_community_node_that_takes_the_seats() {
     let r = Realm::new(Rig::classic(), &[]);
     let key = r.rig.hub.active_signing_key().unwrap();
     let (phone, guest) = (phone(&r.rig), guest(&r.rig));
     let at = vec!["203.0.113.9:4000".parse().unwrap()];
     let (mut node, conn) = up_community(&r.rig, 9, "Host", 0x44, "eu-fi", "Host", 8, at, None, key);
-    drop(conn);
-    node = node.announcing();
-    let (mut conn, _) = node.connect(&r.rig);
-    conn.send(ControlFrame::KeysAck { active_key_id: key });
-    let sim = Sim::start(conn);
-    assert!(r.rig.hub.online_node(&node.id).unwrap().classic_seats);
     let pref = CreatePreference {
         preferred_region: Some(node.id.clone()),
         allow_community: true,
@@ -360,21 +338,26 @@ fn an_invited_player_never_plays_on_a_community_node_and_a_linked_phone_may() {
             .unwrap()
             .result
     };
-    assert_eq!(create(&guest, "Guests"), DOWN);
-    assert_eq!(lock(&sim.seen).creates.len(), 0);
-    assert_eq!(create(&phone, "Arena"), result::OK);
-    let refused = r.join(&guest, "Arena");
-    assert_eq!(refused.reply.result, result::LOGON_FAILED);
-    assert!(refused.endpoint.is_none());
-    r.untouched();
-    assert!(lock(&sim.seen).classic_offers.is_empty());
-    assert_eq!(r.join(&phone, "Arena").reply.result, result::OK);
+    // Its operator did not switch the seats on.
+    assert_eq!(create(&guest, "Early"), DOWN);
+    drop(conn);
+    node = node.announcing();
+    let (mut conn, _) = node.connect(&r.rig);
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let sim = Sim::start(conn);
+    assert!(r.rig.hub.online_node(&node.id).unwrap().classic_seats);
+    assert_eq!(create(&guest, "Arena"), result::OK);
+    for who in [&guest, &phone] {
+        assert_eq!(r.join(who, "Arena").reply.result, result::OK, "{who:?}");
+    }
+    let seen = lock(&sim.seen);
+    assert_eq!((seen.creates.len(), seen.classic_offers.len()), (1, 2));
 }
 
 #[test]
-fn a_hub_without_the_switch_seats_no_device_whatever_the_node_announced() {
+fn a_hub_without_the_switch_seats_no_1_14d_player_whatever_the_node_announced() {
     let r = Realm::new(Rig::new(), &[true]);
-    let everybody = [owner_files(1), phone(&r.rig), guest(&r.rig)];
+    let everybody = [phone(&r.rig), guest(&r.rig)];
     assert_eq!(r.create(&pc(), "Arena"), result::OK);
     for who in &everybody {
         assert_eq!(r.create(who, "Second"), DOWN, "{who:?}");
@@ -493,38 +476,24 @@ fn a_game_whose_maker_was_signed_out_meanwhile_is_not_theirs() {
     assert!(!lock(&r.games).account_busy("frodo").unwrap());
 }
 
+/// The gate is still open in each case: the grant asks the store.
 #[test]
-fn a_device_that_was_revoked_gets_no_seat_even_before_its_session_is_closed() {
-    let r = Realm::one();
-    let guest = guest(&r.rig);
-    assert_eq!(r.create(&guest, "Arena"), result::OK);
-    let Principal::Device(device) = &guest else {
-        unreachable!()
+fn a_player_whose_account_changed_after_the_sign_in_gets_no_seat() {
+    type Change = fn(&Rig);
+    let closed: Change = |rig| drop(rig.link(|l| l.account_close("alice")).unwrap().unwrap());
+    let banned: Change = |rig| rig.link(|l| l.hub.ban(&USER));
+    let unbound: Change = |rig| {
+        rig.link(|l| l.unbind("alice")).unwrap();
     };
-    let holder = &device.holder;
-    r.rig
-        .link(|l| l.device_revoke(&holder.account_key, &holder.device_ref))
-        .unwrap()
-        .unwrap();
-    // The gate is still open: the grant asks the store.
-    assert!(!gate(&guest).is_closed());
-    let refused = r.join(&guest, "Arena");
-    assert_eq!(refused.reply.result, result::LOGON_FAILED);
-    assert!(refused.endpoint.is_none());
-    r.untouched();
-}
-
-#[test]
-fn a_linked_phone_whose_owner_proved_nothing_for_too_long_gets_no_seat() {
-    let policy = ClassicPolicy {
-        owner_proof_max_age: Duration::from_secs(60),
-        ..ClassicPolicy::default()
-    };
-    let r = Realm::new(Rig::new().switched_on(policy), &[true]);
-    let phone = phone(&r.rig);
-    r.rig.secs(61);
-    assert_eq!(r.create(&phone, "Arena"), result::OK);
-    let refused = r.join(&phone, "Arena");
-    assert_eq!(refused.reply.result, result::LOGON_FAILED);
-    r.untouched();
+    for (what, change) in [("closed", closed), ("banned", banned), ("unbound", unbound)] {
+        let r = Realm::one();
+        let phone = phone(&r.rig);
+        assert_eq!(r.create(&phone, "Arena"), result::OK);
+        change(&r.rig);
+        assert!(!gate(&phone).is_closed());
+        let refused = r.join(&phone, "Arena");
+        assert_eq!(refused.reply.result, result::LOGON_FAILED, "{what}");
+        assert!(refused.endpoint.is_none());
+        r.untouched();
+    }
 }

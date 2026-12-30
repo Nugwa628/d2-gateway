@@ -94,31 +94,6 @@ pub(crate) trait LinkStore {
     fn put_hosting_block(&mut self, block: &HostingBlock) -> TxResult<()>;
     fn delete_hosting_block(&mut self, subject: &HostTarget) -> TxResult<()>;
 
-    /// After a database restore no device may sign in until the operator confirmed the list.
-    fn restore_hold(&mut self) -> TxResult<bool>;
-    fn set_restore_hold(&mut self, hold: bool) -> TxResult<()>;
-    /// `invite_id` of the argument is ignored; the stored id is returned.
-    fn insert_invite(&mut self, invite: &Invite) -> TxResult<i64>;
-    /// Changes the redemption and the revocation, nothing else.
-    fn update_invite(&mut self, invite: &Invite) -> TxResult<()>;
-    fn invite(&mut self, invite_id: i64) -> TxResult<Option<Invite>>;
-    fn invite_by_hash(&mut self, code_hash: &[u8; 32]) -> TxResult<Option<Invite>>;
-    /// Ordered by `invite_id`.
-    fn invites(&mut self) -> TxResult<Vec<Invite>>;
-    fn invited_account(&mut self, account_key: &str) -> TxResult<Option<InvitedAccount>>;
-    fn put_invited_account(&mut self, account: &InvitedAccount) -> TxResult<()>;
-    fn device(&mut self, device_key: &DeviceKey) -> TxResult<Option<Device>>;
-    /// Every device the account ever had, ordered by `linked_at`, then key.
-    fn devices_of(&mut self, account_key: &str) -> TxResult<Vec<Device>>;
-    /// Every device that is not revoked, ordered by account.
-    fn live_devices(&mut self) -> TxResult<Vec<Device>>;
-    /// `false` when the key or the ref exists already.
-    fn insert_device(&mut self, device: &Device) -> TxResult<bool>;
-    /// Changes `last_used_at` and `revoked_at`, nothing else.
-    fn update_device(&mut self, device: &Device) -> TxResult<()>;
-    fn owner_proof(&mut self, account_key: &str) -> TxResult<Option<OwnerProof>>;
-    fn put_owner_proof(&mut self, proof: &OwnerProof) -> TxResult<()>;
-
     fn ticket_keys(&mut self) -> TxResult<Vec<TicketKey>>;
     fn put_ticket_key(&mut self, key: &TicketKey) -> TxResult<()>;
     /// Has the node acknowledged holding this ticket key since its current boot began?

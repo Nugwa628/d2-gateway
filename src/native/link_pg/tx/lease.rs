@@ -1,10 +1,8 @@
 //! Seat lifecycle: T-GRANT, T-CANCEL-OFFER, T-CLAIM, T-TAKE, T-ABORT, T-RENEW and T-ENT.
 
-use std::time::Duration;
-
 use super::{
     Ctx, Local, Session, all_distinct, attached_after, attachment_ok,
-    classic::{ClassicRefusal, DeviceHolder, DevicePrincipal, valid_device},
+    classic::{account_closed, classic_identity},
     end_lease,
     hello::released_by_final,
     identity_ref, p_session,
@@ -61,20 +59,8 @@ pub(crate) enum Unavailable {
     Request,
     /// The signing key is not the active one, or the node has not acknowledged it.
     Key,
-    /// The device may not play now.
-    Device(ClassicRefusal),
-}
-
-/// A seat of a 1.14d client, and how it will prove itself to the node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ClassicSeat {
-    /// The owner's own `0xED` proof.
-    RealmProof,
-    Device {
-        key: DeviceKey,
-        /// The oldest owner proof a linked device may live on.
-        proof_max_age: Duration,
-    },
+    /// The account is closed, banned or no longer the player who signed in.
+    Account,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,45 +105,28 @@ pub(crate) fn t_grant(
     ctx: &mut Ctx<'_>,
     req: &GrantReq,
 ) -> TxResult<GrantOutcome> {
-    t_grant_seat(s, ctx, req, None, None)
+    t_grant_seat(s, ctx, req, None)
 }
 
-/// T-GRANT for a 1.14d client. The holder is who the device key was at this moment; `None` for a realm proof.
+/// T-GRANT for a 1.14d client, whose seat `session_key` proves to the node.
 pub(crate) fn t_grant_classic(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     req: &GrantReq,
-    seat: &ClassicSeat,
-) -> TxResult<(GrantOutcome, Option<DeviceHolder>)> {
-    let refused = |why| Ok((GrantOutcome::Unavailable(why), None));
-    let holder = match seat {
-        ClassicSeat::RealmProof if s.invited_account(&req.account)?.is_some() => {
-            return refused(Unavailable::Request);
-        }
-        ClassicSeat::RealmProof => None,
-        ClassicSeat::Device { key, proof_max_age } => {
-            match valid_device(s, ctx.now, key, *proof_max_age)? {
-                Err(why) => return refused(Unavailable::Device(why)),
-                Ok(holder)
-                    if holder.account_key != req.account
-                        || holder.principal.identity_ref() != req.identity_ref =>
-                {
-                    return refused(Unavailable::Request);
-                }
-                Ok(holder) => Some(holder),
-            }
-        }
-    };
-    let outcome = t_grant_seat(s, ctx, req, Some(seat), holder.as_ref())?;
-    Ok((outcome, holder))
+    session_key: &[u8; 32],
+) -> TxResult<GrantOutcome> {
+    // The account may have got or lost its Battle.net identity since the sign-in.
+    if classic_identity(s, &req.account)? != req.identity_ref {
+        return Ok(GrantOutcome::Unavailable(Unavailable::Account));
+    }
+    t_grant_seat(s, ctx, req, Some(session_key))
 }
 
 fn t_grant_seat(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     req: &GrantReq,
-    classic: Option<&ClassicSeat>,
-    holder: Option<&DeviceHolder>,
+    session_key: Option<&[u8; 32]>,
 ) -> TxResult<GrantOutcome> {
     let now = ctx.now;
     if !account_key_ok(&req.account)
@@ -167,6 +136,9 @@ fn t_grant_seat(
         || req.identity_ref == ZERO_ID
     {
         return Ok(GrantOutcome::Unavailable(Unavailable::Request));
+    }
+    if ctx.bans.contains(&req.identity_ref) || account_closed(s, &req.account)? {
+        return Ok(GrantOutcome::Unavailable(Unavailable::Account));
     }
     // P_GRANT (§5.4): a live session, a game open on its current boot, an acknowledged active key.
     let Some(node) = s.node(&req.node_id)? else {
@@ -180,12 +152,6 @@ fn t_grant_seat(
     let Some(boot) = boot.filter(|_| live_session) else {
         return Ok(GrantOutcome::Unavailable(Unavailable::Node));
     };
-    // An invited player only sits on a node of the operator.
-    if node.tier != 1
-        && holder.is_some_and(|h| matches!(h.principal, DevicePrincipal::Invited { .. }))
-    {
-        return Ok(GrantOutcome::Unavailable(Unavailable::Node));
-    }
     match s.game(req.game_uid)? {
         Some(game)
             if game.node_id == node.node_id
@@ -281,8 +247,8 @@ fn t_grant_seat(
         created_at: now,
         ended_at: None,
         end_reason: None,
-        classic: classic.is_some(),
-        device_key: holder.map(|h| h.device_key.to_vec()),
+        classic: session_key.is_some(),
+        device_key: session_key.map(|key| key.to_vec()),
         seat_end_at: None,
         seat_end_reason: None,
     };
@@ -299,7 +265,7 @@ fn t_grant_seat(
         }
     }
     let load = s.kv_read(&load_command(req))?.map_err(TxError::Invalid)?;
-    let dev_menu = classic.is_none() && s.dev_menu_account(&req.account)?.is_some();
+    let dev_menu = session_key.is_none() && s.dev_menu_account(&req.account)?.is_some();
     Ok(GrantOutcome::Granted {
         lease,
         load,
@@ -442,12 +408,8 @@ pub(crate) fn t_take(
     let bound = s
         .binding(&lease.account_key)?
         .is_some_and(|binding| binding.user_hash == *user_hash);
-    // A device seat has a proof of its own and no entitlements a node could report.
-    if lease.device_key.is_some()
-        || lease.seat_end_at.is_some()
-        || !bound
-        || lease.identity_ref != identity_ref(user_hash)
-    {
+    // A 1.14d seat has a proof of its own and no entitlements a node could report.
+    if lease.classic || !bound || lease.identity_ref != identity_ref(user_hash) {
         end_lease(s, ctx, &mut lease, EndState::Revoked)?;
         return Ok(TakeOutcome::IdentityMismatch);
     }
@@ -466,24 +428,23 @@ fn activate(s: &mut dyn LinkStore, ctx: &Ctx<'_>, node: &Node, lease: &mut Lease
     s.put_lease(lease)
 }
 
-/// What a node reports when a device key proved a seat.
+/// What a node reports when a session key proved a seat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeviceTake {
     pub lease_id: i64,
     pub epoch: i64,
     pub attempt_id: Id16,
     pub identity_ref: Id16,
-    pub device_key: DeviceKey,
+    pub device_key: [u8; 32],
 }
 
-/// T-TAKE for a seat that a device key proved. It never writes entitlements or an identity hash.
-/// Without a `proof_max_age` the realm takes no new device seat; a repeat for an active one is still answered.
+/// T-TAKE for a 1.14d seat, decided by the lease row. Without `classic_seats` only a repeat for an active one succeeds.
 pub(crate) fn t_take_device(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     session: &Session,
     take: &DeviceTake,
-    proof_max_age: Option<Duration>,
+    classic_seats: bool,
 ) -> TxResult<TakeOutcome> {
     let node = p_session(s, session)?;
     let Some(mut lease) = s.lease(take.lease_id)? else {
@@ -494,26 +455,22 @@ pub(crate) fn t_take_device(
     {
         return Ok(TakeOutcome::Lost);
     }
-    let same_seat = lease.device_key.as_deref() == Some(take.device_key.as_slice())
+    let same_seat = lease.classic
+        && lease.device_key.as_deref() == Some(take.device_key.as_slice())
         && lease.identity_ref == take.identity_ref;
-    // The answer got lost: the row alone decides, also when the device was revoked in between.
+    // The answer got lost: the row alone decides, also when the account was closed in between.
     if lease.state == LeaseState::Active && same_seat {
         return Ok(TakeOutcome::Active);
     }
     if lease.state != LeaseState::Admitting {
         return Ok(TakeOutcome::Lost);
     }
-    let holder = match proof_max_age {
-        Some(max_age) if same_seat && lease.seat_end_at.is_none() => {
-            valid_device(s, ctx.now, &take.device_key, max_age)?.ok()
-        }
-        _ => None,
-    };
-    let still_theirs = holder.is_some_and(|holder| {
-        holder.account_key == lease.account_key
-            && holder.principal.identity_ref() == take.identity_ref
-    });
-    if !still_theirs {
+    let allowed = classic_seats
+        && same_seat
+        && lease.seat_end_at.is_none()
+        && !ctx.bans.contains(&take.identity_ref)
+        && !account_closed(s, &lease.account_key)?;
+    if !allowed {
         end_lease(s, ctx, &mut lease, EndState::Revoked)?;
         return Ok(TakeOutcome::IdentityMismatch);
     }
@@ -535,8 +492,8 @@ fn write_entitlements(s: &mut dyn LinkStore, account_key: &str, bits: u32) -> Tx
 pub(crate) enum EntOutcome {
     Stored,
     Lost,
-    /// A device proved this seat, so a node has nothing to report for it. Nothing was stored; the lease goes on.
-    DeviceSeat,
+    /// A 1.14d seat, for which a node has nothing to report. Nothing was stored; the lease goes on.
+    ClassicSeat,
 }
 
 /// T-ENT: entitlements for the account of a live, active lease of this session.
@@ -557,8 +514,8 @@ pub(crate) fn t_ent(
     {
         return Ok(EntOutcome::Lost);
     }
-    if lease.device_key.is_some() {
-        return Ok(EntOutcome::DeviceSeat);
+    if lease.classic {
+        return Ok(EntOutcome::ClassicSeat);
     }
     write_entitlements(s, &lease.account_key, bits)?;
     Ok(EntOutcome::Stored)
