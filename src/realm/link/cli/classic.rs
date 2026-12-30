@@ -441,6 +441,7 @@ impl ClassicCmd {
                             .collect(),
                         // A seat that is being played plays on.
                         leases: Vec::new(),
+                        unbound: Some(account.clone()),
                     },
                 )
             }

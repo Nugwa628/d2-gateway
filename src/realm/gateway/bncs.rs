@@ -46,7 +46,7 @@ pub(super) use identity::fake;
 use identity::{IDENTITY_TIMEOUT, PendingIdentity};
 pub(super) use identity::{IdentityGate, IdentityVerifier, VerifiedIdentity};
 pub(crate) use principal::ClassicPolicy;
-pub(super) use principal::{DeviceSession, Principal, SessionGate};
+pub(super) use principal::{DeviceSession, OwnerSession, Principal, SessionGate};
 pub(super) use tickets::Tickets;
 
 const CHANNEL: &str = "Diablo II USA-1";
@@ -84,7 +84,7 @@ enum Phase<'a> {
     Managing {
         tokens: Tokens,
         account: Arc<str>,
-        identity: VerifiedIdentity,
+        owner: OwnerSession,
     },
     SignedIn {
         tokens: Tokens,
@@ -401,6 +401,8 @@ impl<'a> Session<'a> {
             Ok(verified) => verified,
             Err(code) => return Ok(Step::refusal(code)),
         };
+        // Made before the binding: an unbinding after it closes the gate.
+        let owner = self.owner_session(&account, verified);
         // The proof is spent: a binding failure closes the connection without a verdict.
         let bound = gate
             .link
@@ -424,6 +426,11 @@ impl<'a> Session<'a> {
         }
         self.note_owner_proof(&account, &verified, fresh);
         let link = gate.link;
+        let sign_in = owner.gate.clone();
+        let _change = match &sign_in {
+            Some(gate) => Some(gate.enter().ok_or_else(invalid_request)?),
+            None => None,
+        };
         let account = if claimed {
             Takeover::Done(account)
         } else {
@@ -432,7 +439,7 @@ impl<'a> Session<'a> {
                     self.phase = Phase::Managing {
                         tokens,
                         account,
-                        identity: verified,
+                        owner: owner.clone(),
                     };
                     Takeover::InGame
                 }
@@ -441,7 +448,7 @@ impl<'a> Session<'a> {
         };
         match account {
             Takeover::Done(account) => {
-                let principal = self.owner(verified);
+                let principal = self.owner(owner);
                 self.open(tokens, account, principal);
             }
             Takeover::InGame => {}

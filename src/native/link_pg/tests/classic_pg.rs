@@ -265,7 +265,7 @@ fn two_links_at_once_stay_within_sixteen() {
         link_device(&mut rig, "alice", tag).unwrap();
     }
     let linking = |tag: u8| -> Body<'static, Result<DeviceHolder, ClassicRefusal>> {
-        Box::new(move |s, ctx| t_device_link(s, ctx, "alice", key(tag), "Phone", MAX_AGE))
+        Box::new(move |s, ctx| t_device_link(s, ctx, "alice", &USER, key(tag), "Phone", MAX_AGE))
     };
     let (a, b) = race(&mut rig, linking(16), linking(17));
     assert!(a.is_ok());

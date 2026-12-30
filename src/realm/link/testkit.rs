@@ -25,6 +25,8 @@ use d2_save::{
     save_header::{MAGIC, checksum},
 };
 
+#[cfg(target_os = "linux")]
+use super::cli::{ClassicCmd, LiveCmd};
 use super::{Close, Flow, Handler, HubConfig, Inbox, LinkHub, Outbound, keys::Keys};
 use crate::native::{
     LinkHandle, Namespace, Value,
@@ -125,6 +127,12 @@ impl Rig {
 
     pub(crate) fn realm(&self) -> &Arc<ClassicRealm> {
         self.classic.get().expect("the switch is on")
+    }
+
+    /// Runs `cmd` as the running gateway does when it comes over the admin socket.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn admin(&self, cmd: ClassicCmd) -> Result<String, String> {
+        super::admin_socket::execute(&self.hub, &LiveCmd::Classic(cmd))
     }
 
     pub(crate) fn link<T>(&self, body: impl FnOnce(&mut Link<'_>) -> T) -> T {
@@ -619,7 +627,7 @@ pub(crate) fn linked(rig: &Rig, account: &str, tag: u8, entitlements: u32) -> De
             .unwrap()
     );
     let max_age = ClassicPolicy::default().owner_proof_max_age;
-    rig.link(|l| l.device_link(account, device_key(tag), "Phone", max_age))
+    rig.link(|l| l.device_link(account, &USER, device_key(tag), "Phone", max_age))
         .unwrap()
         .unwrap()
 }

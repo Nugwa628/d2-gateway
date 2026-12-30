@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Who a lobby connection is, from the sign-in to the game ticket, and the gate that ends a device's sessions.
+//! Who a lobby connection is, from the sign-in to the game ticket, and the gate that ends its sessions.
 
 use std::{
     fmt,
@@ -37,7 +37,7 @@ impl Default for ClassicPolicy {
     }
 }
 
-/// Ends the sessions of one device sign-in. Its BNCS connection and its realm session share it.
+/// Ends the sessions of one sign-in. Its BNCS connection and its realm session share it.
 ///
 /// A change that must not outlive the sign-in holds `enter` while it runs. Whoever ends the sign-in calls `close`, gives
 /// back the locks of games and tickets, and then `settle`: after that no change is under way and none can start.
@@ -108,6 +108,23 @@ pub(in crate::realm::gateway) struct DeviceSession {
     pub gate: Arc<SessionGate>,
 }
 
+/// A sign-in with a good `0xE6` proof.
+#[derive(Clone)]
+pub(in crate::realm::gateway) struct OwnerSession {
+    pub identity: VerifiedIdentity,
+    /// Closed when the account is unbound. Only a gateway with `--classic-seats` has one.
+    pub gate: Option<Arc<SessionGate>>,
+}
+
+impl From<VerifiedIdentity> for OwnerSession {
+    fn from(identity: VerifiedIdentity) -> Self {
+        Self {
+            identity,
+            gate: None,
+        }
+    }
+}
+
 /// Who signed in. Match it without a wildcard, so that a new kind of player is decided everywhere.
 #[derive(Clone, Default)]
 pub(in crate::realm::gateway) enum Principal {
@@ -115,21 +132,19 @@ pub(in crate::realm::gateway) enum Principal {
     #[default]
     Unverified,
     /// A D2R client whose `0xE6` proof was good on this connection.
-    Owner(VerifiedIdentity),
+    Owner(OwnerSession),
     /// A 1.14d client whose `0xE6` proof was good on this connection.
-    ClassicOwner {
-        identity: VerifiedIdentity,
-        channels: u32,
-    },
+    ClassicOwner { owner: OwnerSession, channels: u32 },
     /// A linked device of an owner or a device of an invited player. Always a 1.14d client.
     Device(DeviceSession),
 }
 
 impl Principal {
     /// The Battle.net identity proved on this very connection. A device has none, whoever it belongs to.
+    #[cfg(test)]
     pub(in crate::realm::gateway) fn verified(&self) -> Option<&VerifiedIdentity> {
         match self {
-            Self::Owner(identity) | Self::ClassicOwner { identity, .. } => Some(identity),
+            Self::Owner(owner) | Self::ClassicOwner { owner, .. } => Some(&owner.identity),
             Self::Unverified | Self::Device(_) => None,
         }
     }
@@ -153,7 +168,7 @@ impl Principal {
     /// The identity that may enrol a community node.
     pub(in crate::realm::gateway) fn host(&self) -> Option<&VerifiedIdentity> {
         match self {
-            Self::Owner(identity) => Some(identity),
+            Self::Owner(owner) => Some(&owner.identity),
             Self::Unverified | Self::ClassicOwner { .. } | Self::Device(_) => None,
         }
     }
@@ -161,14 +176,15 @@ impl Principal {
     pub(in crate::realm::gateway) fn gate(&self) -> Option<&Arc<SessionGate>> {
         match self {
             Self::Device(device) => Some(&device.gate),
-            Self::Unverified | Self::Owner(_) | Self::ClassicOwner { .. } => None,
+            Self::Owner(owner) | Self::ClassicOwner { owner, .. } => owner.gate.as_ref(),
+            Self::Unverified => None,
         }
     }
 }
 
 impl From<Option<VerifiedIdentity>> for Principal {
     fn from(identity: Option<VerifiedIdentity>) -> Self {
-        identity.map_or(Self::Unverified, Self::Owner)
+        identity.map_or(Self::Unverified, |identity| Self::Owner(identity.into()))
     }
 }
 
@@ -177,10 +193,10 @@ impl fmt::Debug for Principal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unverified => f.write_str("Unverified"),
-            Self::Owner(identity) => f.debug_tuple("Owner").field(identity).finish(),
-            Self::ClassicOwner { identity, channels } => f
+            Self::Owner(owner) => f.debug_tuple("Owner").field(&owner.identity).finish(),
+            Self::ClassicOwner { owner, channels } => f
                 .debug_struct("ClassicOwner")
-                .field("identity", identity)
+                .field("identity", &owner.identity)
                 .field("channels", channels)
                 .finish(),
             Self::Device(device) => {
@@ -226,7 +242,7 @@ mod tests {
     #[test]
     fn only_a_d2r_owner_may_host_and_only_a_proof_on_the_connection_is_an_identity() {
         let classic = Principal::ClassicOwner {
-            identity: identity(),
+            owner: identity().into(),
             channels: 1,
         };
         let linked = device(DevicePrincipal::Linked {

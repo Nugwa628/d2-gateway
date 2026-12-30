@@ -44,7 +44,7 @@ pub(crate) enum ClassicRefusal {
     /// The invited account is closed.
     Banned,
     OwnerProofStale,
-    /// The device key was used before.
+    /// The device key was used before, or the account is not bound to the owner who asks.
     NotAllowed,
     TooManyDevices,
     /// The operator has not confirmed the device list since a database restore.
@@ -95,10 +95,9 @@ pub(crate) fn valid_device(
         return Ok(Err(ClassicRefusal::UnknownDevice));
     };
     let principal = if let Some(user_hash) = device.user_hash {
-        // A binding made after the link is another one, even to the same identity.
         let same_binding = s
             .binding(&device.account_key)?
-            .is_some_and(|b| b.user_hash == user_hash && b.bound_at <= device.linked_at);
+            .is_some_and(|b| b.covers(&device));
         if device.revoked_at.is_some() || !same_binding {
             return Ok(Err(ClassicRefusal::UnknownDevice));
         }
@@ -422,11 +421,71 @@ pub(crate) fn t_owner_proof(
     Ok(true)
 }
 
-/// Link a device to the owner's account whose code it claimed.
+/// The account's binding, if it is still the one of `owner`: only then may they do anything with the account.
+fn owned(
+    s: &mut dyn LinkStore,
+    account_key: &str,
+    owner: &[u8; 32],
+) -> TxResult<Result<Binding, ClassicRefusal>> {
+    Ok(s.binding(account_key)?
+        .filter(|b| b.user_hash == *owner)
+        .ok_or(ClassicRefusal::NotAllowed))
+}
+
+pub(crate) fn t_owner_check(
+    s: &mut dyn LinkStore,
+    account_key: &str,
+    owner: &[u8; 32],
+) -> TxResult<Result<(), ClassicRefusal>> {
+    Ok(owned(s, account_key, owner)?.map(drop))
+}
+
+/// The live devices that `owner` linked. An older gateway leaves those of an earlier binding unrevoked.
+pub(crate) fn t_owner_devices(
+    s: &mut dyn LinkStore,
+    account_key: &str,
+    owner: &[u8; 32],
+) -> TxResult<Result<Vec<Device>, ClassicRefusal>> {
+    Ok(match owned(s, account_key, owner)? {
+        Ok(binding) => Ok(live_devices_of(s, &binding)?),
+        Err(refusal) => Err(refusal),
+    })
+}
+
+fn live_devices_of(s: &mut dyn LinkStore, binding: &Binding) -> TxResult<Vec<Device>> {
+    let mut devices = s.devices_of(&binding.account_key)?;
+    devices.retain(|d| d.revoked_at.is_none() && binding.covers(d));
+    Ok(devices)
+}
+
+/// [`t_device_revoke`] for `owner`, who reaches only the devices of their own binding.
+pub(crate) fn t_owner_device_revoke(
+    s: &mut dyn LinkStore,
+    ctx: &mut Ctx<'_>,
+    account_key: &str,
+    owner: &[u8; 32],
+    device_ref: &DeviceRef,
+) -> TxResult<Result<SeatsEnded, ClassicRefusal>> {
+    let binding = match owned(s, account_key, owner)? {
+        Ok(binding) => binding,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let theirs = s
+        .devices_of(account_key)?
+        .iter()
+        .any(|d| d.device_ref == *device_ref && binding.covers(d));
+    if !theirs {
+        return Ok(Err(ClassicRefusal::UnknownDevice));
+    }
+    Ok(t_device_revoke(s, ctx, account_key, device_ref)?.ok_or(ClassicRefusal::UnknownDevice))
+}
+
+/// Link a device to the account of `owner`, whose code it claimed.
 pub(crate) fn t_device_link(
     s: &mut dyn LinkStore,
     ctx: &mut Ctx<'_>,
     account_key: &str,
+    owner: &[u8; 32],
     device_key: DeviceKey,
     label: &str,
     proof_max_age: Duration,
@@ -434,15 +493,17 @@ pub(crate) fn t_device_link(
     if s.restore_hold()? {
         return Ok(Err(ClassicRefusal::Unavailable));
     }
-    let proof = match s.binding(account_key)? {
-        Some(b) => fresh_proof(s, ctx.now, account_key, &b.user_hash, proof_max_age)?,
-        None => None,
-    };
-    let Some(proof) = proof else {
+    let Some(binding) = s.binding(account_key)? else {
         return Ok(Err(ClassicRefusal::OwnerProofStale));
     };
-    let live = s.devices_of(account_key)?;
-    if live.iter().filter(|d| d.revoked_at.is_none()).count() >= MAX_DEVICES {
+    // Somebody else got the account since the code was shown.
+    if binding.user_hash != *owner {
+        return Ok(Err(ClassicRefusal::NotAllowed));
+    }
+    let Some(proof) = fresh_proof(s, ctx.now, account_key, owner, proof_max_age)? else {
+        return Ok(Err(ClassicRefusal::OwnerProofStale));
+    };
+    if live_devices_of(s, &binding)?.len() >= MAX_DEVICES {
         return Ok(Err(ClassicRefusal::TooManyDevices));
     }
     let device = new_device(
@@ -486,6 +547,8 @@ pub(crate) struct SeatsEnded {
     pub devices: Vec<DeviceKey>,
     /// Every seat the node may still hold, the cancelled offers (now `released`) included.
     pub leases: Vec<Lease>,
+    /// The account that no longer belongs to its owner, whose own sessions and link code end too.
+    pub unbound: Option<String>,
 }
 
 /// `None` when the account has no such device. Repeating it changes no time and names the live seats again.

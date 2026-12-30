@@ -183,11 +183,40 @@ impl Link<'_> {
     pub(crate) fn device_link(
         &mut self,
         account_key: &str,
+        owner: &[u8; 32],
         device_key: DeviceKey,
         label: &str,
         proof_max_age: Duration,
     ) -> TxResult<Result<DeviceHolder, ClassicRefusal>> {
-        self.run(|s, c| classic::t_device_link(s, c, account_key, device_key, label, proof_max_age))
+        self.run(|s, c| {
+            classic::t_device_link(s, c, account_key, owner, device_key, label, proof_max_age)
+        })
+    }
+
+    /// Whether the account is still bound to `owner`.
+    pub(crate) fn owner_check(
+        &mut self,
+        account_key: &str,
+        owner: &[u8; 32],
+    ) -> TxResult<Result<(), ClassicRefusal>> {
+        self.run(|s, _| classic::t_owner_check(s, account_key, owner))
+    }
+
+    pub(crate) fn owner_devices(
+        &mut self,
+        account_key: &str,
+        owner: &[u8; 32],
+    ) -> TxResult<Result<Vec<Device>, ClassicRefusal>> {
+        self.run(|s, _| classic::t_owner_devices(s, account_key, owner))
+    }
+
+    pub(crate) fn owner_device_revoke(
+        &mut self,
+        account_key: &str,
+        owner: &[u8; 32],
+        device_ref: &DeviceRef,
+    ) -> TxResult<Result<SeatsEnded, ClassicRefusal>> {
+        self.run(|s, c| classic::t_owner_device_revoke(s, c, account_key, owner, device_ref))
     }
 
     pub(crate) fn device_sign_in(
@@ -199,6 +228,7 @@ impl Link<'_> {
     }
 
     /// Every device the account ever had; the revoked ones carry `revoked_at`.
+    /// Every device the account ever had, for the operator.
     pub(crate) fn devices(&mut self, account_key: &str) -> TxResult<Vec<Device>> {
         self.run(|s, _| s.devices_of(account_key))
     }

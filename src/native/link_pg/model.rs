@@ -422,6 +422,13 @@ pub(crate) struct Binding {
     pub bound_via: String,
 }
 
+impl Binding {
+    /// Whether `device` was linked under this binding. One made after the link is another one, even to the same identity.
+    pub(crate) fn covers(&self, device: &Device) -> bool {
+        device.user_hash == Some(self.user_hash) && self.bound_at <= device.linked_at
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DevMenuAccount {
     pub account_key: String,

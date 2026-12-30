@@ -21,8 +21,8 @@ use d2_bnet::{
 use d2_tickets::{ProofBinding, verify_device_login};
 
 use super::{
-    ClassicPolicy, DeviceSession, Phase, Principal, Session, SessionGate, Step, Tickets, Tokens,
-    VerifiedIdentity, enroll, invalid_request, realm_logon, tickets::Claimed,
+    ClassicPolicy, DeviceSession, OwnerSession, Phase, Principal, Session, SessionGate, Step,
+    Tickets, Tokens, VerifiedIdentity, enroll, invalid_request, realm_logon, tickets::Claimed,
 };
 use crate::{
     native::{
@@ -60,7 +60,17 @@ pub(crate) struct ClassicRealm {
     codes: LinkCodes,
     /// Asks the nodes to let the players of these leases go.
     end_seats: OnceLock<Box<EndSeats>>,
-    sessions: Mutex<HashMap<[u8; 32], Vec<Weak<SessionGate>>>>,
+    sessions: Mutex<Gates>,
+}
+
+type Gates = HashMap<SignIn, Vec<Weak<SessionGate>>>;
+
+/// Whose sessions a gate ends.
+#[derive(PartialEq, Eq, Hash)]
+enum SignIn {
+    Device([u8; 32]),
+    /// Who proved the identity that the account is bound to.
+    Owner(String),
 }
 
 impl ClassicRealm {
@@ -73,15 +83,15 @@ impl ClassicRealm {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<[u8; 32], Vec<Weak<SessionGate>>>> {
+    fn lock(&self) -> MutexGuard<'_, Gates> {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A gate that `end_sessions` finds. Made before the store is asked about the key: a revocation that this question
-    /// does not see yet comes later than the gate and closes it.
-    fn open_gate(&self, device_key: [u8; 32]) -> Arc<SessionGate> {
+    /// A gate that `end_sessions` finds. Made before the store is asked about the sign-in: a revocation that this
+    /// question does not see yet comes later than the gate and closes it.
+    fn open_gate(&self, sign_in: SignIn) -> Arc<SessionGate> {
         let gate = Arc::<SessionGate>::default();
         let mut sessions = self.lock();
         sessions.retain(|_, gates| {
@@ -89,16 +99,22 @@ impl ClassicRealm {
             !gates.is_empty()
         });
         sessions
-            .entry(device_key)
+            .entry(sign_in)
             .or_default()
             .push(Arc::downgrade(&gate));
         gate
     }
 
-    /// What follows a stored revocation: no session of its devices goes on, and the nodes let go of their seats.
+    /// What follows a stored revocation or unbinding: no session of it goes on, and the nodes let go of the seats.
     /// Never call it with the locks of games or tickets held.
     pub(crate) fn enforce(&self, ended: &SeatsEnded) {
-        self.end_sessions(&ended.devices);
+        let devices = ended.devices.iter().copied().map(SignIn::Device);
+        let owner = ended.unbound.iter().cloned().map(SignIn::Owner);
+        self.end_sessions(devices.chain(owner));
+        // After the owner's last LinkStart is through.
+        if let Some(account) = &ended.unbound {
+            self.codes.forget(account);
+        }
         if let Some(end_seats) = self.end_seats.get() {
             end_seats(&ended.leases);
         }
@@ -109,14 +125,13 @@ impl ClassicRealm {
         let _ = self.end_seats.set(end_seats);
     }
 
-    /// End every session of these devices, after their revocation is stored. When this returns, no change of theirs is
-    /// under way and none can start.
-    fn end_sessions(&self, devices: &[[u8; 32]]) {
+    /// End every session of these sign-ins, after their end is stored. When this returns, no change of theirs is under
+    /// way and none can start.
+    fn end_sessions(&self, sign_ins: impl Iterator<Item = SignIn>) {
         let gates: Vec<_> = {
             let sessions = self.lock();
-            devices
-                .iter()
-                .filter_map(|key| sessions.get(key))
+            sign_ins
+                .filter_map(|sign_in| sessions.get(&sign_in))
                 .flatten()
                 .filter_map(Weak::upgrade)
                 .collect()
@@ -136,6 +151,7 @@ pub(super) struct LinkCodes(Mutex<HashMap<String, LiveCode>>);
 
 struct LiveCode {
     code: LinkCode,
+    owner: [u8; 32],
     expires: Instant,
     /// A claim is being decided.
     taken: bool,
@@ -148,8 +164,14 @@ impl LinkCodes {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Put `code` in the place of the account's earlier one; `false` when another account shows the same.
-    pub(super) fn show(&self, account: &str, code: LinkCode, now: Instant) -> bool {
+    /// Put the `code` of `owner` in the place of the account's earlier one; `false` when another account shows the same.
+    pub(super) fn show(
+        &self,
+        account: &str,
+        owner: [u8; 32],
+        code: LinkCode,
+        now: Instant,
+    ) -> bool {
         let mut codes = self.lock();
         codes.retain(|_, live| now < live.expires);
         if codes.values().any(|live| live.code == code) {
@@ -159,6 +181,7 @@ impl LinkCodes {
             account.to_owned(),
             LiveCode {
                 code,
+                owner,
                 expires: now + LINK_CODE_TTL,
                 taken: false,
             },
@@ -166,14 +189,14 @@ impl LinkCodes {
         true
     }
 
-    /// The account that shows `code`. Of two claims at once only one gets it.
-    pub(super) fn take(&self, code: &LinkCode, now: Instant) -> Option<String> {
+    /// The account that shows `code`, and its owner. Of two claims at once only one gets it.
+    pub(super) fn take(&self, code: &LinkCode, now: Instant) -> Option<(String, [u8; 32])> {
         let mut codes = self.lock();
         let (account, live) = codes
             .iter_mut()
             .find(|(_, live)| live.code == *code && !live.taken && now < live.expires)?;
         live.taken = true;
-        Some(account.clone())
+        Some((account.clone(), live.owner))
     }
 
     /// The claim is decided. A refused one leaves the code usable, unless the account has another by now or none.
@@ -235,6 +258,15 @@ fn closing(reason: DeviceRefusal) -> Step {
         ],
         close: true,
     }
+}
+
+/// Nothing of the owner's requests is signed; the nonce only says that the connection stays.
+fn staying(reason: DeviceRefusal) -> io::Result<Server> {
+    Ok(DeviceReply::Refused {
+        reason,
+        next_nonce: Some(random()?),
+    }
+    .into())
 }
 
 /// What a password login may do with an account that something holds.
@@ -337,20 +369,37 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Whether the device sign-in of this connection was ended from outside.
+    /// Whether the sign-in of this connection was ended from outside.
     pub(in crate::realm::gateway) fn ended(&self) -> bool {
-        matches!(&self.phase, Phase::SignedIn { principal, .. }
-            if principal.gate().is_some_and(|gate| gate.is_closed()))
+        let gate = match &self.phase {
+            Phase::SignedIn { principal, .. } => principal.gate(),
+            Phase::Managing { owner, .. } => owner.gate.as_ref(),
+            Phase::Connected
+            | Phase::Challenge { .. }
+            | Phase::Checked(_)
+            | Phase::AwaitingIdentity { .. }
+            | Phase::Closed => None,
+        };
+        gate.is_some_and(|gate| gate.is_closed())
+    }
+
+    pub(super) fn owner_session(&self, account: &str, identity: VerifiedIdentity) -> OwnerSession {
+        OwnerSession {
+            identity,
+            gate: self
+                .classic
+                .map(|classic| classic.open_gate(SignIn::Owner(account.to_owned()))),
+        }
     }
 
     /// Who a proof on this connection makes the player: an announced one is a 1.14d client for good.
-    pub(super) fn owner(&self, identity: VerifiedIdentity) -> Principal {
+    pub(super) fn owner(&self, owner: OwnerSession) -> Principal {
         match &self.announced {
             Some(announced) => Principal::ClassicOwner {
-                identity,
+                owner,
                 channels: announced.channels,
             },
-            None => Principal::Owner(identity),
+            None => Principal::Owner(owner),
         }
     }
 
@@ -475,7 +524,7 @@ impl<'a> Session<'a> {
             self.phase = Phase::Closed;
             return Ok(closing(DeviceRefusal::RateLimited));
         }
-        let gate = classic.open_gate(*key);
+        let gate = classic.open_gate(SignIn::Device(*key));
         let redeemed = matches!(request, DeviceRequest::Redeem { .. });
         let holder = match self.decide(classic, request)? {
             Ok(holder) => holder,
@@ -533,11 +582,11 @@ impl<'a> Session<'a> {
                 label,
                 ..
             } => {
-                let Some(account) = classic.codes.take(&code, Instant::now()) else {
+                let Some((account, owner)) = classic.codes.take(&code, Instant::now()) else {
                     return Ok(Err(DeviceRefusal::BadCode));
                 };
-                let linked =
-                    link.with(|link| link.device_link(&account, device_key, &label, max_age));
+                let linked = link
+                    .with(|link| link.device_link(&account, &owner, device_key, &label, max_age));
                 // A store failure may have come after the commit, so only a clear refusal gives the code back.
                 classic
                     .codes
@@ -615,11 +664,18 @@ impl<'a> Session<'a> {
 
     /// LinkStart, ListDevices and RevokeDevice: only for who proved the Battle.net identity on this connection.
     fn manage(&mut self, classic: &ClassicRealm, request: DeviceRequest) -> io::Result<Step> {
-        let (account, managing) = match &self.phase {
+        let (account, owner, managing) = match &self.phase {
             Phase::SignedIn {
                 account, principal, ..
-            } => (principal.verified().map(|_| account.clone()), false),
-            Phase::Managing { account, .. } => (Some(account.clone()), true),
+            } => match principal {
+                Principal::Owner(owner) | Principal::ClassicOwner { owner, .. } => {
+                    (account, owner, false)
+                }
+                Principal::Unverified | Principal::Device(_) => {
+                    return Ok(Step::replies(vec![staying(DeviceRefusal::NotAllowed)?]));
+                }
+            },
+            Phase::Managing { account, owner, .. } => (account, owner, true),
             Phase::Connected
             | Phase::Challenge { .. }
             | Phase::Checked(_)
@@ -627,24 +683,31 @@ impl<'a> Session<'a> {
             | Phase::Closed => return Err(invalid_request()),
         };
         let link = self.identity.as_ref().ok_or_else(invalid_request)?.link;
-        let answer = match (account, request) {
-            (None, _) => Err(DeviceRefusal::NotAllowed),
-            (Some(_), DeviceRequest::LinkStart) if managing => Err(DeviceRefusal::AccountInUse),
-            (Some(account), DeviceRequest::LinkStart) => loop {
-                let code = TypedCode(random()?);
-                if classic.codes.show(&account, code, Instant::now()) {
-                    break Ok(DeviceReply::LinkCode {
-                        code,
-                        seconds_left: MAX_LINK_CODE_SECS,
-                    });
+        // An unbinding waits for this request, and none starts after it.
+        let gate = owner.gate.as_ref().ok_or_else(invalid_request)?;
+        let change = gate.enter().ok_or_else(invalid_request)?;
+        let user_hash = owner.identity.user_hash;
+        let answer = match request {
+            DeviceRequest::LinkStart => {
+                match verdict(link.with(|link| link.owner_check(account, &user_hash))) {
+                    Ok(()) if managing => Err(DeviceRefusal::AccountInUse),
+                    Ok(()) => loop {
+                        let code = TypedCode(random()?);
+                        if classic.codes.show(account, user_hash, code, Instant::now()) {
+                            break Ok(DeviceReply::LinkCode {
+                                code,
+                                seconds_left: MAX_LINK_CODE_SECS,
+                            });
+                        }
+                    },
+                    Err(reason) => Err(reason),
                 }
-            },
-            (Some(account), DeviceRequest::ListDevices) => {
-                match link.with(|link| link.devices(&account)) {
-                    Ok(devices) => Ok(DeviceReply::Devices {
+            }
+            DeviceRequest::ListDevices => {
+                verdict(link.with(|link| link.owner_devices(account, &user_hash))).map(|devices| {
+                    DeviceReply::Devices {
                         devices: devices
                             .into_iter()
-                            .filter(|device| device.revoked_at.is_none())
                             .take(MAX_DEVICES)
                             .map(|device| DeviceEntry {
                                 device: device.device_ref,
@@ -653,33 +716,30 @@ impl<'a> Session<'a> {
                                 label: device.label,
                             })
                             .collect(),
-                    }),
-                    Err(_) => Err(DeviceRefusal::Unavailable),
-                }
+                    }
+                })
             }
-            (Some(account), DeviceRequest::RevokeDevice { device }) => {
-                match link.with(|link| link.device_revoke(&account, &device)) {
-                    Ok(Some(ended)) => {
+            DeviceRequest::RevokeDevice { device } => {
+                verdict(link.with(|link| link.owner_device_revoke(account, &user_hash, &device)))
+                    .map(|ended| {
                         // Stored. From here on nothing of the device may start, and what runs has to end first.
                         classic.enforce(&ended);
                         eprintln!("classic seats: device {} was revoked", ref_text(&device));
-                        Ok(DeviceReply::DeviceRevoked { device })
-                    }
-                    Ok(None) => Err(DeviceRefusal::UnknownDevice),
-                    Err(_) => Err(DeviceRefusal::Unavailable),
-                }
+                        DeviceReply::DeviceRevoked { device }
+                    })
             }
-            (Some(_), _) => return Err(invalid_request()),
+            _ => return Err(invalid_request()),
         };
-        let reply = match answer {
-            Ok(reply) => reply,
-            // Nothing here is signed; the nonce only says that the connection stays.
-            Err(reason) => DeviceReply::Refused {
-                reason,
-                next_nonce: Some(random()?),
-            },
-        };
-        Ok(Step::replies(vec![reply.into()]))
+        drop(change);
+        Ok(match answer {
+            Ok(reply) => Step::replies(vec![reply.into()]),
+            // The account is no longer theirs.
+            Err(DeviceRefusal::NotAllowed) => {
+                self.phase = Phase::Closed;
+                closing(DeviceRefusal::NotAllowed)
+            }
+            Err(reason) => Step::replies(vec![staying(reason)?]),
+        })
     }
 
     /// The owner of an account whose device is in a game. No claim, no chat seat and no realm session.
@@ -694,7 +754,7 @@ impl<'a> Session<'a> {
         let Phase::Managing {
             tokens,
             account,
-            identity,
+            owner,
         } = &self.phase
         else {
             return Err(invalid_request());
@@ -717,15 +777,33 @@ impl<'a> Session<'a> {
                 if let Some(refusal) = realm_logon(&request, tokens, realm) {
                     return Ok(Step::replies(vec![refusal]));
                 }
-                let (tokens, account, identity) = (*tokens, account.clone(), *identity);
+                let (tokens, account, owner) = (*tokens, account.clone(), owner.clone());
                 let link = self.identity.as_ref().ok_or_else(invalid_request)?.link;
+                let sign_in = owner.gate.clone().ok_or_else(invalid_request)?;
+                let _change = sign_in.enter().ok_or_else(invalid_request)?;
+                let user_hash = owner.identity.user_hash;
+                if let Err(reason) =
+                    verdict(link.with(|link| link.owner_check(&account, &user_hash)))
+                {
+                    let close = reason == DeviceRefusal::NotAllowed;
+                    if close {
+                        self.phase = Phase::Closed;
+                    }
+                    return Ok(Step {
+                        replies: vec![super::refused(
+                            request.client_token,
+                            bs::realm_logon::UNAVAILABLE,
+                        )],
+                        close,
+                    });
+                }
                 let Takeover::Done(lease) = take_over(tickets, games, link, &account)? else {
                     return Ok(Step::replies(vec![super::refused(
                         request.client_token,
                         bs::realm_logon::UNAVAILABLE,
                     )]));
                 };
-                let principal = self.owner(identity);
+                let principal = self.owner(owner);
                 self.open(tokens, lease, principal);
                 self.issue(tickets, games, mcp)?
             }

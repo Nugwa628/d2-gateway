@@ -65,7 +65,7 @@ fn device(holder: DeviceHolder) -> Principal {
 
 fn owner_files() -> Principal {
     Principal::ClassicOwner {
-        identity: identity(),
+        owner: identity().into(),
         channels: SEAT_CHANNELS_KNOWN,
     }
 }
@@ -136,7 +136,7 @@ fn a_1_14d_player_sees_a_warlock_in_the_list_and_can_do_nothing_with_it() {
     let rig = Rig::classic();
     let phone = device(linked(&rig, "alice", 0xD1, 5));
     let (mut peer, _service) = realm(&rig);
-    let pc = Principal::Owner(identity());
+    let pc = Principal::Owner(identity().into());
     peer.plays_as("alice", &pc);
     assert_eq!(peer.makes(LOCK, 7, roster::FLAG_ROTW), result::OK);
     assert_eq!(peer.makes(IRIS, 1, 0), result::OK);
@@ -195,7 +195,7 @@ fn edition_3_needs_a_proof_the_owners_last_proof_or_the_operators_word() {
         (phone_without, on, Some(dlc), false),
         (|_| owner_files(), on, None, true),
         (|_| owner_files(), on, Some(none), false),
-        (|_| Principal::Owner(identity()), on, None, true),
+        (|_| Principal::Owner(identity().into()), on, None, true),
     ]
     .into_iter()
     .enumerate()

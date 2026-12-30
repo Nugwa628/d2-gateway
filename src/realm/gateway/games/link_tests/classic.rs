@@ -147,12 +147,12 @@ fn hero_of(who: &Principal) -> Selected {
 }
 
 fn pc() -> Principal {
-    Principal::Owner(identity())
+    Principal::Owner(identity().into())
 }
 
 fn owner_files(channels: u32) -> Principal {
     Principal::ClassicOwner {
-        identity: identity(),
+        owner: identity().into(),
         channels,
     }
 }

@@ -1750,10 +1750,13 @@ mod tests {
         });
         let lobby = peer.session.lobby.as_mut().unwrap();
         lobby.quic = Some(Arc::new(Limits::default()));
-        lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
-            user_hash: USER,
-            entitlements: 7,
-        });
+        lobby.principal = bncs::Principal::Owner(
+            bncs::VerifiedIdentity {
+                user_hash: USER,
+                entitlements: 7,
+            }
+            .into(),
+        );
 
         let name = "Hero";
         assert!(matches!(
@@ -1950,10 +1953,13 @@ mod tests {
         });
         let lobby = peer.session.lobby.as_mut().unwrap();
         lobby.quic = Some(Arc::new(Limits::default()));
-        lobby.principal = bncs::Principal::Owner(bncs::VerifiedIdentity {
-            user_hash: USER,
-            entitlements: 7,
-        });
+        lobby.principal = bncs::Principal::Owner(
+            bncs::VerifiedIdentity {
+                user_hash: USER,
+                entitlements: 7,
+            }
+            .into(),
+        );
 
         let name = "TzHero";
         assert!(matches!(

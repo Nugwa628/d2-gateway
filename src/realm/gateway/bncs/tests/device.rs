@@ -39,10 +39,12 @@ use crate::{
 };
 use fake::{FakeVm, memory_link};
 
+mod unbind;
+
 /// One realm with the switch on. Its connections share accounts, games, codes and limits.
 struct World {
     _service: Box<dyn std::any::Any>,
-    _dir: tempfile::TempDir,
+    _link: Box<dyn std::any::Any>,
     store: SocketAddr,
     link: &'static LinkHandle,
     verifier: &'static IdentityVerifier,
@@ -55,16 +57,29 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        let (link, dir) = memory_link();
+        let classic = ClassicRealm::new(ClassicPolicy::default());
+        Self::over(
+            Box::leak(Box::new(link)),
+            Box::leak(Box::new(classic)),
+            Box::new(dir),
+        )
+    }
+
+    fn over(
+        link: &'static LinkHandle,
+        classic: &'static ClassicRealm,
+        keep: Box<dyn std::any::Any>,
+    ) -> Self {
         let service = crate::native::test_service();
         let store = service.address();
-        let (link, dir) = memory_link();
         Self {
             _service: Box::new(service),
-            _dir: dir,
+            _link: keep,
             store,
-            link: Box::leak(Box::new(link)),
+            link,
             verifier: Box::leak(Box::new(IdentityVerifier::with_backend(FakeVm))),
-            classic: Box::leak(Box::new(ClassicRealm::new(ClassicPolicy::default()))),
+            classic,
             limits: Arc::default(),
             tickets: Arc::new(Tickets::default().requiring_identity(true)),
             games: Arc::new(Mutex::new(games::Games::new(store, 4000))),
@@ -723,20 +738,24 @@ fn codes_expire_and_are_forgotten_and_never_come_back() {
     let codes = super::super::device::LinkCodes::default();
     let start = Instant::now();
     let (first, second) = (TypedCode([1; 5]), TypedCode([2; 5]));
-    assert!(codes.show("alice", first, start));
-    assert!(!codes.show("bobby", first, start), "one code, one account");
+    let alice = || Some(("alice".to_owned(), ALICE));
+    assert!(codes.show("alice", ALICE, first, start));
+    assert!(
+        !codes.show("bobby", BOB, first, start),
+        "one code, one account"
+    );
     let end = start + Duration::from_secs(600);
     let last = end - Duration::from_millis(1);
     assert_eq!(codes.take(&first, end), None);
-    assert_eq!(codes.take(&first, last).as_deref(), Some("alice"));
+    assert_eq!(codes.take(&first, last), alice());
     assert_eq!(codes.take(&first, last), None, "being decided");
     codes.decide("alice", &first, false);
-    assert_eq!(codes.take(&first, last).as_deref(), Some("alice"));
+    assert_eq!(codes.take(&first, last), alice());
     // A new code or another binding came in the meantime: the refusal brings nothing back.
-    assert!(codes.show("alice", second, last));
+    assert!(codes.show("alice", ALICE, second, last));
     codes.decide("alice", &first, false);
     assert_eq!(codes.take(&first, last), None);
-    assert_eq!(codes.take(&second, last).as_deref(), Some("alice"));
+    assert_eq!(codes.take(&second, last), alice());
     codes.decide("alice", &first, false);
     assert_eq!(codes.take(&second, last), None, "still being decided");
     codes.forget("alice");

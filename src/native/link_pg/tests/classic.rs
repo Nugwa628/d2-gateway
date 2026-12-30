@@ -100,7 +100,9 @@ pub(super) fn link_device<R: Rig>(
     account: &str,
     device: u8,
 ) -> Result<DeviceHolder, ClassicRefusal> {
-    rig.link(|l| l.device_link(account, key(device), "Phone", MAX_AGE))
+    let binding = rig.link(|l| l.read(|s| s.binding(account))).unwrap();
+    let owner = binding.map_or(PC, |b| b.user_hash);
+    rig.link(|l| l.device_link(account, &owner, key(device), "Phone", MAX_AGE))
         .unwrap()
 }
 
@@ -500,6 +502,39 @@ fn an_unbound_account_starts_without_the_devices_of_its_last_owner<R: Rig>(rig: 
         Err(ClassicRefusal::NotAllowed)
     );
     assert!(link_device(rig, "alice", 0x60).is_ok());
+}
+
+/// What an older gateway leaves behind when it unbinds the account and another identity binds it.
+pub(super) fn rebound_by_an_older_gateway<R: Rig>(rig: &mut R, account: &str, user_hash: [u8; 32]) {
+    rig.clock().advance(secs(1));
+    rig.link(|l| l.read(|s| s.delete_binding(account))).unwrap();
+    rig.link(|l| l.bind(account, user_hash)).unwrap();
+    assert!(
+        rig.link(|l| l.record_owner_proof(account, user_hash, 5))
+            .unwrap()
+    );
+}
+
+fn devices_of_an_earlier_binding_do_not_count<R: Rig>(rig: &mut R) {
+    for (n, user_hash) in [(0, [9; 32]), (1, PC)] {
+        // First of somebody else, then of the same identity before it bound the account again.
+        let account = ["alice", "carol"][n];
+        for tag in 0..MAX_DEVICES as u8 {
+            linked(rig, account, 0x20 + 0x10 * n as u8 + tag);
+        }
+        rebound_by_an_older_gateway(rig, account, user_hash);
+        let devices = rig.link(|l| l.devices(account)).unwrap();
+        assert_eq!(devices.len(), MAX_DEVICES);
+        assert!(devices.iter().all(|d| d.revoked_at.is_none()));
+        for tag in 0..MAX_DEVICES as u8 {
+            let linked = link_device(rig, account, 0x80 + 0x20 * n as u8 + tag);
+            assert!(linked.is_ok(), "{account} {tag} {linked:?}");
+        }
+        assert_eq!(
+            link_device(rig, account, 0x9F + 0x20 * n as u8),
+            Err(ClassicRefusal::TooManyDevices)
+        );
+    }
 }
 
 fn an_unbinding_leaves_a_seat_alone_until_the_device_is_revoked<R: Rig>(rig: &mut R) {
@@ -1049,6 +1084,7 @@ scenarios!(
     a_key_is_used_once_and_an_account_has_sixteen,
     unbinding_ends_a_device_for_good,
     an_unbound_account_starts_without_the_devices_of_its_last_owner,
+    devices_of_an_earlier_binding_do_not_count,
     an_unbinding_leaves_a_seat_alone_until_the_device_is_revoked,
     a_grant_checks_the_device_in_its_own_transaction,
     a_grant_refuses_a_device_that_is_no_longer_valid,

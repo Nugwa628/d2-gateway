@@ -1429,12 +1429,12 @@ impl Sitter {
         let policy = || policy.ok_or(result::LOGON_FAILED);
         Ok(match who {
             Principal::Unverified => return Err(result::LOGON_FAILED),
-            Principal::Owner(identity) => Self::Native {
-                identity_ref: identity_ref_from_user_hash(&identity.user_hash),
+            Principal::Owner(owner) => Self::Native {
+                identity_ref: identity_ref_from_user_hash(&owner.identity.user_hash),
             },
-            Principal::ClassicOwner { identity, channels } => Self::Classic {
+            Principal::ClassicOwner { owner, channels } => Self::Classic {
                 seat: ClassicSeat::RealmProof,
-                identity_ref: identity_ref_from_user_hash(&identity.user_hash),
+                identity_ref: identity_ref_from_user_hash(&owner.identity.user_hash),
                 capabilities: SeatCapabilities::classic(policy()?.channels & channels),
             },
             Principal::Device(device) => {
