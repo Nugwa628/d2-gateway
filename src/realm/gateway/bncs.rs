@@ -2,6 +2,7 @@
 //! access to the realm, and MCP obtains its identity from a separate handoff.
 
 use std::{
+    collections::VecDeque,
     io, mem,
     net::SocketAddrV4,
     sync::{
@@ -57,6 +58,8 @@ const INVALID_VERSION: u32 = 0x101;
 const MAX_PROFILE_TEXTS: usize = 64;
 /// The cookie of a connection's first server ping; each later one counts up.
 const FIRST_PING_COOKIE: u32 = 0x4c49_5601;
+/// How many unreturned server probe cookies are remembered so delayed pongs across intervening frames are never echoed.
+const MAX_REMEMBERED_PROBES: usize = 16;
 
 fn random_word() -> io::Result<u32> {
     getrandom::u32().map_err(|_| io::Error::other("gateway randomness unavailable"))
@@ -95,8 +98,8 @@ struct Heartbeat {
     last_activity: Instant,
     // The cookie and send time of the ping that is out.
     pending_ping: Option<(u32, Instant)>,
-    // Outlives `pending_ping`: a pong may arrive after another frame, and echoing it would bounce it for ever.
-    probe_cookie: Option<u32>,
+    // Outlives `pending_ping`: delayed pongs may arrive after intervening frames and later probes; echoing them can loop.
+    probe_cookies: VecDeque<u32>,
     next_cookie: u32,
 }
 
@@ -106,7 +109,7 @@ impl Heartbeat {
             liveness,
             last_activity: Instant::now(),
             pending_ping: None,
-            probe_cookie: None,
+            probe_cookies: VecDeque::new(),
             next_cookie: FIRST_PING_COOKIE,
         }
     }
@@ -117,9 +120,13 @@ impl Heartbeat {
         self.pending_ping = None;
     }
 
-    /// Whether `cookie` answers our own ping; such a pong is taken once and not echoed.
+    /// Whether `cookie` answers one of our own pings; each remembered cookie is taken once and not echoed.
     fn take_pong(&mut self, cookie: u32) -> bool {
-        self.probe_cookie.take_if(|sent| *sent == cookie).is_some()
+        let Some(pos) = self.probe_cookies.iter().position(|&sent| sent == cookie) else {
+            return false;
+        };
+        self.probe_cookies.remove(pos);
+        true
     }
 
     fn step(&mut self, config: LivenessConfig, now: Instant) -> LivenessAction {
@@ -141,7 +148,10 @@ impl Heartbeat {
         let cookie = self.next_cookie;
         self.next_cookie = cookie.wrapping_add(1).max(1);
         self.pending_ping = Some((cookie, now));
-        self.probe_cookie = Some(cookie);
+        if self.probe_cookies.len() == MAX_REMEMBERED_PROBES {
+            self.probe_cookies.pop_front();
+        }
+        self.probe_cookies.push_back(cookie);
         LivenessAction::SendPing(bs::Ping { cookie })
     }
 }

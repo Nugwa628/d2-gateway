@@ -1703,6 +1703,44 @@ fn a_pong_that_follows_another_frame_is_not_bounced_back() {
 }
 
 #[test]
+fn multiple_delayed_pongs_across_intervening_activity_are_consumed_without_looping() {
+    let service = crate::native::test_service();
+    let mut peer = Peer::new(service.address());
+    sign_in(&mut peer, "local");
+    let interval = LivenessConfig::default().ping_interval;
+    let mut cookies = Vec::new();
+    for _ in 0..3 {
+        let c = pinged(peer.session.liveness_step(Instant::now() + interval));
+        cookies.push(c);
+        // Intervening client traffic clears pending_ping before the pong arrives.
+        assert!(peer.send(bc::KeepAlive {}).unwrap().is_empty());
+    }
+    // Older delayed pongs arriving after newer probes must all be consumed once (never echoed).
+    for &c in &cookies {
+        assert!(peer.send(bc::Ping { cookie: c }).unwrap().is_empty());
+    }
+    // Once consumed, any subsequent Ping with that cookie is treated as a client-initiated ping.
+    assert_eq!(
+        peer.one(bc::Ping { cookie: cookies[0] }),
+        Server::Ping(bs::Ping { cookie: cookies[0] })
+    );
+    // Bounded storage: sending more than MAX_REMEMBERED_PROBES drops only the oldest cookie.
+    let mut overflow = Vec::new();
+    for _ in 0..=MAX_REMEMBERED_PROBES {
+        let c = pinged(peer.session.liveness_step(Instant::now() + interval));
+        overflow.push(c);
+        assert!(peer.send(bc::KeepAlive {}).unwrap().is_empty());
+    }
+    assert_eq!(
+        peer.one(bc::Ping { cookie: overflow[0] }),
+        Server::Ping(bs::Ping { cookie: overflow[0] })
+    );
+    for &c in &overflow[1..] {
+        assert!(peer.send(bc::Ping { cookie: c }).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn an_unanswered_ping_ends_the_sign_in() {
     let service = crate::native::test_service();
     let mut peer = Peer::new(service.address());

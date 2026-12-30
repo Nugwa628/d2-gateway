@@ -242,8 +242,20 @@ fn lock_games(games: &Mutex<games::Games>) -> io::Result<MutexGuard<'_, games::G
         .map_err(|_| io::Error::other("gateway games unavailable"))
 }
 
+fn is_peer_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
 impl Gateway {
-    /// Runs one lobby stream to its end; a QUIC stream that ends well is drained so its final reply arrives.
+    /// Runs one lobby stream to its end; a QUIC stream is drained unless the peer is already gone.
     fn session(
         &self,
         mut stream: PeerStream,
@@ -251,8 +263,10 @@ impl Gateway {
         origin: Option<limits::Origin>,
     ) -> io::Result<()> {
         let result = self.serve_stream(&mut stream, protocol, origin);
-        // A failed stream has no peer to flush to, and draining it would only delay the close.
-        if result.is_ok() && stream.is_quic() {
+        // Only bypass draining on watchdog timeout or confirmed transport loss so a reply written
+        // before a protocol error in the same read still flushes cleanly.
+        let peer_gone = result.as_ref().is_err_and(is_peer_gone);
+        if !peer_gone && stream.is_quic() {
             let _ = stream.finish_and_drain(FINAL_DRAIN);
         }
         result
