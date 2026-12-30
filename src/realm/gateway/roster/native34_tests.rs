@@ -170,8 +170,8 @@ pub(in crate::realm::gateway) fn fixture_encoder(summary: &CharacterSummary, cou
 
 pub(in crate::realm::gateway) fn native(encode_d2r: Option<Encoder>) -> Profile<'static> {
     Profile::Native34 {
-        inspect: &inspect,
-        starter: Some(&factory),
+        inspect: &|bytes| Ok(inspect(bytes)),
+        starter: Some(&|request, edition, now| Ok(factory(request, edition, now))),
         encode_d2r,
         expected_save_version: DEFAULT_VERSION,
     }
@@ -179,8 +179,8 @@ pub(in crate::realm::gateway) fn native(encode_d2r: Option<Encoder>) -> Profile<
 
 fn native_extended(encode_d2r: Option<Encoder>) -> Profile<'static> {
     Profile::Native34 {
-        inspect: &inspect_extended,
-        starter: Some(&factory_extended),
+        inspect: &|bytes| Ok(inspect_extended(bytes)),
+        starter: Some(&|request, edition, now| Ok(factory_extended(request, edition, now))),
         encode_d2r,
         expected_save_version: EXTENDED_VERSION,
     }
@@ -212,7 +212,7 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
         profile.target_edition(&classic_req, false),
         Some(game_version::CLASSIC)
     );
-    assert!(profile.starter_image(&classic_req, game_version::CLASSIC, 1).is_some());
+    assert!(profile.starter_image(&classic_req, game_version::CLASSIC, 1).unwrap().is_some());
     // Without ROTW_DLC, Warlock (class 7) is refused and Expansion creates edition 2.
     assert_eq!(
         profile.target_edition(&request("River", 7), false),
@@ -231,14 +231,14 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
         encode_character(&wrong, count)
     };
     reject(native(Some(wrong_encoder)), &mut store, &req);
-    let wrong_class = |_: &mc::CharCreate, ed, _: u32| factory(&request("River", 6), ed, 0);
-    let wrong_name = |_: &mc::CharCreate, ed, _: u32| factory(&request("Other", 7), ed, 0);
+    let wrong_class = |_: &mc::CharCreate, ed, _: u32| Ok(factory(&request("River", 6), ed, 0));
+    let wrong_name = |_: &mc::CharCreate, ed, _: u32| Ok(factory(&request("Other", 7), ed, 0));
     let wrong_flags = |req: &mc::CharCreate, ed, _: u32| {
         let mut save = fixture_with_edition(req, ed);
         save.head.header.status |= char_flags::HARDCORE as u8;
-        save.encode_native(&Empty).ok()
+        Ok(save.encode_native(&Empty).ok())
     };
-    let failed = |_: &mc::CharCreate, _: u8, _: u32| None::<Vec<u8>>;
+    let failed = |_: &mc::CharCreate, _: u8, _: u32| Ok(None);
     let factories: [Option<&Starter<'_>>; 5] = [
         None,
         Some(&failed),
@@ -249,7 +249,7 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
     for starter in factories {
         reject(
             Profile::Native34 {
-                inspect: &inspect,
+                inspect: &|bytes| Ok(inspect(bytes)),
                 starter,
                 encode_d2r: Some(fixture_encoder),
                 expected_save_version: DEFAULT_VERSION,
@@ -262,7 +262,7 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
         let req = request("River", class);
         assert!(profile.accepts(&req));
         assert_eq!(
-            profile.starter_image(&req, game_version::WARLOCK, 1).unwrap(),
+            profile.starter_image(&req, game_version::WARLOCK, 1).unwrap().unwrap(),
             factory(&req, game_version::WARLOCK, 1).unwrap()
         );
     }
@@ -292,7 +292,7 @@ fn native_baal_requires_the_matching_bank_and_unlocked_difficulty() {
                 bytes: image.encode_native(&Empty).unwrap(),
                 version: 17,
             };
-            let hero = native(None).read_character("river", &save).unwrap();
+            let hero = native(None).read_character("river", &save).unwrap().unwrap();
             assert_eq!(hero.native_baal, Some(expected));
             let mut allowed = expected;
             allowed[unlocked..].fill(false);
@@ -311,24 +311,25 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
         bytes: image.encode_native(&Empty).unwrap(),
         version: 17,
     };
-    assert!(Profile::Legacy.read_character("River", &save).is_none());
-    assert!(profile.read_character("Other", &save).is_none());
+    assert!(Profile::Legacy.read_character("River", &save).unwrap().is_none());
+    assert!(profile.read_character("Other", &save).unwrap().is_none());
     assert_eq!(
         profile
-            .read_character("river", &save)
+            .read_character("river", &save).unwrap()
             .unwrap()
             .native_terror_difficulties(),
         Some([true, false, false])
     );
     let row = inspect(&save.bytes).unwrap();
     let unknown_act = |_: &[u8]| {
-        Some(Inspected {
+        Ok(Some(Inspected {
             act: None,
             ..row.clone()
-        })
+        }))
     };
     assert_eq!(
         native34::character("River", &save, &unknown_act, None, DEFAULT_VERSION)
+            .unwrap()
             .unwrap()
             .act,
         None
@@ -376,11 +377,12 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
         },
     ] {
         assert!(
-            native34::character("River", &save, &|_| Some(invalid.clone()), None, DEFAULT_VERSION)
+            native34::character("River", &save, &|_| Ok(Some(invalid.clone())), None, DEFAULT_VERSION)
+                .unwrap()
                 .is_none()
         );
     }
-    assert!(native34::character("River", &save, &|_| None, None, DEFAULT_VERSION).is_none());
+    assert!(native34::character("River", &save, &|_| Ok(None), None, DEFAULT_VERSION).unwrap().is_none());
     let mut other = fixture(&req);
     let HeaderLadder::LadderV104(ladder) = &mut other.head.header.ladder else {
         panic!()
@@ -390,7 +392,7 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
     save.bytes = other.encode_native(&Empty).unwrap();
     // Valid Expansion (edition 2) character is accepted with edition 2.
     assert_eq!(
-        profile.read_character("River", &save).unwrap().edition,
+        profile.read_character("River", &save).unwrap().unwrap().edition,
         game_version::EXPANSION
     );
     // Warlock (class 7) patched into an Expansion (edition 2) image is rejected.
@@ -400,18 +402,18 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
     let sum = checksum(&patched);
     patched[12..16].copy_from_slice(&sum.to_le_bytes());
     save.bytes = patched;
-    assert!(profile.read_character("River", &save).is_none());
+    assert!(profile.read_character("River", &save).unwrap().is_none());
     save.bytes = starter(&req, 0);
-    assert!(profile.read_character("River", &save).is_none());
+    assert!(profile.read_character("River", &save).unwrap().is_none());
     save.bytes = image.encode_native(&Empty).unwrap();
     save.bytes[12] ^= 1;
-    assert!(profile.read_character("River", &save).is_none());
+    assert!(profile.read_character("River", &save).unwrap().is_none());
     save.bytes.pop();
     let len = save.bytes.len() as u32;
     save.bytes[8..12].copy_from_slice(&len.to_le_bytes());
     let sum = checksum(&save.bytes);
     save.bytes[12..16].copy_from_slice(&sum.to_le_bytes());
-    assert!(profile.read_character("River", &save).is_none());
+    assert!(profile.read_character("River", &save).unwrap().is_none());
 }
 
 #[test]
@@ -430,10 +432,10 @@ fn native_roster_checks_length_before_inspection() {
         };
         let inspect = |bytes: &[u8]| {
             assert_eq!(bytes.len(), 1_048_575);
-            Some(row.clone())
+            Ok(Some(row.clone()))
         };
         assert_eq!(
-            native34::character("River", &save, &inspect, None, DEFAULT_VERSION).is_some(),
+            native34::character("River", &save, &inspect, None, DEFAULT_VERSION).unwrap().is_some(),
             len == 1_048_575
         );
         image = save.bytes;
@@ -757,9 +759,9 @@ fn native_extended_save_version_accepts_extended_and_rejects_vanilla() -> io::Re
 
     // Extended profile reads the extended save; vanilla profile refuses it.
     let loaded = store.load_character(b"Owner", b"ExtHero")?.unwrap();
-    let hero = ext_profile.read_character("ExtHero", &loaded).unwrap();
+    let hero = ext_profile.read_character("ExtHero", &loaded).unwrap().unwrap();
     assert_eq!(hero.edition, game_version::EXPANSION);
-    assert!(vanilla_profile.read_character("ExtHero", &loaded).is_none());
+    assert!(vanilla_profile.read_character("ExtHero", &loaded).unwrap().is_none());
 
     // Extended saves support levels up to 127 (e.g. level 120).
     let mut high_level =
@@ -771,7 +773,7 @@ fn native_extended_save_version_accepts_extended_and_rejects_vanilla() -> io::Re
         version: 2,
     };
     assert_eq!(
-        ext_profile.read_character("ExtHero", &high_save).unwrap().level,
+        ext_profile.read_character("ExtHero", &high_save).unwrap().unwrap().level,
         120
     );
 
@@ -781,7 +783,7 @@ fn native_extended_save_version_accepts_extended_and_rejects_vanilla() -> io::Re
         bytes: v105_bytes,
         version: 3,
     };
-    assert!(ext_profile.read_character("ExtHero", &v105_save).is_none());
-    assert!(vanilla_profile.read_character("ExtHero", &v105_save).is_some());
+    assert!(ext_profile.read_character("ExtHero", &v105_save).unwrap().is_none());
+    assert!(vanilla_profile.read_character("ExtHero", &v105_save).unwrap().is_some());
     Ok(())
 }

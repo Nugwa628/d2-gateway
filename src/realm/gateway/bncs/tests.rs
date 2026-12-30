@@ -873,9 +873,9 @@ fn enter_chat_builds_authoritative_statstrings_for_classic_expansion_and_rotw_wa
         })
     }
 
-    let starter_fn = |req: &mc::CharCreate, edition: u8, _: u32| Some(build_native_save(req, edition));
+    let starter_fn = |req: &mc::CharCreate, edition: u8, _: u32| Ok(Some(build_native_save(req, edition)));
     let profile = roster::Profile::Native34 {
-        inspect: &inspect_native,
+        inspect: &|bytes| Ok(inspect_native(bytes)),
         starter: Some(&starter_fn),
         encode_d2r: Some(encode_character_d2r),
         expected_save_version: DEFAULT_VERSION,

@@ -23,8 +23,22 @@ pub(super) fn character(
     inspect: &Inspector<'_>,
     encode_d2r: Option<Encoder>,
     expected_save_version: u32,
-) -> Option<Character> {
-    let bytes = &save.bytes;
+) -> io::Result<Option<Character>> {
+    let Some(head) = checked_head(name, &save.bytes, encode_d2r, expected_save_version) else {
+        return Ok(None);
+    };
+    let Some(row) = inspect(&save.bytes)? else {
+        return Ok(None);
+    };
+    Ok(inspected(name, save.version, &head, row, encode_d2r))
+}
+
+fn checked_head(
+    name: &str,
+    bytes: &[u8],
+    encode_d2r: Option<Encoder>,
+    expected_save_version: u32,
+) -> Option<D2rHead> {
     // The store's character length upper bound is exclusive. Apply it to
     // factory output before handing that output to the inspector as well.
     if !Namespace::Native34.save_lengths().contains(&bytes.len()) {
@@ -54,12 +68,24 @@ pub(super) fn character(
     {
         return None;
     }
+    Some(head)
+}
 
+fn inspected(
+    name: &str,
+    revision: u64,
+    head: &D2rHead,
+    row: Inspected,
+    encode_d2r: Option<Encoder>,
+) -> Option<Character> {
+    let h = &head.header;
+    let HeaderLadder::LadderV104(ladder) = &h.ladder else {
+        return None;
+    };
     // From version 104 the edition determines expansion, independent of status bit 5.
     let expansion = ladder.game_version != game_version::CLASSIC;
     let flags = (if expansion { char_flags::EXPANSION } else { 0 })
         | (u16::from(h.status) & (MODES | char_flags::DEAD));
-    let row = inspect(bytes)?;
     if row.version != h.version
         || row.edition != ladder.game_version
         || !row.name.eq_ignore_ascii_case(name)
@@ -95,7 +121,7 @@ pub(super) fn character(
         edition: row.edition,
         max_difficulty: row.max_difficulty,
         act: row.act,
-        revision: save.version,
+        revision,
         native_baal,
         summary,
     })

@@ -32,9 +32,9 @@ use crate::realm::{
 const NEW: u8 = 1;
 const MODES: u16 = char_flags::HARDCORE | char_flags::EXPANSION | char_flags::LADDER;
 
-/// The server supplies a complete save for `(request, edition, now)` or declines creation.
+/// The server supplies a complete save for `(request, edition, now)` or declines creation. An error is no verdict.
 pub(in crate::realm) type Starter<'a> =
-    dyn Fn(&mc::CharCreate, u8, u32) -> Option<Vec<u8>> + Sync + 'a;
+    dyn Fn(&mc::CharCreate, u8, u32) -> io::Result<Option<Vec<u8>>> + Sync + 'a;
 
 /// Successful table-aware inspection of the exact bytes supplied by the gateway.
 #[derive(Clone, Debug)]
@@ -52,7 +52,9 @@ pub(in crate::realm) struct Inspected {
     pub(in crate::realm) colors: [u8; 11],
 }
 
-pub(in crate::realm) type Inspector<'a> = dyn Fn(&[u8]) -> Option<Inspected> + Sync + 'a;
+/// `None` refuses the save. An error is no verdict. Both this and `Starter` may wait: never call them with a lock held.
+pub(in crate::realm) type Inspector<'a> =
+    dyn Fn(&[u8]) -> io::Result<Option<Inspected>> + Sync + 'a;
 pub(in crate::realm) type Encoder = fn(&CharacterSummary, u16) -> WireResult<CBytes>;
 
 /// Chosen by the realm, never inferred from requests or saved bytes. Use a separate
@@ -233,6 +235,52 @@ pub(super) fn list(
     Profile::Legacy.list(store, account, request)
 }
 
+/// Store the save of [`Profile::new_character`].
+pub(super) fn add(
+    store: &mut Store,
+    account: &str,
+    name: &str,
+    image: &[u8],
+) -> io::Result<ms::CharCreate> {
+    let created = store.change_roster(account, name, MAX_CHARACTER_ACTS, image, None)?;
+    Ok(ms::CharCreate {
+        result: if created {
+            result::OK
+        } else {
+            result::CHAR_EXISTS
+        },
+    })
+}
+
+/// Delete what [`Profile::find`] found; `false` when it has changed since.
+pub(super) fn remove(
+    store: &mut Store,
+    account: &str,
+    hero: &Character,
+    save: &LoadedCharacter,
+) -> io::Result<bool> {
+    store.change_roster(
+        account,
+        &hero.name,
+        MAX_CHARACTER_ACTS,
+        &save.bytes,
+        Some(save.version),
+    )
+}
+
+/// Whether the store still has the character as it was found.
+pub(super) fn unchanged(
+    store: &mut Store,
+    account: &str,
+    name: &str,
+    revision: u64,
+) -> io::Result<bool> {
+    Ok(store
+        .roster(account, MAX_CHARACTER_ACTS)?
+        .iter()
+        .any(|(row_name, save)| row_name == name && save.version == revision))
+}
+
 impl Profile<'_> {
     fn target_edition(self, request: &mc::CharCreate, rotw_allowed: bool) -> Option<u8> {
         use d2_save::d2r::game_version;
@@ -277,30 +325,40 @@ impl Profile<'_> {
         self.target_edition(request, true).is_some()
     }
 
-    fn starter_image(self, request: &mc::CharCreate, edition: u8, now: u32) -> Option<Vec<u8>> {
+    fn starter_image(
+        self,
+        request: &mc::CharCreate,
+        edition: u8,
+        now: u32,
+    ) -> io::Result<Option<Vec<u8>>> {
         match self {
-            Self::Legacy => Some(starter(request, now)),
+            Self::Legacy => Ok(Some(starter(request, now))),
             Self::Native34 { starter, .. } => {
-                let image = LoadedCharacter {
-                    bytes: (starter?)(request, edition, now)?,
-                    version: 0,
+                let Some(starter) = starter else {
+                    return Ok(None);
                 };
-                let hero = self.read_character(&request.name, &image)?;
-                (u32::from(hero.summary.class) == request.character_class
+                let Some(bytes) = starter(request, edition, now)? else {
+                    return Ok(None);
+                };
+                let image = LoadedCharacter { bytes, version: 0 };
+                let Some(hero) = self.read_character(&request.name, &image)? else {
+                    return Ok(None);
+                };
+                Ok((u32::from(hero.summary.class) == request.character_class
                     && hero.flags == (request.flags & !native34::FLAG_ROTW)
                     && hero.edition == edition
                     && hero.level == 1
                     && hero.summary.title_progression() == 0
                     && hero.max_difficulty == 0
                     && hero.act.is_none_or(|act| act == 0))
-                .then_some(image.bytes)
+                .then_some(image.bytes))
             }
         }
     }
 
-    fn read_character(self, name: &str, save: &LoadedCharacter) -> Option<Character> {
+    fn read_character(self, name: &str, save: &LoadedCharacter) -> io::Result<Option<Character>> {
         match self {
-            Self::Legacy => character(name, save),
+            Self::Legacy => Ok(character(name, save)),
             Self::Native34 {
                 inspect,
                 encode_d2r,
@@ -320,6 +378,7 @@ impl Profile<'_> {
         self.create_with_entitlement(store, account, request, true)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn create_with_entitlement(
         self,
         store: &mut Store,
@@ -327,10 +386,23 @@ impl Profile<'_> {
         request: &mc::CharCreate,
         rotw_allowed: bool,
     ) -> io::Result<ms::CharCreate> {
-        let Some(edition) = self.target_edition(request, rotw_allowed) else {
-            return Ok(ms::CharCreate {
+        match self.new_character(account, request, rotw_allowed)? {
+            Some(image) => add(store, account, &request.name, &image),
+            None => Ok(ms::CharCreate {
                 result: result::CHAR_INVALID_NAME,
-            });
+            }),
+        }
+    }
+
+    /// The save for [`add`], or `None` when the request is refused.
+    pub(super) fn new_character(
+        self,
+        account: &str,
+        request: &mc::CharCreate,
+        rotw_allowed: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(edition) = self.target_edition(request, rotw_allowed) else {
+            return Ok(None);
         };
         let allowed_flags = match self {
             Self::Legacy => MODES,
@@ -339,67 +411,59 @@ impl Profile<'_> {
         if !valid_identity(account.as_bytes(), request.name.as_bytes())
             || request.flags & !allowed_flags != 0
         {
-            return Ok(ms::CharCreate {
-                result: result::CHAR_INVALID_NAME,
-            });
+            return Ok(None);
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let now = u32::try_from(now.as_secs()).map_err(io::Error::other)?;
-        let Some(image) = self.starter_image(request, edition, now) else {
-            return Ok(ms::CharCreate {
-                result: result::CHAR_INVALID_NAME,
-            });
-        };
-        let created =
-            store.change_roster(account, &request.name, MAX_CHARACTER_ACTS, &image, None)?;
-        Ok(ms::CharCreate {
-            result: if created {
-                result::OK
-            } else {
-                result::CHAR_EXISTS
-            },
-        })
+        self.starter_image(request, edition, now)
     }
 
     pub(super) fn entries(self, store: &mut Store, account: &str) -> io::Result<Vec<Character>> {
-        Ok(store
+        store
             .roster(account, MAX_CHARACTER_ACTS)?
             .into_iter()
-            .filter_map(|(name, save)| self.read_character(&name, &save))
-            .collect())
+            .filter_map(|(name, save)| self.read_character(&name, &save).transpose())
+            .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn delete(
         self,
         store: &mut Store,
         account: &str,
         request: &mc::CharDelete,
     ) -> io::Result<ms::CharDelete> {
-        let mut reply = ms::CharDelete {
-            request_id: request.request_id,
-            result: result::CHAR_DELETE_NOT_FOUND,
+        let deleted = match self.find(store, account, &request.name)? {
+            Some((hero, save)) => remove(store, account, &hero, &save)?,
+            None => false,
         };
+        Ok(ms::CharDelete {
+            request_id: request.request_id,
+            result: if deleted {
+                result::OK
+            } else {
+                result::CHAR_DELETE_NOT_FOUND
+            },
+        })
+    }
+
+    /// One character of the account and its save. Only this one is inspected.
+    pub(super) fn find(
+        self,
+        store: &mut Store,
+        account: &str,
+        name: &str,
+    ) -> io::Result<Option<(Character, LoadedCharacter)>> {
         let Some((name, save)) = store
             .roster(account, MAX_CHARACTER_ACTS)?
             .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&request.name))
+            .find(|(row_name, _)| row_name.eq_ignore_ascii_case(name))
         else {
-            return Ok(reply);
+            return Ok(None);
         };
-        if self.read_character(&name, &save).is_some()
-            && store.change_roster(
-                account,
-                &name,
-                MAX_CHARACTER_ACTS,
-                &save.bytes,
-                Some(save.version),
-            )?
-        {
-            reply.result = result::OK;
-        }
-        Ok(reply)
+        Ok(self.read_character(&name, &save)?.map(|hero| (hero, save)))
     }
 
     pub(super) fn logon(
@@ -408,13 +472,7 @@ impl Profile<'_> {
         account: &str,
         request: &mc::CharLogon,
     ) -> io::Result<(ms::CharLogon, Option<Character>)> {
-        // Only inspect the selected account row. A game refresh can run on every request.
-        let selected = store
-            .roster(account, MAX_CHARACTER_ACTS)?
-            .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&request.name))
-            .and_then(|(name, save)| self.read_character(&name, &save));
-        let Some(character) = selected else {
+        let Some((character, _)) = self.find(store, account, &request.name)? else {
             return Ok((
                 ms::CharLogon {
                     result: result::CHAR_NOT_FOUND,
@@ -450,14 +508,7 @@ impl Profile<'_> {
         account: &str,
         name: &str,
     ) -> io::Result<Option<(String, Vec<u8>)>> {
-        let Some((canonical, save)) = store
-            .roster(account, MAX_CHARACTER_ACTS)?
-            .into_iter()
-            .find(|(row_name, _)| row_name.eq_ignore_ascii_case(name))
-        else {
-            return Ok(None);
-        };
-        let Some(hero) = self.read_character(&canonical, &save) else {
+        let Some((hero, _)) = self.find(store, account, name)? else {
             return Ok(None);
         };
         let blob = self.character_statstring(&hero.summary, 1)?.0;

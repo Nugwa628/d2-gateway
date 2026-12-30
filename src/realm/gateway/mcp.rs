@@ -16,7 +16,7 @@ use d2_bnet::{
 };
 
 use super::{
-    bncs, chat, games,
+    bncs, characters, chat, games,
     limits::{Limits, Origin},
     lock_games, roster,
 };
@@ -165,7 +165,7 @@ struct Selection {
 // One gateway owns the lobby. A long game can commit several checkpoints
 // between MCP requests. Remember which handoff may span those revisions, and
 // revoke it when any connection replaces the name. The session owns the token,
-// so dropped sockets leave no live grants. Access is serialized with Games.
+// so dropped sockets leave no live grants. Changes are serialized with Games.
 type Handoffs = BTreeMap<String, Weak<()>>;
 static HANDOFFS: Mutex<Handoffs> = Mutex::new(BTreeMap::new());
 
@@ -414,28 +414,14 @@ impl<'a> Session<'a> {
                     account,
                     &lobby.principal,
                 )?;
-                let mut held = lock_games(games)?;
-                Server::TerrorZones(if held.is_linked() {
-                    // Link mode never holds the lobby across a node round trip.
-                    drop(held);
-                    lobby.terror_request(
-                        request,
-                        store,
-                        games::Access::Shared(games),
-                        profile,
-                        rotw_allowed,
-                        &pref,
-                    )?
-                } else {
-                    lobby.terror_request(
-                        request,
-                        store,
-                        games::Access::Held(&mut held),
-                        profile,
-                        rotw_allowed,
-                        &pref,
-                    )?
-                })
+                Server::TerrorZones(lobby.terror_request(
+                    request,
+                    store,
+                    games,
+                    profile,
+                    rotw_allowed,
+                    &pref,
+                )?)
             }
             Client::CharacterActs(request)
                 if lobby.listed && request.version == mc::CHARACTER_ACTS_VERSION =>
@@ -466,19 +452,23 @@ impl<'a> Session<'a> {
                     account,
                     &lobby.principal,
                 )?;
-                let mut games = lock_games(games)?;
-                let created = if lobby.principal.classic()
-                    && request.character_class == u32::from(roster::WARLOCK)
-                {
-                    ms::CharCreate {
-                        result: result::CHAR_INVALID_NAME,
-                    }
-                } else if games.name_busy(&request.name)? {
-                    ms::CharCreate {
-                        result: result::CHAR_EXISTS,
-                    }
+                let refused = |result| ms::CharCreate { result };
+                let warlock = request.character_class == u32::from(roster::WARLOCK);
+                let image = if lobby.principal.classic() && warlock {
+                    Err(refused(result::CHAR_INVALID_NAME))
+                } else if lock_games(games)?.name_busy(&request.name)? {
+                    Err(refused(result::CHAR_EXISTS))
                 } else {
-                    profile.create_with_entitlement(store, account, &request, rotw_allowed)?
+                    profile
+                        .new_character(account, &request, rotw_allowed)?
+                        .ok_or(refused(result::CHAR_INVALID_NAME))
+                };
+                let mut games = lock_games(games)?;
+                let created = match image {
+                    // The name may have come into a game since.
+                    Ok(_) if games.name_busy(&request.name)? => refused(result::CHAR_EXISTS),
+                    Ok(image) => roster::add(store, account, &request.name, &image)?,
+                    Err(refusal) => refusal,
                 };
                 if created.result == result::OK {
                     lobby.terror.invalidate();
@@ -487,18 +477,24 @@ impl<'a> Session<'a> {
                 created.into()
             }
             Client::CharDelete(request) => {
+                let found = profile
+                    .find(store, account, &request.name)?
+                    .filter(|(hero, _)| lobby.plays(hero));
                 let mut games = lock_games(games)?;
-                let deleted = if games.name_busy(&request.name)?
-                    || lobby.principal.classic()
-                        && profile.entries(store, account)?.iter().any(|hero| {
-                            hero.name.eq_ignore_ascii_case(&request.name) && !lobby.plays(hero)
-                        }) {
-                    ms::CharDelete {
-                        request_id: request.request_id,
-                        result: result::CHAR_DELETE_NOT_FOUND,
+                let gone = match &found {
+                    Some((hero, save)) => {
+                        !games.name_busy(&request.name)?
+                            && roster::remove(store, account, hero, save)?
                     }
-                } else {
-                    profile.delete(store, account, &request)?
+                    None => false,
+                };
+                let deleted = ms::CharDelete {
+                    request_id: request.request_id,
+                    result: if gone {
+                        result::OK
+                    } else {
+                        result::CHAR_DELETE_NOT_FOUND
+                    },
                 };
                 if deleted.result == result::OK {
                     lobby.terror.invalidate();
@@ -517,7 +513,14 @@ impl<'a> Session<'a> {
             }
             Client::CharLogon(request) => {
                 lobby.selection = None;
-                let (mut reply, mut hero) = profile.logon(store, account, &request)?;
+                let (mut reply, mut hero) = match profile.logon(store, account, &request) {
+                    Err(error) if characters::is_unavailable(&error) => {
+                        eprintln!("{error}");
+                        let result = result::LOGON_FAILED;
+                        (ms::CharLogon { result }, None)
+                    }
+                    answer => answer?,
+                };
                 if hero.as_ref().is_some_and(|hero| !lobby.plays(hero)) {
                     reply.result = result::LOGON_FAILED;
                     hero = None;
@@ -626,8 +629,6 @@ impl<'a> Session<'a> {
                         .into(),
                     ]);
                 }
-                // Serialize roster mutations with the ownership check and the
-                // backend request, including requests from other connections.
                 let rotw_allowed = Self::rotw_allowed(
                     profile,
                     rotw_enabled,
@@ -636,29 +637,7 @@ impl<'a> Session<'a> {
                     account,
                     &lobby.principal,
                 )?;
-                let mut held = lock_games(games)?;
-                if held.is_linked() {
-                    // Link mode never holds the lobby across a node round trip.
-                    drop(held);
-                    return lobby.game(
-                        message,
-                        store,
-                        games::Access::Shared(games),
-                        profile,
-                        rotw_allowed,
-                        &seat,
-                        &pref,
-                    );
-                }
-                return lobby.game(
-                    message,
-                    store,
-                    games::Access::Held(&mut held),
-                    profile,
-                    rotw_allowed,
-                    &seat,
-                    &pref,
-                );
+                return lobby.game(message, store, games, profile, rotw_allowed, &seat, &pref);
             }
             Client::CharUpgrade(_) => ms::CharUpgrade {
                 result: result::CHAR_NOT_FOUND,
@@ -688,7 +667,7 @@ impl Lobby {
         &mut self,
         request: mc::TerrorZones,
         store: &mut Store,
-        mut games: games::Access<'_>,
+        games: &Mutex<games::Games>,
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
         pref: &games::CreatePreference,
@@ -697,11 +676,16 @@ impl Lobby {
             mc::TerrorZones::Eligibility { nonce } => {
                 self.terror.confirmed.clear();
                 let rows = if self.terror.listed_names.is_some() {
-                    let roster = profile.entries(store, &self.account)?;
-                    self.terror.confirm(roster.into_iter().map(|hero| {
-                        let mask = terror_mask(hero.native_terror_difficulties());
-                        (hero.name, hero.revision, mask)
-                    }))
+                    match profile.entries(store, &self.account) {
+                        Err(error) if characters::is_unavailable(&error) => {
+                            eprintln!("{error}");
+                            None
+                        }
+                        roster => self.terror.confirm(roster?.into_iter().map(|hero| {
+                            let mask = terror_mask(hero.native_terror_difficulties());
+                            (hero.name, hero.revision, mask)
+                        })),
+                    }
                 } else {
                     None
                 };
@@ -734,7 +718,10 @@ impl Lobby {
                             game: refused(result::GAME_SERVERS_DOWN),
                         });
                     }
-                    match self.refresh(store, profile)? {
+                    let selected = self.refresh(store, profile)?;
+                    let mut held = local_games(games)?;
+                    let mut games = access(games, &mut held);
+                    match still_selected(store, &games, selected)? {
                         Ok(hero) if self.terror.matches(&hero) => games.create_as(
                             &self.principal,
                             &hero,
@@ -762,29 +749,44 @@ impl Lobby {
             .is_some_and(|limits| !take(limits, &self.account))
     }
 
+    /// The selected hero as the store has it now. Only a verdict ends the selection, never an error. May wait for a
+    /// helper process, so no lock may be held.
     fn refresh(
         &mut self,
         store: &mut Store,
         profile: roster::Profile<'_>,
     ) -> io::Result<Result<games::Selected, u32>> {
-        let Some(mut selection) = self.selection.take() else {
+        let Some(selection) = &self.selection else {
             return Ok(Err(result::LOGON_FAILED));
         };
         let request = mc::CharLogon {
             name: selection.name.clone(),
         };
-        let (reply, hero) = profile.logon(store, &self.account, &request)?;
-        let Some(hero) = hero else {
-            return Ok(Err(reply.result));
+        let (reply, hero) = match profile.logon(store, &self.account, &request) {
+            Err(error) if characters::is_unavailable(&error) => {
+                eprintln!("{error}");
+                return Ok(Err(result::GAME_SERVERS_DOWN));
+            }
+            answer => answer?,
         };
-        if !self.plays(&hero) {
-            return Ok(Err(result::LOGON_FAILED));
+        let verdict = match hero {
+            None => Err(reply.result),
+            Some(hero) if !self.plays(&hero) => Err(result::LOGON_FAILED),
+            Some(hero) if hero.name != selection.name || !selection.accepts(hero.revision)? => {
+                Err(result::CHAR_NOT_FOUND)
+            }
+            Some(hero) => Ok(hero),
+        };
+        let hero = match verdict {
+            Ok(hero) => hero,
+            Err(refusal) => {
+                self.selection = None;
+                return Ok(Err(refusal));
+            }
+        };
+        if let Some(selection) = &mut self.selection {
+            selection.revision = hero.revision;
         }
-        if hero.name != selection.name || !selection.accepts(hero.revision)? {
-            return Ok(Err(result::CHAR_NOT_FOUND));
-        }
-        selection.revision = hero.revision;
-        self.selection = Some(selection);
         Ok(Ok(games::Selected {
             account: self.account.to_string(),
             revision: hero.revision,
@@ -801,7 +803,7 @@ impl Lobby {
         &mut self,
         message: Client,
         store: &mut Store,
-        mut games: games::Access<'_>,
+        games: &Mutex<games::Games>,
         profile: roster::Profile<'_>,
         rotw_allowed: bool,
         seat: &games::Seat,
@@ -831,6 +833,9 @@ impl Lobby {
             _ => {}
         }
         let selected = self.refresh(store, profile)?;
+        let mut held = local_games(games)?;
+        let mut games = access(games, &mut held);
+        let selected = still_selected(store, &games, selected)?;
         let reply: Server = match message {
             Client::GameList(request) => {
                 let list = match selected {
@@ -922,6 +927,38 @@ impl Lobby {
         };
         Ok(vec![reply])
     }
+}
+
+/// The lobby for a whole request, or `None` in link mode, which never holds it across a node round trip.
+fn local_games(games: &Mutex<games::Games>) -> io::Result<Option<MutexGuard<'_, games::Games>>> {
+    let held = lock_games(games)?;
+    Ok((!held.is_linked()).then_some(held))
+}
+
+fn access<'a>(
+    games: &'a Mutex<games::Games>,
+    held: &'a mut Option<MutexGuard<'_, games::Games>>,
+) -> games::Access<'a> {
+    match held {
+        Some(held) => games::Access::Held(held),
+        None => games::Access::Shared(games),
+    }
+}
+
+/// The hero was read before the lock. A local game has no lease that would notice a change since; a linked one has.
+fn still_selected(
+    store: &mut Store,
+    games: &games::Access<'_>,
+    selected: Result<games::Selected, u32>,
+) -> io::Result<Result<games::Selected, u32>> {
+    Ok(match (games, selected) {
+        (games::Access::Held(_), Ok(hero))
+            if !roster::unchanged(store, &hero.account, &hero.name, hero.revision)? =>
+        {
+            Err(result::GAME_SERVERS_DOWN)
+        }
+        (_, selected) => selected,
+    })
 }
 
 /// A request that waits for a node, which must never hold up the end of a sign-in.
@@ -1069,7 +1106,7 @@ mod tests {
             Namespace::Native34,
         ));
         peer.session.profile = roster::Profile::Native34 {
-            inspect: &|_| None,
+            inspect: &|_| Ok(None),
             starter: None,
             encode_d2r: None,
             expected_save_version: d2_save::d2r::DEFAULT_VERSION,
@@ -1188,8 +1225,8 @@ mod tests {
         // Simulate a misplaced legacy record and selection. Even the refresh
         // before game creation must use the native inspector.
         peer.session.profile = roster::Profile::Native34 {
-            inspect: &|_| None,
-            starter: Some(&|_, _, _| None),
+            inspect: &|_| Ok(None),
+            starter: Some(&|_, _, _| Ok(None)),
             encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
             expected_save_version: d2_save::d2r::DEFAULT_VERSION,
         };
@@ -1934,8 +1971,8 @@ mod tests {
             .session
             .with_maintenance_mode(rig.hub.maintenance_flag());
         peer.session.profile = roster::Profile::Native34 {
-            inspect: &tz_inspect,
-            starter: Some(&tz_starter),
+            inspect: &|bytes| Ok(tz_inspect(bytes)),
+            starter: Some(&|request, edition, now| Ok(tz_starter(request, edition, now))),
             encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
             expected_save_version: DEFAULT_VERSION,
         };

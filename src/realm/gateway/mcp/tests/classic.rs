@@ -24,15 +24,27 @@ use crate::{
     },
 };
 
+#[cfg(unix)]
+mod helper;
+
 const IRIS: &str = "Iris";
 const LOCK: &str = "Lock";
+
+/// A verdict that needs no helper process.
+fn native_verdict<T>(verdict: Option<T>) -> io::Result<Option<T>> {
+    Ok(verdict)
+}
 
 /// A session on a native realm whose lobby follows `rig`'s hub.
 fn realm(rig: &Rig) -> (Peer, Box<dyn std::any::Any>) {
     let service = crate::native::test_service_for(Namespace::Native34);
-    let mut peer = Peer::new(service.address());
-    peer.store = Store::for_namespace(service.address(), Namespace::Native34);
-    let mut games = games::Games::for_namespace(service.address(), 4000, Namespace::Native34);
+    (realm_at(rig, service.address()), Box::new(service))
+}
+
+fn realm_at(rig: &Rig, address: SocketAddr) -> Peer {
+    let mut peer = Peer::new(address);
+    peer.store = Store::for_namespace(address, Namespace::Native34);
+    let mut games = games::Games::for_namespace(address, 4000, Namespace::Native34);
     games.set_policy(TransportPolicy::QuicOnly);
     games.allow_advertised("203.0.113.7".parse().unwrap());
     games.attach_link(rig.hub.clone()).unwrap();
@@ -45,7 +57,7 @@ fn realm(rig: &Rig) -> (Peer, Box<dyn std::any::Any>) {
         peer_port: 0,
         limits: Arc::default(),
     });
-    (peer, Box::new(service))
+    peer
 }
 
 fn identity() -> VerifiedIdentity {
@@ -321,12 +333,11 @@ fn whoever_ends_a_sign_in_waits_for_the_change_under_way() {
     let starter = move |request: &mc::CharCreate, edition, now| {
         making_tx.lock().unwrap().send(()).unwrap();
         wait.lock().unwrap().recv().unwrap();
-        factory(request, edition, now)
+        native_verdict(factory(request, edition, now))
     };
-    let starter: &'static (dyn Fn(&mc::CharCreate, u8, u32) -> Option<Vec<u8>> + Sync) =
-        Box::leak(Box::new(starter));
+    let starter: &'static roster::Starter<'static> = Box::leak(Box::new(starter));
     peer.session.profile = roster::Profile::Native34 {
-        inspect: &inspect,
+        inspect: &|bytes| native_verdict(inspect(bytes)),
         starter: Some(starter),
         encode_d2r: Some(fixture_encoder),
         expected_save_version: d2_save::d2r::DEFAULT_VERSION,

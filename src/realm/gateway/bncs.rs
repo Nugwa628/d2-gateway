@@ -20,7 +20,7 @@ use d2_bnet::{
 };
 
 use super::{
-    chat, games,
+    characters, chat, games,
     limits::{Limits, Origin},
     lock_games, roster,
 };
@@ -832,8 +832,14 @@ fn build_enter_chat(
     }
     let resolved = match hub.selected_character(seat_id) {
         Some((selected_name, cached_blob)) => match profile {
-            Some(profile) => match profile.character_statstring_for(store, account, &selected_name)? {
-                Some((canonical_name, fresh_blob)) => {
+            Some(profile) => match profile.character_statstring_for(store, account, &selected_name) {
+                // No verdict on the hero, so the one that the character logon showed stays.
+                Err(error) if characters::is_unavailable(&error) => {
+                    eprintln!("{error}");
+                    Some((selected_name, cached_blob))
+                }
+                Err(error) => return Err(error),
+                Ok(Some((canonical_name, fresh_blob))) => {
                     if hub.update_character_blob_if_matches(
                         seat_id,
                         &canonical_name,
@@ -844,7 +850,7 @@ fn build_enter_chat(
                         hub.selected_character(seat_id)
                     }
                 }
-                None => {
+                Ok(None) => {
                     hub.clear_character_if_matches(account, &selected_name);
                     None
                 }

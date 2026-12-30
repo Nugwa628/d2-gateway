@@ -3,14 +3,12 @@
 //! comparison with the stored character name remain the roster's responsibility.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
+    fmt,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -32,7 +30,8 @@ const SAVE_LIMIT: usize = Namespace::Native34.save_lengths().end;
 const JSON_LIMIT: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ACTIVE: usize = 4;
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// How long a request may wait for one of the `MAX_ACTIVE` processes.
+const SLOT_WAIT: Duration = Duration::from_secs(10);
 const MODES: u16 = char_flags::HARDCORE | char_flags::LADDER | char_flags::EXPANSION;
 
 pub(crate) fn max_level_for_save_version(expected_save_version: u32) -> u8 {
@@ -180,6 +179,29 @@ pub(crate) struct Provider {
     data_dir: PathBuf,
     mods_dir: Option<PathBuf>,
     expected_save_version: u32,
+    slots: Arc<Slots>,
+    slot_wait: Duration,
+}
+
+/// The helper gave no verdict. It says nothing about the character.
+#[derive(Debug)]
+struct Unavailable(io::Error);
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "character helper unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+fn unavailable(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Unavailable(error))
+}
+
+/// Whether `error` came from the helper and may be gone at the next request.
+pub(super) fn is_unavailable(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Unavailable>())
 }
 
 impl Provider {
@@ -199,24 +221,46 @@ impl Provider {
             data_dir,
             mods_dir,
             expected_save_version,
+            slots: Arc::default(),
+            slot_wait: SLOT_WAIT,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_slot_wait(mut self, wait: Duration) -> Self {
+        self.slot_wait = wait;
+        self
     }
 
     pub(crate) fn expected_save_version(&self) -> u32 {
         self.expected_save_version
     }
 
-    pub(in crate::realm) fn inspect(&self, bytes: &[u8]) -> Option<Inspected> {
-        native_header(bytes, self.expected_save_version)?;
-        let reply = self.run("inspect-realm-character", bytes, JSON_LIMIT)?;
-        decode_inspection(&reply, self.expected_save_version)
+    /// `None` is a save that the helper refuses; an error is no verdict. May wait: call it without the games lock.
+    pub(in crate::realm) fn inspect(&self, bytes: &[u8]) -> io::Result<Option<Inspected>> {
+        if native_header(bytes, self.expected_save_version).is_none() {
+            return Ok(None);
+        }
+        let Some(reply) = self.run("inspect-realm-character", bytes, JSON_LIMIT)? else {
+            return Ok(None);
+        };
+        decode_inspection(&reply, self.expected_save_version).map_err(unavailable)
     }
 
-    pub(crate) fn starter(&self, create: &CharCreate, edition: u8, _unix: u32) -> Option<Vec<u8>> {
+    /// Like `inspect`, for a new character.
+    pub(crate) fn starter(
+        &self,
+        create: &CharCreate,
+        edition: u8,
+        _unix: u32,
+    ) -> io::Result<Option<Vec<u8>>> {
         // The helper assigns the creation time. Never patch its sealed image.
-        let request = create_request(create, edition)?;
+        let Some(request) = create_request(create, edition) else {
+            return Ok(None);
+        };
         let bytes = self.run("create-realm-character", &request, SAVE_LIMIT - 1)?;
-        starter_image(create, edition, bytes, self.expected_save_version)
+        Ok(bytes
+            .and_then(|bytes| starter_image(create, edition, bytes, self.expected_save_version)))
     }
 
     fn command(&self, operation: &str) -> Option<Command> {
@@ -247,12 +291,19 @@ impl Provider {
         Some(command)
     }
 
-    fn run(&self, operation: &str, input: &[u8], limit: usize) -> Option<Vec<u8>> {
-        let permit = Permit::acquire(&ACTIVE)?;
+    fn run(&self, operation: &str, input: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
+        self.try_run(operation, input, limit).map_err(unavailable)
+    }
+
+    fn try_run(&self, operation: &str, input: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut command = self
+            .command(operation)
+            .ok_or_else(|| io::Error::other("not an executable"))?;
+        let permit = Slots::acquire(&self.slots, self.slot_wait)?;
         let deadline = Instant::now() + TIMEOUT;
-        let mut child = self.command(operation)?.spawn().ok()?;
+        let mut child = command.spawn()?;
         let result = exchange(&mut child, input, limit, deadline, &permit);
-        if result.is_none() {
+        if result.is_err() {
             // Also covers failure to start either I/O thread. A successful
             // try_wait has already reaped the process and wait is idempotent.
             let _ = child.kill();
@@ -342,9 +393,9 @@ fn create_request(create: &CharCreate, edition: u8) -> Option<Vec<u8>> {
     .ok()
 }
 
-fn decode_inspection(bytes: &[u8], expected_save_version: u32) -> Option<Inspected> {
+fn parse_inspection(bytes: &[u8]) -> Option<Inspected> {
     let mut fields: Map<String, Value> = serde_json::from_slice(bytes).ok()?;
-    let inspected = Inspected {
+    Some(Inspected {
         version: from_value(fields.remove("version")?).ok()?,
         edition: from_value(fields.remove("edition")?).ok()?,
         name: from_value(fields.remove("name")?).ok()?,
@@ -356,11 +407,17 @@ fn decode_inspection(bytes: &[u8], expected_save_version: u32) -> Option<Inspect
         act: from_value(fields.remove("act")?).ok()?,
         appearance: from_value(fields.remove("appearance")?).ok()?,
         colors: from_value(fields.remove("colors")?).ok()?,
+    })
+}
+
+fn decode_inspection(bytes: &[u8], expected_save_version: u32) -> io::Result<Option<Inspected>> {
+    let inspected = parse_inspection(bytes).ok_or_else(|| broken("unreadable inspection"))?;
+    let Some(max_class) = max_class_for_edition(inspected.edition) else {
+        return Ok(None);
     };
-    let max_class = max_class_for_edition(inspected.edition)?;
     let expansion = inspected.edition != game_version::CLASSIC;
     let max_level = max_level_for_save_version(expected_save_version);
-    (inspected.version == expected_save_version
+    Ok((inspected.version == expected_save_version
         && (1..=15).contains(&inspected.name.len())
         && inspected.class <= max_class
         && (1..=max_level).contains(&inspected.level)
@@ -368,95 +425,135 @@ fn decode_inspection(bytes: &[u8], expected_save_version: u32) -> Option<Inspect
         && (inspected.flags & char_flags::EXPANSION != 0) == expansion
         && inspected.max_difficulty <= 2
         && inspected.act.is_none_or(|act| act <= 4))
-    .then_some(inspected)
+    .then_some(inspected))
 }
 
-// Fail fast at capacity. The pipe threads share the permit so a descendant
-// holding a pipe open after a timeout cannot cause unbounded thread creation.
-struct Permit(&'static AtomicUsize);
+fn broken(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
 
-impl Permit {
-    fn acquire(active: &'static AtomicUsize) -> Option<Arc<Self>> {
-        let mut current = active.load(Ordering::Relaxed);
-        loop {
-            if current >= MAX_ACTIVE {
-                return None;
-            }
-            match active.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
-            }
+/// The helper processes that may run at once. Who waits gets a slot in the order of arrival.
+#[derive(Default)]
+struct Slots {
+    state: Mutex<SlotState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    active: usize,
+    next: u64,
+    waiting: VecDeque<u64>,
+}
+
+// The pipe threads share the permit so a descendant holding a pipe open after
+// a timeout cannot cause unbounded thread creation.
+struct Permit(Arc<Slots>);
+
+impl Slots {
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn acquire(slots: &Arc<Self>, wait: Duration) -> io::Result<Arc<Permit>> {
+        let mut state = slots.lock();
+        let turn = state.next;
+        state.next += 1;
+        state.waiting.push_back(turn);
+        let (mut state, waited) = slots
+            .changed
+            .wait_timeout_while(state, wait, |state| {
+                state.active >= MAX_ACTIVE || state.waiting.front() != Some(&turn)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.waiting.retain(|&waiting| waiting != turn);
+        if !waited.timed_out() {
+            state.active += 1;
         }
-        Some(Arc::new(Self(active)))
+        drop(state);
+        // The next in line may have a slot too.
+        slots.changed.notify_all();
+        if waited.timed_out() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "every process is busy",
+            ));
+        }
+        Ok(Arc::new(Permit(Arc::clone(slots))))
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.lock().active -= 1;
+        self.0.changed.notify_all();
     }
 }
 
-fn read_reply(reader: impl Read, limit: usize) -> Option<Vec<u8>> {
+fn read_reply(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (1..=limit).contains(&bytes.len()).then_some(bytes)
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(broken("oversized reply"));
+    }
+    Ok(bytes)
 }
 
+/// `None` when the helper exits with a failure, which is how it refuses a character.
 fn exchange(
     child: &mut Child,
     input: &[u8],
     limit: usize,
     deadline: Instant,
     permit: &Arc<Permit>,
-) -> Option<Vec<u8>> {
+) -> io::Result<Option<Vec<u8>>> {
     // Both pipes can block, even before the helper has read all its input.
     // Keep the supervising thread free to enforce a single deadline through EOF.
-    let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(broken("no pipes"));
+    };
     let request = input.to_owned();
     let writing = Arc::clone(permit);
-    let writer = thread::Builder::new()
-        .spawn(move || {
-            let _permit = writing;
-            stdin.write_all(&request)
-        })
-        .ok()?;
+    let writer = thread::Builder::new().spawn(move || {
+        let _permit = writing;
+        stdin.write_all(&request)
+    })?;
     let reading = Arc::clone(permit);
-    let reader = thread::Builder::new()
-        .spawn(move || {
-            let _permit = reading;
-            read_reply(stdout, limit)
-        })
-        .ok()?;
+    let reader = thread::Builder::new().spawn(move || {
+        let _permit = reading;
+        read_reply(stdout, limit)
+    })?;
 
-    let mut writer = Some(writer);
     let mut reader = Some(reader);
-    let mut output = None;
+    let mut reply = None;
     while Instant::now() < deadline {
         // Detect an overlong reply even if the helper keeps running.
-        if reader.as_ref().is_some_and(thread::JoinHandle::is_finished) {
-            output = Some(reader.take()?.join().ok()??);
+        if let Some(finished) = reader.take_if(|reader| reader.is_finished()) {
+            reply = Some(finished.join().map_err(|_| broken("reader failed"))??);
         }
-        if writer.as_ref().is_some_and(thread::JoinHandle::is_finished) {
-            writer.take()?.join().ok()?.ok()?;
-        }
-        if let Some(status) = child.try_wait().ok()? {
-            if !status.success() {
-                return None;
+        if let Some(status) = child.try_wait()? {
+            if status.code().is_none() {
+                return Err(io::Error::other("killed by a signal"));
             }
-            if writer.is_none() && reader.is_none() {
-                return output;
+            // Before the pipes: a helper that refuses may leave its input unread.
+            if !status.success() {
+                return Ok(None);
+            }
+            if writer.is_finished()
+                && let Some(reply) = reply.take()
+            {
+                writer.join().map_err(|_| broken("writer failed"))??;
+                if reply.is_empty() {
+                    return Err(broken("empty reply"));
+                }
+                return Ok(Some(reply));
             }
         }
         thread::sleep(Duration::from_millis(5));
     }
-    None
+    Err(io::Error::new(io::ErrorKind::TimedOut, "no reply in time"))
 }
 
 #[cfg(test)]
@@ -732,6 +829,10 @@ mod tests {
         assert!(create_request(&create, game_version::WARLOCK).is_none());
     }
 
+    fn refuses(verdict: io::Result<Option<Inspected>>) -> bool {
+        !matches!(verdict, Ok(Some(_)))
+    }
+
     fn inspection() -> Value {
         json!({
             "version":105, "edition":3, "name":"River", "class":7,
@@ -872,7 +973,7 @@ mod tests {
     #[test]
     fn inspection_preserves_mode_bits_and_unknown_act() {
         let mut reply = inspection();
-        let parsed = decode_inspection(format!("{reply}\n").as_bytes(), DEFAULT_VERSION).unwrap();
+        let parsed = decode_inspection(format!("{reply}\n").as_bytes(), DEFAULT_VERSION).unwrap().unwrap();
         assert_eq!((parsed.version, parsed.edition, parsed.class), (105, 3, 7));
         assert_eq!(parsed.name, "River");
         assert_eq!(
@@ -884,13 +985,13 @@ mod tests {
         assert_eq!(parsed.colors, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255]);
         reply["act"] = Value::Null;
         assert_eq!(
-            decode_inspection(reply.to_string().as_bytes(), DEFAULT_VERSION)
+            decode_inspection(reply.to_string().as_bytes(), DEFAULT_VERSION).unwrap()
                 .unwrap()
                 .act,
             None
         );
         reply.as_object_mut().unwrap().remove("act");
-        assert!(decode_inspection(reply.to_string().as_bytes(), DEFAULT_VERSION).is_none());
+        assert!(refuses(decode_inspection(reply.to_string().as_bytes(), DEFAULT_VERSION)));
     }
 
     #[test]
@@ -898,19 +999,19 @@ mod tests {
         let mut ext = inspection();
         ext["version"] = json!(EXTENDED_VERSION);
         ext["level"] = json!(120);
-        let parsed = decode_inspection(ext.to_string().as_bytes(), EXTENDED_VERSION).unwrap();
+        let parsed = decode_inspection(ext.to_string().as_bytes(), EXTENDED_VERSION).unwrap().unwrap();
         assert_eq!((parsed.version, parsed.level), (EXTENDED_VERSION, 120));
         // Cross-version rejection in both directions.
-        assert!(decode_inspection(ext.to_string().as_bytes(), DEFAULT_VERSION).is_none());
-        assert!(decode_inspection(inspection().to_string().as_bytes(), EXTENDED_VERSION).is_none());
+        assert!(refuses(decode_inspection(ext.to_string().as_bytes(), DEFAULT_VERSION)));
+        assert!(refuses(decode_inspection(inspection().to_string().as_bytes(), EXTENDED_VERSION)));
         // Level ceilings: 127 allowed on extended, 128 rejected; 100 rejected on vanilla.
         ext["level"] = json!(127);
-        assert!(decode_inspection(ext.to_string().as_bytes(), EXTENDED_VERSION).is_some());
+        assert!(decode_inspection(ext.to_string().as_bytes(), EXTENDED_VERSION).unwrap().is_some());
         ext["level"] = json!(128);
-        assert!(decode_inspection(ext.to_string().as_bytes(), EXTENDED_VERSION).is_none());
+        assert!(refuses(decode_inspection(ext.to_string().as_bytes(), EXTENDED_VERSION)));
         let mut vanilla_over = inspection();
         vanilla_over["level"] = json!(100);
-        assert!(decode_inspection(vanilla_over.to_string().as_bytes(), DEFAULT_VERSION).is_none());
+        assert!(refuses(decode_inspection(vanilla_over.to_string().as_bytes(), DEFAULT_VERSION)));
     }
 
     #[cfg(unix)]
@@ -964,9 +1065,9 @@ mod tests {
             character_class: 1,
             flags: char_flags::EXPANSION | char_flags::LADDER,
         };
-        let created = provider.starter(&create, game_version::EXPANSION, 0).unwrap();
+        let created = provider.starter(&create, game_version::EXPANSION, 0).unwrap().unwrap();
         assert_eq!(created, ext_save);
-        let inspected = provider.inspect(&created).unwrap();
+        let inspected = provider.inspect(&created).unwrap().unwrap();
         assert_eq!((inspected.version, inspected.edition, inspected.name.as_str()), (EXTENDED_VERSION, 2, "River"));
 
         // A vanilla provider pointing at the same helper rejects the extended save.
@@ -976,8 +1077,8 @@ mod tests {
             Some(mods_dir),
             DEFAULT_VERSION,
         );
-        assert!(vanilla.starter(&create, game_version::EXPANSION, 0).is_none());
-        assert!(vanilla.inspect(&created).is_none());
+        assert!(vanilla.starter(&create, game_version::EXPANSION, 0).unwrap().is_none());
+        assert!(vanilla.inspect(&created).unwrap().is_none());
     }
 
     #[test]
@@ -988,7 +1089,7 @@ mod tests {
             format!("diagnostic\n{good}"),
             format!("{good} log"),
         ] {
-            assert!(decode_inspection(text.as_bytes(), DEFAULT_VERSION).is_none());
+            assert!(refuses(decode_inspection(text.as_bytes(), DEFAULT_VERSION)));
         }
         for (field, invalid) in [
             ("version", json!(104)),
@@ -1007,7 +1108,7 @@ mod tests {
             let mut reply = good.clone();
             reply[field] = invalid;
             assert!(
-                decode_inspection(reply.to_string().as_bytes(), DEFAULT_VERSION).is_none(),
+                refuses(decode_inspection(reply.to_string().as_bytes(), DEFAULT_VERSION)),
                 "{field}"
             );
         }
@@ -1016,30 +1117,57 @@ mod tests {
     #[test]
     fn bounded_raw_output_keeps_binary_bytes_and_checks_eof() {
         let bytes = [0, 0xff, b'\n', 0];
-        assert_eq!(read_reply(&bytes[..], bytes.len()), Some(bytes.to_vec()));
-        assert!(read_reply(std::io::empty(), JSON_LIMIT).is_none());
+        assert_eq!(read_reply(&bytes[..], bytes.len()).unwrap(), bytes);
+        assert!(read_reply(std::io::empty(), JSON_LIMIT).unwrap().is_empty());
         let largest = std::io::repeat(0xff).take((SAVE_LIMIT - 1) as u64);
         assert_eq!(
             read_reply(largest, SAVE_LIMIT - 1).unwrap().len(),
             SAVE_LIMIT - 1
         );
         let mut oversized = std::io::repeat(0).take(SAVE_LIMIT as u64 + 1);
-        assert!(read_reply(&mut oversized, SAVE_LIMIT - 1).is_none());
+        assert!(read_reply(&mut oversized, SAVE_LIMIT - 1).is_err());
         assert_eq!(oversized.limit(), 1);
     }
 
     #[test]
     fn process_slot_remains_occupied_until_pipes_close() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let mut slots: Vec<_> = (0..MAX_ACTIVE)
-            .map(|_| Permit::acquire(&COUNT).unwrap())
-            .collect();
-        let pipe = Arc::clone(&slots[0]);
-        slots.remove(0);
-        assert!(Permit::acquire(&COUNT).is_none());
+        let slots = Arc::<Slots>::default();
+        let acquire = || Slots::acquire(&slots, Duration::from_millis(20));
+        let mut held: Vec<_> = (0..MAX_ACTIVE).map(|_| acquire().unwrap()).collect();
+        let pipe = Arc::clone(&held[0]);
+        held.remove(0);
+        let busy = acquire().err().unwrap();
+        assert_eq!(busy.kind(), io::ErrorKind::TimedOut);
         drop(pipe);
-        assert!(Permit::acquire(&COUNT).is_some());
-        drop(slots);
-        assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+        assert!(acquire().is_ok());
+        drop(held);
+        let state = slots.lock();
+        assert_eq!((state.active, state.waiting.len()), (0, 0));
+    }
+
+    #[test]
+    fn slots_go_to_the_waiting_in_their_order() {
+        let slots = Arc::<Slots>::default();
+        let long = Duration::from_secs(20);
+        let mut held: Vec<_> = (0..MAX_ACTIVE)
+            .map(|_| Slots::acquire(&slots, long).unwrap())
+            .collect();
+        let order = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            for turn in 0..8 {
+                let (slots, order) = (&slots, &order);
+                scope.spawn(move || {
+                    let _permit = Slots::acquire(slots, long).unwrap();
+                    order.lock().unwrap().push(turn);
+                    thread::sleep(Duration::from_millis(20));
+                });
+                while slots.lock().waiting.len() != turn + 1 {
+                    thread::yield_now();
+                }
+            }
+            // One slot only, so that the order shows.
+            drop(held.pop());
+        });
+        assert_eq!(*order.lock().unwrap(), (0..8).collect::<Vec<_>>());
     }
 }
