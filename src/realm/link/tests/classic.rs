@@ -1252,3 +1252,38 @@ mod live {
         });
     }
 }
+
+#[test]
+fn a_class7_offer_is_refused_if_the_node_reconnects_without_class7() {
+    let rig = Rig::classic();
+    rig.enroll("node-a", 3, 0x11);
+    let mut node = Node::new("node-a", 0x11, 1);
+    node.editions = 0xC000 | 0b111;
+    let (_conn1, _) = node.connect(&rig);
+    let online = rig.hub.online_node("node-a").unwrap();
+    assert!(online.classic_seats && online.classic_class7);
+
+    let game = open_game(&rig, &node, 1);
+    let holder = player(&rig, "frodo", PHONE);
+    let lease = classic_offer(&rig, &node, game, &holder, "Hexer", 1);
+    let (mut offer, record) = offer_of(&lease, &holder);
+    offer.grant.capabilities.flags |=
+        d2_tickets::SEAT_CAP_EDITION3_WITHOUT_DLC | d2_tickets::SEAT_CAP_CLASS7;
+
+    // Node reconnects after lease grant with only 0x8000 (classic seats, no class 7).
+    rig.secs(11);
+    node.editions = 0x8000 | 0b111;
+    let (conn2, _) = node.connect(&rig);
+    conn2.inbox.drain();
+
+    let err = rig
+        .hub
+        .send_classic_offer("node-a", offer, record, Duration::from_millis(1))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(
+        frames(conn2.inbox.drain()),
+        [],
+        "class-7 offer must not be queued on a replacement link without class-7 support"
+    );
+}

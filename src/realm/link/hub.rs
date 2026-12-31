@@ -904,6 +904,14 @@ impl LinkHub {
                 "the node takes no 1.14d seats",
             ));
         }
+        if offer.grant.capabilities.flags & d2_tickets::SEAT_CAP_CLASS7 != 0
+            && !live.classic_class7()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the node takes no class 7 1.14d seats",
+            ));
+        }
         let seat = (offer.offer.lease_id, offer.offer.lease_epoch);
         self.offer(
             &live,

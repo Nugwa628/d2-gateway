@@ -471,6 +471,11 @@ impl LiveSession {
         self.announced_classic && self.hub.classic_policy().is_some()
     }
 
+    /// Whether a new class-7 1.14d seat may go to this node on its present link.
+    pub(super) fn classic_class7(&self) -> bool {
+        self.classic_seats() && self.announced_class7
+    }
+
     pub(super) fn up_for(&self, now: Ts) -> Option<Duration> {
         self.up_since.map(|since| age(now, since))
     }
