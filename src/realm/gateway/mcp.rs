@@ -448,7 +448,11 @@ impl<'a> Session<'a> {
                 )?;
                 let refused = |result| ms::CharCreate { result };
                 let warlock = request.character_class == u32::from(roster::WARLOCK);
-                let image = if lobby.principal.classic() && warlock {
+                let rotw = warlock || request.flags & roster::FLAG_ROTW != 0;
+                let class = u8::try_from(request.character_class).unwrap_or(u8::MAX);
+                let image = if lobby.principal.classic() && rotw && !rotw_allowed {
+                    Err(refused(result::LOGON_FAILED))
+                } else if !lobby.principal.plays_class(class) {
                     Err(refused(result::CHAR_INVALID_NAME))
                 } else if lock_games(games)?.name_busy(&request.name)? {
                     Err(refused(result::CHAR_EXISTS))
@@ -652,9 +656,9 @@ impl<'a> Session<'a> {
 }
 
 impl Lobby {
-    /// The 1.14d client has no class 7. Such a hero stays in the list and is left alone.
+    /// A hero of a class the client cannot play stays in the list and is left alone.
     fn plays(&self, hero: &roster::Character) -> bool {
-        !(self.principal.classic() && hero.summary.class == roster::WARLOCK)
+        self.principal.plays_class(hero.summary.class)
     }
 
     fn terror_request(
@@ -786,6 +790,7 @@ impl Lobby {
             revision: hero.revision,
             terror: hero.native_terror_difficulties(),
             name: hero.name,
+            class: hero.summary.class,
             level: hero.level,
             flags: hero.flags,
             edition: hero.edition,
@@ -1178,6 +1183,7 @@ mod tests {
         let mut hero = games::Selected {
             name: "Hero".into(),
             account: "Owner".into(),
+            class: 1,
             level: 80,
             flags: mc::char_flags::EXPANSION,
             edition: d2_save::d2r::game_version::WARLOCK,

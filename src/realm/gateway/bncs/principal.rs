@@ -12,6 +12,7 @@ use std::{
 };
 
 use super::VerifiedIdentity;
+use crate::realm::gateway::roster::WARLOCK;
 
 /// What the operator allows 1.14d clients (`--classic-seats`). A gateway without it is off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +145,8 @@ pub(in crate::realm::gateway) struct ClassicSession {
     pub session_key: [u8; 32],
     /// What the client announced, cut down to the policy.
     pub channels: u32,
+    /// The gateway echoed `FORM_CLASS7` to this connection.
+    pub class7: bool,
     pub identity_ref: [u8; 16],
     pub gate: Arc<SessionGate>,
 }
@@ -163,7 +166,7 @@ pub(in crate::realm::gateway) enum Principal {
     Unverified,
     /// A D2R client whose `0xE6` proof was good on this connection.
     Owner(OwnerSession),
-    /// A 1.14d client: no class 7, no node of its own, no dev menu, and only seats with signed limits.
+    /// A 1.14d client: class 7 only if it announced it, no node of its own, no dev menu, and only seats with signed limits.
     Classic(ClassicSession),
 }
 
@@ -188,6 +191,14 @@ impl Principal {
         match self {
             Self::Unverified | Self::Owner(_) => false,
             Self::Classic(_) => true,
+        }
+    }
+
+    /// Whether its client can play a hero of `class`.
+    pub(in crate::realm::gateway) fn plays_class(&self, class: u8) -> bool {
+        match self {
+            Self::Unverified | Self::Owner(_) => true,
+            Self::Classic(classic) => class < WARLOCK || (class == WARLOCK && classic.class7),
         }
     }
 
@@ -250,6 +261,7 @@ mod tests {
         let classic = Principal::Classic(ClassicSession {
             session_key: d2_tickets::SessionKey::from_seed(&[0xA5; 32]).public(),
             channels: 1,
+            class7: false,
             identity_ref: [0xA5; 16],
             gate: Arc::default(),
         });
@@ -265,6 +277,14 @@ mod tests {
         assert_eq!(facts(&Principal::Unverified), [false; 4]);
         assert_eq!(facts(&owner), [true, false, true, true]);
         assert_eq!(facts(&classic), [true, true, false, true]);
+        assert!(owner.plays_class(7) && Principal::Unverified.plays_class(7));
+        assert!(classic.plays_class(6) && !classic.plays_class(7));
+        let Principal::Classic(mut able) = classic.clone() else {
+            unreachable!()
+        };
+        able.class7 = true;
+        let able = Principal::Classic(able);
+        assert!(able.plays_class(6) && able.plays_class(7) && !able.plays_class(8));
         let text = format!("{classic:?} {classic:#?}").to_lowercase();
         assert!(!text.contains("a5") && !text.contains("165"), "{text}");
     }

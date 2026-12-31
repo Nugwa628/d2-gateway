@@ -10,7 +10,9 @@ use std::{
 };
 
 use d2_bnet::{
-    device_auth::{DeviceRefusal as Refusal, DeviceReply, DeviceRequest, FORM_SEAT_TICKETS_V2},
+    device_auth::{
+        DeviceRefusal as Refusal, DeviceReply, DeviceRequest, FORM_CLASS7, FORM_SEAT_TICKETS_V2,
+    },
     mcp_client::Startup,
 };
 use d2_tickets::{
@@ -222,7 +224,7 @@ impl Peer {
         else {
             panic!("expected the nonce")
         };
-        assert_eq!(forms, FORM_SEAT_TICKETS_V2);
+        assert_eq!(forms, FORM_SEAT_TICKETS_V2 | FORM_CLASS7);
         assert_eq!(mod_channels, ClassicPolicy::default().channels);
         nonce
     }
@@ -800,6 +802,75 @@ fn a_live_unbinding_ends_the_sign_ins_and_the_next_owner_moves_in() {
     assert_eq!(classic.identity_ref, identity_ref_from_classic("alice"));
     drop(client);
     drop(world.d2r("alice", BOB));
+}
+
+// ---- class 7 --------------------------------------------------------------------------------------------------------
+
+/// The forms a new connection is answered, the exact body of that answer, and the class 7 its session ends up with.
+fn announces(policy: ClassicPolicy, forms: u32) -> (u32, Vec<u8>, bool) {
+    let world = World::new();
+    let mut peer = world.peer(EXPORTER);
+    peer.session = peer.session.with_classic(Some(policy));
+    let server = peer.connect();
+    let step = peer.step(announce(forms)).unwrap();
+    let body = step.replies[0].encode_body().unwrap();
+    let DeviceReply::Announced { forms, nonce, .. } = reply(step) else {
+        panic!("expected the nonce")
+    };
+    let mut client = Classic {
+        peer,
+        server,
+        exporter: EXPORTER,
+        nonce,
+    };
+    assert_eq!(client.bind(&key(1)), DeviceReply::Bound);
+    assert_eq!(
+        client.peer.register("guest", VERIFIER),
+        bs::account_create::OK
+    );
+    assert_eq!(client.logon("guest"), (bs::logon::OK, None));
+    let startup = client.peer.ticket().unwrap();
+    let Some(Principal::Classic(classic)) = client.peer.redeems(&startup) else {
+        panic!("a 1.14d client")
+    };
+    (forms, body, classic.class7)
+}
+
+#[test]
+fn class7_is_echoed_only_when_asked() {
+    let policy = ClassicPolicy::default();
+    let both = FORM_SEAT_TICKETS_V2 | FORM_CLASS7;
+    for (asked, echoed) in [(both, both), (u32::MAX, both), (!FORM_CLASS7, 1)] {
+        let (forms, _, class7) = announces(policy, asked);
+        assert_eq!((forms, class7), (echoed, echoed == both), "{asked:#x}");
+    }
+    // Class 7 is nothing without the tickets it goes with.
+    let world = World::new();
+    let mut peer = world.peer(EXPORTER);
+    peer.connect();
+    let step = peer.step(announce(FORM_CLASS7)).unwrap();
+    assert_eq!(reason(&reply(step)), Refusal::Disabled);
+}
+
+#[test]
+fn class7_is_not_echoed_with_edition3_off() {
+    let policy = ClassicPolicy {
+        edition3: false,
+        ..ClassicPolicy::default()
+    };
+    let (forms, _, class7) = announces(policy, FORM_SEAT_TICKETS_V2 | FORM_CLASS7);
+    assert_eq!((forms, class7), (FORM_SEAT_TICKETS_V2, false));
+}
+
+#[test]
+fn an_old_client_gets_the_old_answer() {
+    let policy = ClassicPolicy::default();
+    let (_, body, class7) = announces(policy, FORM_SEAT_TICKETS_V2);
+    // Version, kind, forms 1, the channels, then the 32 bytes of the nonce.
+    let head = [&[1, 0x80, 1, 0, 0, 0][..], &policy.channels.to_le_bytes()].concat();
+    assert_eq!(body[..head.len()], head[..]);
+    assert_eq!(body.len(), head.len() + 32);
+    assert!(!class7);
 }
 
 // ---- the lobby --------------------------------------------------------------

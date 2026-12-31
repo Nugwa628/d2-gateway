@@ -45,6 +45,7 @@ type Decision<T> = Result<T, u32>;
 pub(super) struct Selected {
     pub account: String,
     pub name: String,
+    pub class: u8,
     pub level: u8,
     pub flags: u16,
     pub edition: u8,
@@ -1296,6 +1297,7 @@ mod tests {
         Selected {
             account: "Example".into(),
             name: "Hero".into(),
+            class: 1,
             flags: flags::EXPANSION | flags::LADDER,
             edition: d2_save::d2r::game_version::WARLOCK,
             level: 48,

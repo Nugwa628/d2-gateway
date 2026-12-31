@@ -4,7 +4,9 @@
 
 use std::io;
 
-use d2_bnet::device_auth::{DeviceRefusal, DeviceReply, DeviceRequest, FORM_SEAT_TICKETS_V2};
+use d2_bnet::device_auth::{
+    DeviceRefusal, DeviceReply, DeviceRequest, FORM_CLASS7, FORM_SEAT_TICKETS_V2,
+};
 use d2_tickets::{ProofBinding, verify_classic_bind};
 
 use super::{ClassicPolicy, Phase, Session, Step, invalid_request};
@@ -12,6 +14,7 @@ use super::{ClassicPolicy, Phase, Session, Step, invalid_request};
 /// An announced connection is a 1.14d connection until it closes.
 pub(super) struct Announced {
     channels: u32,
+    class7: bool,
     binding: Binding,
 }
 
@@ -44,14 +47,15 @@ impl Session<'_> {
         }
     }
 
-    /// The session key and the mod channels of a 1.14d connection; an unbound one may do nothing yet.
-    pub(super) fn bound_key(&self) -> io::Result<Option<([u8; 32], u32)>> {
+    /// The session key, mod channels and class 7 answer of a 1.14d connection; an unbound one may do nothing yet.
+    pub(super) fn bound_key(&self) -> io::Result<Option<([u8; 32], u32, bool)>> {
         match &self.announced {
             None => Ok(None),
             Some(Announced {
                 channels,
+                class7,
                 binding: Binding::Bound(key),
-            }) => Ok(Some((*key, *channels))),
+            }) => Ok(Some((*key, *channels, *class7))),
             Some(Announced {
                 binding: Binding::Nonce(_),
                 ..
@@ -93,7 +97,9 @@ impl Session<'_> {
         {
             return Err(invalid_request());
         }
-        let forms = forms & FORM_SEAT_TICKETS_V2;
+        // A bit that was not asked for would change the answer an older client reads.
+        let class7 = policy.edition3 && forms & FORM_CLASS7 != 0;
+        let mut forms = forms & FORM_SEAT_TICKETS_V2;
         // A signature needs the TLS exporter of a QUIC connection.
         let provable = self.origin.is_some()
             && self
@@ -103,10 +109,14 @@ impl Session<'_> {
         if forms == 0 || !provable {
             return Ok(self.end_classic(DeviceRefusal::Disabled));
         }
+        if class7 {
+            forms |= FORM_CLASS7;
+        }
         let nonce = random_nonce()?;
         let mod_channels = policy.channels & mod_channels;
         self.announced = Some(Announced {
             channels: mod_channels,
+            class7,
             binding: Binding::Nonce(nonce),
         });
         // Its address has paid for this connection's logon.

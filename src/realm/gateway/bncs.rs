@@ -783,12 +783,13 @@ impl<'a> Session<'a> {
             Err(status) => return Ok(vec![bs::LogonResponse2 { status, info: None }.into()]),
         };
         let classic = match bound {
-            Some((session_key, channels)) => {
+            Some((session_key, channels, class7)) => {
                 let link = self.identity.as_ref().ok_or_else(invalid_request)?.link;
                 match link.with(|link| link.classic_sign_in(&account)) {
                     Ok(Some(identity_ref)) => Some(ClassicSession {
                         session_key,
                         channels,
+                        class7,
                         identity_ref,
                         gate: gate.clone(),
                     }),

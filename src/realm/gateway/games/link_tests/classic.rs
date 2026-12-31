@@ -155,6 +155,7 @@ fn session(player: &Player, channels: u32) -> Principal {
     Principal::Classic(ClassicSession {
         session_key: player.key,
         channels,
+        class7: false,
         identity_ref: player.identity,
         gate: Arc::default(),
     })

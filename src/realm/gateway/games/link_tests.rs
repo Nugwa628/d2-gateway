@@ -47,6 +47,7 @@ fn hero() -> Selected {
     Selected {
         account: "alice".into(),
         name: "Iris".into(),
+        class: 1,
         level: 5,
         flags: flags::EXPANSION | flags::HARDCORE | flags::LADDER,
         edition: d2_save::d2r::game_version::WARLOCK,

@@ -71,6 +71,7 @@ fn classic(player: Player) -> Principal {
     Principal::Classic(ClassicSession {
         session_key: player.key,
         channels: SEAT_CHANNELS_KNOWN,
+        class7: false,
         identity_ref: player.identity,
         gate: Arc::default(),
     })
@@ -178,6 +179,55 @@ fn a_1_14d_player_sees_a_warlock_in_the_list_and_can_do_nothing_with_it() {
     assert_eq!(peer.deletes(LOCK), result::OK);
 }
 
+fn with_class7(mut who: Principal) -> Principal {
+    let Principal::Classic(classic) = &mut who else {
+        panic!("a 1.14d client")
+    };
+    classic.class7 = true;
+    who
+}
+
+#[test]
+fn a_class7_session_creates_and_selects_a_warlock() {
+    let rig = Rig::classic();
+    let guest = with_class7(classic(player(&rig, "frodo", 0xD1)));
+    let (mut peer, _service) = realm(&rig);
+    peer.plays_as("frodo", &guest);
+    assert_eq!(peer.makes(LOCK, 7, roster::FLAG_ROTW), result::OK);
+    assert_eq!(peer.picks(LOCK), result::OK);
+    assert!(peer.session.lobby.as_ref().unwrap().selection.is_some());
+    // The selection holds when it is looked at again.
+    let lobby = peer.session.lobby.as_mut().unwrap();
+    let selected = lobby
+        .refresh(&mut peer.store, peer.session.profile)
+        .unwrap();
+    assert_eq!(selected.ok().map(|hero| hero.class), Some(7));
+    assert_eq!(peer.deletes(LOCK), result::OK);
+}
+
+#[test]
+fn refused_edition_is_0x7a() {
+    let rig = Rig::new().switched_on(ClassicPolicy {
+        edition3: false,
+        ..ClassicPolicy::default()
+    });
+    let guest = classic(player(&rig, "frodo", 0xD1));
+    let (mut peer, _service) = realm(&rig);
+    peer.plays_as("frodo", &guest);
+    for (class, flags) in [(1, roster::FLAG_ROTW), (7, roster::FLAG_ROTW), (7, 0)] {
+        assert_eq!(peer.makes("Three", class, flags), 0x7a, "{class} {flags}");
+    }
+    assert!(peer.heroes("frodo").is_empty());
+    assert_eq!(peer.makes("Two", 1, 0), result::OK);
+    // A D2R client keeps its own code.
+    peer.session.rotw_enabled = false;
+    peer.plays_as("alice", &Principal::Owner(identity().into()));
+    assert_eq!(
+        peer.makes("Three", 1, roster::FLAG_ROTW),
+        result::CHAR_INVALID_NAME
+    );
+}
+
 #[test]
 fn edition_3_is_open_to_a_1_14d_player_by_the_operators_word_alone() {
     let policy = |edition3| ClassicPolicy {
@@ -216,17 +266,18 @@ fn edition_3_is_open_to_a_1_14d_player_by_the_operators_word_alone() {
             peer.store.set_account_entitlements(account, mask).unwrap();
         }
         peer.plays_as(account, &who);
-        let expected = if open {
-            result::OK
+        let refused = if matches!(who, Principal::Classic(_)) {
+            result::LOGON_FAILED
         } else {
             result::CHAR_INVALID_NAME
         };
+        let expected = if open { result::OK } else { refused };
         assert_eq!(peer.makes("Three", 1, roster::FLAG_ROTW), expected, "{n}");
         assert_eq!(peer.makes("Two", 1, 0), result::OK, "{n}");
         // The operator can keep all of edition 3 off the realm.
         peer.session.rotw_enabled = false;
         let closed = peer.makes("Four", 1, roster::FLAG_ROTW);
-        assert_eq!(closed, result::CHAR_INVALID_NAME, "{n}");
+        assert_eq!(closed, refused, "{n}");
     }
 }
 
