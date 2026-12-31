@@ -24,8 +24,8 @@ use d2_link::{
 use d2_realm::control::{GsControl, GsEndpoint};
 use d2_save::d2r::game_version;
 use d2_tickets::{
-    FLAG_HARDCORE, FLAG_LADDER, SEAT_CAP_EDITION3_WITHOUT_DLC, SeatCapabilities, SeatGrant,
-    SeatProofKind, SeatTicketBody, TICKET_TTL_MS, TicketBody, account_ref_from_key,
+    FLAG_HARDCORE, FLAG_LADDER, SEAT_CAP_CLASS7, SEAT_CAP_EDITION3_WITHOUT_DLC, SeatCapabilities,
+    SeatGrant, SeatProofKind, SeatTicketBody, TICKET_TTL_MS, TicketBody, account_ref_from_key,
     encode_character_name, encode_node_id, generate_nonce, identity_ref_from_user_hash, nonce_hash,
     seat_channel_bit,
 };
@@ -51,6 +51,7 @@ use crate::{
         },
         sha256::sha256,
     },
+    realm::gateway::roster::WARLOCK,
     realm::{
         RealmIdentity,
         gateway::{
@@ -439,9 +440,9 @@ impl Meta {
     }
 }
 
-/// A 1.14d client plays only on a node that takes its seats.
-fn fits(node: &OnlineNode, who: &Principal) -> bool {
-    !who.classic() || node.classic_seats
+/// A 1.14d client plays only on a node that takes its seats, and a class 7 hero only where class 7 is understood.
+fn fits(node: &OnlineNode, who: &Principal, class: u8) -> bool {
+    !who.classic() || node.classic_seats && (class != WARLOCK || node.classic_class7)
 }
 
 /// Asked under the lobby lock: a sign-in that was ended starts nothing and is handed nothing.
@@ -897,6 +898,7 @@ impl Games {
         hub: &LinkHub,
         pref: &CreatePreference,
         who: &Principal,
+        class: u8,
     ) -> Vec<OnlineNode> {
         let Some(key_id) = hub.active_signing_key() else {
             return Vec::new();
@@ -910,7 +912,7 @@ impl Games {
         let eligible = hub
             .online_nodes()
             .into_iter()
-            .filter(|node| node.acked_key_ids.contains(&key_id) && fits(node, who))
+            .filter(|node| node.acked_key_ids.contains(&key_id) && fits(node, who, class))
             .filter(|node| {
                 usable_candidates(&node.endpoint, &self.advertised, self.allow_local_nodes)
                     .is_some()
@@ -982,7 +984,7 @@ impl Games {
         if self.owners().any(|who| conflicts(who, &owner)) {
             return Err(result::LOGON_FAILED);
         }
-        let nodes = self.create_targets(&hub, pref, who);
+        let nodes = self.create_targets(&hub, pref, who, selected.class);
         if nodes.is_empty() {
             return Err(DOWN);
         }
@@ -1081,7 +1083,7 @@ impl Games {
         Ok(())
     }
 
-    fn join_begin(
+    pub(super) fn join_begin(
         &mut self,
         selected: &Selected,
         request: &mc::JoinGame,
@@ -1104,13 +1106,13 @@ impl Games {
         game.authorize(selected, &request.password, self.max_level)?;
         let owner = selected.identity();
         self.check_link_seat(handle, &owner)?;
-        let sitter = Sitter::of(&seat.principal, hub.classic_policy())?;
+        let sitter = Sitter::of(&seat.principal, hub.classic_policy(), selected.class)?;
         let key_id = hub.active_signing_key().ok_or(DOWN)?;
         let node = hub.online_node(&link.node_id).ok_or(DOWN)?;
         if !node.acked_key_ids.contains(&key_id) {
             return Err(DOWN);
         }
-        if !fits(&node, &seat.principal) {
+        if !fits(&node, &seat.principal, selected.class) {
             return Err(DOWN);
         }
         let mut candidates =
@@ -1415,7 +1417,7 @@ enum Sitter {
 }
 
 impl Sitter {
-    fn of(who: &Principal, policy: Option<ClassicPolicy>) -> Decision<Self> {
+    fn of(who: &Principal, policy: Option<ClassicPolicy>, class: u8) -> Decision<Self> {
         Ok(match who {
             Principal::Unverified => return Err(result::LOGON_FAILED),
             Principal::Owner(owner) => Self::Native {
@@ -1427,6 +1429,10 @@ impl Sitter {
                     SeatCapabilities::classic(policy.channels & classic.channels);
                 if policy.edition3 {
                     capabilities.flags |= SEAT_CAP_EDITION3_WITHOUT_DLC;
+                }
+                // A node without class 7 rejects a ticket with this bit, so no other hero's grant has it.
+                if class == WARLOCK {
+                    capabilities.flags |= SEAT_CAP_CLASS7;
                 }
                 Self::Classic {
                     session_key: classic.session_key,
@@ -1444,7 +1450,7 @@ impl Sitter {
     }
 }
 
-struct JoinPlan {
+pub(super) struct JoinPlan {
     hub: LinkHub,
     request_id: u16,
     handle: u16,
@@ -1473,7 +1479,7 @@ enum Limits {
 }
 
 /// A seat the node acknowledged and the ticket signed for it.
-struct Offered {
+pub(super) struct Offered {
     ticket: Vec<u8>,
     lease_id: u64,
     lease_epoch: u64,
@@ -1485,8 +1491,8 @@ struct Offered {
 }
 
 /// A failed mint attempt, carrying any predecessor lease IDs already revoked by `T-GRANT`.
-struct MintFail {
-    code: u32,
+pub(super) struct MintFail {
+    pub(super) code: u32,
     superseded: Vec<i64>,
 }
 
@@ -1502,7 +1508,7 @@ impl MintFail {
 impl JoinPlan {
     /// `T-GRANT`, the `SeatOffer` with its `D2SR`, then the signed ticket; no lock is held.
     /// Any failure after the grant cancels that exact offer, so a fresh connection need not wait out its expiry.
-    fn mint(&self, hero: &Selected, conn: Option<u64>) -> Result<Offered, MintFail> {
+    pub(super) fn mint(&self, hero: &Selected, conn: Option<u64>) -> Result<Offered, MintFail> {
         let hub = &self.hub;
         // The generation and the acknowledged key are re-read: the link may have turned over since the plan.
         let node = hub
@@ -1513,7 +1519,10 @@ impl JoinPlan {
         {
             return Err(MintFail::pre_grant(DOWN));
         }
-        if matches!(self.sitter, Sitter::Classic { .. }) && !node.classic_seats {
+        if let Sitter::Classic { capabilities, .. } = &self.sitter
+            && (!node.classic_seats
+                || capabilities.flags & SEAT_CAP_CLASS7 != 0 && !node.classic_class7)
+        {
             return Err(MintFail::pre_grant(DOWN));
         }
         let nonce = generate_nonce().map_err(|_| MintFail::pre_grant(DOWN))?;

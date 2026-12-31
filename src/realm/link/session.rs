@@ -425,6 +425,8 @@ pub(crate) struct LiveSession {
     cert_sha256: [u8; 32],
     /// Bit 15 of its `Hello`.
     announced_classic: bool,
+    /// Bits 15 and 14 of its `Hello`.
+    announced_class7: bool,
     /// When this link was welcomed, on the hub's clock.
     up_since: Option<Ts>,
     endpoint: Mutex<GsEndpoint>,
@@ -503,6 +505,7 @@ impl LiveSession {
             host_name: meta.host_name,
             observed_addr: *lock(&self.observed_addr),
             classic_seats: self.classic_seats(),
+            classic_class7: self.classic_seats() && self.announced_class7,
         }
     }
 
@@ -1486,6 +1489,7 @@ impl Handler {
             observed_addr: Mutex::new(self.observed_addr),
             cert_sha256: fingerprint,
             announced_classic: hello.accepts_classic_seats(),
+            announced_class7: hello.accepts_classic_class7(),
             up_since: self.hub.auth_now(),
             endpoint: Mutex::new(normalize_endpoint(hello.endpoint.clone(), tier)),
             acked: Mutex::new(acked),

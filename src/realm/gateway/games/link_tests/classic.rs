@@ -5,8 +5,9 @@
 
 use d2_link::control::ClassicSeatOffer;
 use d2_tickets::{
-    AnyTicket, Principal as Holder, SEAT_CAP_CLASSIC_114D, SEAT_CAP_EDITION3_WITHOUT_DLC,
-    SEAT_CHANNELS_KNOWN, SEAT_TICKET_LEN, SeatProofKind, verify_any_ticket,
+    AnyTicket, Principal as Holder, SEAT_CAP_CLASS7, SEAT_CAP_CLASSIC_114D,
+    SEAT_CAP_EDITION3_WITHOUT_DLC, SEAT_CHANNELS_KNOWN, SEAT_TICKET_LEN, SeatProofKind,
+    verify_any_ticket,
 };
 
 use super::*;
@@ -14,7 +15,7 @@ use crate::realm::{
     gateway::bncs::{ClassicPolicy, ClassicSession, SessionGate},
     link::{
         HubConfig,
-        testkit::{Player, owner, player, up_classic},
+        testkit::{Node, Player, owner, player, up_class7, up_classic},
     },
 };
 
@@ -30,10 +31,18 @@ struct Realm {
 impl Realm {
     /// One operator node per flag, named n-0 and up; the flag says whether it announces 1.14d seats.
     fn new(rig: Rig, announcing: &[bool]) -> Self {
+        let ups: Vec<Up> = announcing
+            .iter()
+            .map(|on| if *on { up_classic as Up } else { up })
+            .collect();
+        Self::with_nodes(rig, &ups)
+    }
+
+    fn with_nodes(rig: Rig, ups: &[Up]) -> Self {
         let key = rig.rotate_key();
         let mut sims = Vec::new();
-        for (n, announcing) in (0u8..).zip(announcing) {
-            let (id, up) = (format!("n-{n}"), if *announcing { up_classic } else { up });
+        for (n, up) in (0u8..).zip(ups) {
+            let id = format!("n-{n}");
             let (_, mut conn) = up(&rig, &id, i32::from(n) + 1, 0x11 + n, 1);
             conn.send(ControlFrame::KeysAck { active_key_id: key });
             sims.push((id, Sim::start(conn)));
@@ -52,10 +61,14 @@ impl Realm {
     }
 
     fn create(&self, who: &Principal, name: &str) -> u32 {
+        self.create_hero(who, &hero_of(who), name)
+    }
+
+    fn create_hero(&self, who: &Principal, hero: &Selected, name: &str) -> u32 {
         Access::Shared(&self.games)
             .create_as(
                 who,
-                &hero_of(who),
+                hero,
                 &create_req(name, ""),
                 None,
                 true,
@@ -120,16 +133,41 @@ impl Realm {
     }
 }
 
-fn join_in(games: &Mutex<Games>, who: &Principal, name: &str) -> Joined {
-    let seat = Seat {
+type Up = fn(&Rig, &str, i32, u8, u8) -> (Node, Conn);
+
+fn seat_of(who: &Principal) -> Seat {
+    Seat {
         principal: who.clone(),
         conn: Some(7),
         peer_addr: None,
         alt_peer_addr: None,
-    };
+    }
+}
+
+fn join_in(games: &Mutex<Games>, who: &Principal, name: &str) -> Joined {
+    join_hero(games, who, &hero_of(who), name)
+}
+
+fn join_hero(games: &Mutex<Games>, who: &Principal, hero: &Selected, name: &str) -> Joined {
     Access::Shared(games)
-        .join(&hero_of(who), &join_req(name, ""), true, true, &seat)
+        .join(hero, &join_req(name, ""), true, true, &seat_of(who))
         .unwrap()
+}
+
+fn of_class(who: &Principal, class: u8) -> Selected {
+    Selected {
+        class,
+        ..hero_of(who)
+    }
+}
+
+/// A guest whose 1.14d client announced class 7.
+fn class7_guest(rig: &Rig) -> Principal {
+    let Principal::Classic(mut classic) = guest(rig) else {
+        panic!("a 1.14d client")
+    };
+    classic.class7 = true;
+    Principal::Classic(classic)
 }
 
 fn hero_of(who: &Principal) -> Selected {
@@ -504,6 +542,90 @@ fn a_realm_without_a_link_does_not_even_look_for_a_1_14d_player() {
         let joined = held.join(&hero, &join_req("Nowhere", ""), true, true, &seat);
         assert_eq!(joined.unwrap().reply.result, unknown);
     }
+}
+
+// ---- class 7 -------------------------------------------------------------------------------------------------------
+
+#[test]
+fn class7_hero_goes_only_to_a_class7_node() {
+    let r = Realm::with_nodes(Rig::classic(), &[up_classic, up_class7, up_classic]);
+    let who = class7_guest(&r.rig);
+    let warlock = of_class(&who, 7);
+    for name in ["One", "Two", "Three", "Four"] {
+        assert_eq!(r.create_hero(&who, &warlock, name), result::OK, "{name}");
+    }
+    assert_eq!(r.created_on(), ["n-1"; 4]);
+    let joined = join_hero(&r.games, &who, &warlock, "Four");
+    assert_eq!(joined.reply.result, result::OK);
+}
+
+#[test]
+fn no_class7_node_is_servers_down() {
+    let r = Realm::one();
+    let who = class7_guest(&r.rig);
+    let warlock = of_class(&who, 7);
+    assert_eq!(r.create(&pc(), "Arena"), result::OK);
+    assert_eq!(r.create_hero(&who, &warlock, "Second"), DOWN);
+    let refused = join_hero(&r.games, &who, &warlock, "Arena");
+    assert_eq!(refused.reply.result, DOWN);
+    assert!(refused.endpoint.is_none());
+    r.untouched();
+    assert_eq!(r.join(&who, "Arena").reply.result, result::OK);
+}
+
+/// The flags of the seat a hero of `class` gets from a client and a node that both know class 7.
+fn seated_flags(class: u8) -> u32 {
+    let r = Realm::with_nodes(Rig::classic(), &[up_class7]);
+    let who = class7_guest(&r.rig);
+    assert_eq!(r.create(&pc(), "Arena"), result::OK);
+    let joined = join_hero(&r.games, &who, &of_class(&who, class), "Arena");
+    assert_eq!(joined.reply.result, result::OK, "{class}");
+    let ticket = r.verified(&joined, 0);
+    let grant = ticket.grant().expect("a v2 ticket");
+    let (_, offers) = r.offers();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(&offers[0].grant, grant);
+    grant.capabilities.flags
+}
+
+#[test]
+fn only_a_class7_hero_gets_the_cap() {
+    for class in 0..=7 {
+        let cap = seated_flags(class) & SEAT_CAP_CLASS7;
+        assert_eq!(cap != 0, class == 7, "{class}");
+    }
+}
+
+#[test]
+fn a_class6_grant_on_a_new_node_has_the_old_flags() {
+    let old = SEAT_CAP_CLASSIC_114D | SEAT_CAP_EDITION3_WITHOUT_DLC;
+    assert_eq!(seated_flags(6), old);
+}
+
+#[test]
+fn a_node_that_lost_class7_is_refused_at_mint() {
+    let r = Realm::with_nodes(Rig::classic(), &[]);
+    let key = r.rig.hub.active_signing_key().unwrap();
+    let (mut node, mut conn) = up_class7(&r.rig, "n-0", 1, 0x11, 1);
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let sim = Sim::start(conn);
+    let who = class7_guest(&r.rig);
+    let warlock = of_class(&who, 7);
+    assert_eq!(r.create_hero(&who, &warlock, "Arena"), result::OK);
+    let plan = lock(&r.games)
+        .join_begin(&warlock, &join_req("Arena", ""), true, &seat_of(&who))
+        .unwrap();
+    node.editions &= !d2_link::control::EDITION_MASK_CLASSIC_CLASS7;
+    let (mut conn, _) = node.connect(&r.rig);
+    conn.send(ControlFrame::KeysAck { active_key_id: key });
+    let online = r.rig.hub.online_node(&node.id).unwrap();
+    assert_eq!((online.classic_seats, online.classic_class7), (true, false));
+    let refused = plan.mint(&warlock, Some(7)).err().expect("no ticket");
+    assert_eq!(refused.code, DOWN);
+    assert_eq!(r.live_leases(), 0);
+    let offered = conn.inbox.drain();
+    assert!(offered.is_empty(), "{}", offered.len());
+    assert!(lock(&sim.seen).classic_offers.is_empty());
 }
 
 // ---- the end of a sign-in ----------------------------------------------------------------------------------------------

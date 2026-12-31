@@ -193,6 +193,8 @@ pub(crate) struct OnlineNode {
     pub observed_addr: Option<SocketAddr>,
     /// It announced the forms of a 1.14d seat, and this gateway has them switched on.
     pub classic_seats: bool,
+    /// `classic_seats`, and a 1.14d seat of class 7 is understood.
+    pub classic_class7: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

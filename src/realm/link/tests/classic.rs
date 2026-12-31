@@ -266,6 +266,8 @@ fn bit_15_of_a_hello_is_no_edition_and_counts_only_while_the_switch_is_on() {
             (0x8000 | 0b100, false),
             (0b100, false),
             (0x8000 | 0b110, true),
+            (0xC000 | 0b110, true),
+            (0x4000 | 0b110, true),
             (0b001, true),
         ] {
             let mut node = Node::new("node-a", 0x11, 1);
@@ -275,6 +277,8 @@ fn bit_15_of_a_hello_is_no_edition_and_counts_only_while_the_switch_is_on() {
                 let (_conn, _) = node.connect(&rig);
                 let online = rig.hub.online_node("node-a").unwrap();
                 assert_eq!(online.classic_seats, on && mask & 0x8000 != 0, "{mask:#x}");
+                let class7 = on && mask & 0xC000 == 0xC000;
+                assert_eq!(online.classic_class7, class7, "{mask:#x}");
             } else {
                 let (flow, out) = node.open(&rig).send(node.hello(0, 9, 1, Vec::new()));
                 assert_eq!(flow, Flow::Close(Close::Lref), "{mask:#x}");

@@ -13,8 +13,9 @@ use d2_bnet::mcp_client::char_flags;
 use d2_link::{
     SeatRecord,
     control::{
-        self as ctl, ClassicSeatOffer, ControlFrame, CreateGameRequest, EDITION_MASK_CLASSIC_SEATS,
-        HeldLease, LocalSeatState, SeatOffer,
+        self as ctl, ClassicSeatOffer, ControlFrame, CreateGameRequest,
+        EDITION_MASK_CLASSIC_CLASS7, EDITION_MASK_CLASSIC_SEATS, HeldLease, LocalSeatState,
+        SeatOffer,
     },
 };
 use d2_realm::GsEndpoint;
@@ -346,6 +347,11 @@ impl Node {
         self
     }
 
+    pub(crate) fn announcing_class7(mut self) -> Self {
+        self.editions |= EDITION_MASK_CLASSIC_SEATS | EDITION_MASK_CLASSIC_CLASS7;
+        self
+    }
+
     pub(crate) fn hello(
         &self,
         resume: u64,
@@ -417,6 +423,11 @@ pub(crate) fn up(rig: &Rig, id: &str, gsid: i32, fp: u8, boot: u8) -> (Node, Con
 /// [`up`] for a node that announces 1.14d seats.
 pub(crate) fn up_classic(rig: &Rig, id: &str, gsid: i32, fp: u8, boot: u8) -> (Node, Conn) {
     up_node(rig, gsid, Node::new(id, fp, boot).announcing())
+}
+
+/// [`up_classic`] for a node that also takes 1.14d seats of class 7.
+pub(crate) fn up_class7(rig: &Rig, id: &str, gsid: i32, fp: u8, boot: u8) -> (Node, Conn) {
+    up_node(rig, gsid, Node::new(id, fp, boot).announcing_class7())
 }
 
 fn up_node(rig: &Rig, gsid: i32, mut node: Node) -> (Node, Conn) {
